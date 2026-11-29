@@ -21,6 +21,7 @@ function jsonBody(body: Uint8Array): unknown {
 
 // The dev worker also serves /@mf-types.zip, on its own port. Use the manifest URL.
 export async function manifestZipUrl(input: ManifestZipRequest): Promise<string> {
+  input.signal?.throwIfAborted();
   if (!input.manifestUrl.includes(".json")) {
     throw new DiagnosticError(`Can not get ${input.remoteName}'s types archive url!`, {
       stage: "manifest",
@@ -29,7 +30,7 @@ export async function manifestZipUrl(input: ManifestZipRequest): Promise<string>
   }
   const zipUrl = resolveZipUrl(
     input.manifestUrl,
-    jsonBody(await requestBody(input.manifestUrl, "manifest")),
+    jsonBody(await requestBody(input.manifestUrl, "manifest", input.signal)),
   );
   if (!zipUrl)
     throw new DiagnosticError(`Can not get ${input.remoteName}'s types archive url!`, {
@@ -43,7 +44,7 @@ export async function hashManifestZip(
   input: ManifestZipRequest,
 ): Promise<{ zipUrl: string; zipHash: string }> {
   const zipUrl = await manifestZipUrl(input);
-  const body = Buffer.from(await requestBody(zipUrl, "archive"));
+  const body = Buffer.from(await requestBody(zipUrl, "archive", input.signal));
   if (!hasZipPrefix(body))
     throw new DiagnosticError("published response is not a zip", {
       stage: "archive",
@@ -52,8 +53,14 @@ export async function hashManifestZip(
   return { zipUrl, zipHash: sha256(body) };
 }
 
-async function requestBody(url: string, stage: "manifest" | "archive"): Promise<Uint8Array> {
-  const signal = AbortSignal.timeout(TIMEOUT_MS);
+async function requestBody(
+  url: string,
+  stage: "manifest" | "archive",
+  cancellation?: AbortSignal,
+): Promise<Uint8Array> {
+  cancellation?.throwIfAborted();
+  const timeout = AbortSignal.timeout(TIMEOUT_MS);
+  const signal = cancellation ? AbortSignal.any([cancellation, timeout]) : timeout;
   try {
     const response = await fetch(url, { signal });
     if (!response.ok)
@@ -63,6 +70,7 @@ async function requestBody(url: string, stage: "manifest" | "archive"): Promise<
       );
     return await readLimitedBody(response);
   } catch (error) {
+    cancellation?.throwIfAborted();
     if (error instanceof DiagnosticError) throw error;
     throw new DiagnosticError(
       errorMessage(error),

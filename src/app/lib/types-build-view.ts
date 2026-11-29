@@ -6,6 +6,7 @@ import type { SourceProblem } from "../../shared/models/source-problem.ts";
 export type TypesBuildSnapshot = {
   apps: RebuildAppStatus[];
   error?: string;
+  cancelled?: true;
 };
 
 type AppTarget = Pick<RebuildAppStatus, "app" | "settingsKey">;
@@ -46,6 +47,8 @@ function statusLabel(status: RebuildAppStatus["status"], t: Translate): string {
       return t("Installed");
     case "skipped":
       return t("Skipped");
+    case "cancelled":
+      return t("Cancelled");
     case "failed":
       return t("Failed");
     case "not-applicable":
@@ -61,6 +64,7 @@ const icons = {
   current: "check",
   installed: "check",
   skipped: "warning",
+  cancelled: "circle-slash",
   failed: "error",
   "not-applicable": "circle-slash",
 } satisfies Record<RebuildAppStatus["status"], string>;
@@ -98,6 +102,7 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
   private tasksByApp = new Map<string, keyof typeof buildTasks>();
   private readonly rowsByApp = new Map<string, AppRow[]>();
   private running = false;
+  private cancelled = false;
   private error: string | undefined;
   private t: Translate;
   private onFirstRootRead?: () => void;
@@ -111,6 +116,7 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
     this.onFirstRootRead = onFirstRootRead;
     for (const app of previous?.apps ?? []) this.apps.set(app.settingsKey ?? app.app, app);
     this.error = previous?.error;
+    this.cancelled = previous?.cancelled === true;
   }
 
   relabel(t: Translate): void {
@@ -196,8 +202,9 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
   }
 
   start(target?: AppTarget): void {
-    const wasStopped = this.error !== undefined;
+    const wasStopped = this.error !== undefined || this.cancelled;
     this.running = true;
+    this.cancelled = false;
     this.error = undefined;
     if (target) {
       this.update([{ ...target, status: "queued" }], wasStopped);
@@ -209,8 +216,9 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
   }
 
   reset(): void {
-    if (!this.apps.size && !this.error && !this.running) return;
+    if (!this.apps.size && !this.error && !this.running && !this.cancelled) return;
     this.running = false;
+    this.cancelled = false;
     this.error = undefined;
     this.apps.clear();
     this.diagnostics.clear();
@@ -239,16 +247,17 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
     this.change.fire(rootsChanged ? undefined : rows);
   }
 
-  finish(error?: string): TypesBuildSnapshot {
+  finish(error?: string, cancelled = false): TypesBuildSnapshot {
     this.running = false;
     this.error = error;
+    this.cancelled = cancelled;
     for (const [key, app] of this.apps) {
       if (app.status === "queued" || app.status === "running") {
-        this.apps.set(key, { ...app, status: "skipped", reason: error });
+        this.apps.set(key, { ...app, status: cancelled ? "cancelled" : "skipped", reason: error });
       }
     }
     this.change.fire();
-    return { apps: [...this.apps.values()], error };
+    return { apps: [...this.apps.values()], error, ...(cancelled && { cancelled: true }) };
   }
 
   getChildren(row?: Row): Row[] {
@@ -273,6 +282,7 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
           },
           ...apps,
         ];
+      if (this.cancelled) return [{ label: this.t("@mf-types build cancelled") }, ...apps];
       if (this.running && !apps.length) return [{ label: this.t("Preparing @mf-types build…") }];
       return apps;
     }
@@ -343,6 +353,7 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
   async openReport(): Promise<void> {
     const lines = [this.running ? this.t("Updating @mf-types") : "@mf-types"];
     if (this.error) lines.push(this.t("Could not update @mf-types: {0}", this.error));
+    if (this.cancelled) lines.push(this.t("@mf-types build cancelled"));
     for (const app of this.sortedApps()) {
       lines.push("", `${appLabel(app)} — ${statusLabel(app.status, this.t)}`);
       if (app.builtAt !== undefined)

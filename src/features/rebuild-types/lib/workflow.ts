@@ -1,5 +1,5 @@
-import { sourceIdentity } from "../../../entities/federated-types/index.ts";
-import { hashManifestZip } from "../../../entities/microfrontend/index.ts";
+import { sourceIdentityAsync } from "../../../entities/federated-types/index.ts";
+import { hashManifestZip, type LocalApp } from "../../../entities/microfrontend/index.ts";
 import { noLog } from "../../../shared/config/logging.ts";
 import { safeError } from "../../../shared/lib/logging.ts";
 import { runShell } from "../../../shared/lib/shell.ts";
@@ -24,8 +24,20 @@ export async function rebuildTypes(
     runShell,
   },
 ): Promise<void> {
-  const { apps, book, confirmations, published } = context;
+  const { apps, book, confirmations, published, signal } = context;
+  signal?.throwIfAborted();
   const log = context.log ?? noLog;
+  const readSources = async (app: LocalApp) => {
+    const sources = await sourceIdentityAsync(
+      app.folder,
+      app.tsconfig,
+      app.typesFolder,
+      log,
+      signal,
+    );
+    signal?.throwIfAborted();
+    return sources;
+  };
   const persist = async () => {
     try {
       await context.persist();
@@ -44,14 +56,27 @@ export async function rebuildTypes(
     for (const dependency of chainDependencies(app.remotes, local)) visit(dependency);
   };
   visit(root);
-  const nodes = [...reachable].map((name) =>
-    operations.collectProducerEvidence(local.get(name)!, apps, book, confirmations, log),
-  );
+  const nodes: ReturnType<typeof collectProducerEvidence>[] = [];
+  for (const name of reachable) {
+    const app = local.get(name)!;
+    nodes.push(
+      operations.collectProducerEvidence(
+        app,
+        apps,
+        book,
+        confirmations,
+        log,
+        await readSources(app),
+      ),
+    );
+  }
   const plan = rebuildPlan(root, nodes);
+  const lastBuild = plan.filter(({ action }) => action === "rebuild").at(-1);
   log.event("debug", "types.rebuild.plan", () => ({
     order: plan.map((step) => step.name).join(" -> "),
   }));
   for (const step of plan) {
+    signal?.throwIfAborted();
     const evidence = nodes.find((node) => node.name === step.name);
     log.event("debug", "types.rebuild.step", {
       app: step.name,
@@ -67,49 +92,69 @@ export async function rebuildTypes(
     const app = apps.find((item) => item.name === step.name);
     if (!app) throw new Error(`missing local node: ${step.name}`);
     if (app.consumeTypes) {
-      for (const remote of app.remotes) {
-        const producer = apps.find((item) => item.name === remote.name);
-        const manifestUrl =
-          producer?.generateTypes && producer.port != null
-            ? localManifestUrl(producer.port, producer.manifestPath)
-            : remote.url;
-        if (manifestUrl == null) throw new Error(`unreachable dependency: ${remote.name}`);
-        const installed = await operations
-          .installRemoteTypes(
-            app,
-            remote,
-            manifestUrl,
-            context.refetchCommand(),
-            undefined,
-            log,
-            apps,
-          )
-          .finally(() => context.typesDirectoryChanged?.(app.name, remote.alias));
-        const url = remote.url ?? manifestUrl;
-        confirmations.saveInstall(
-          {
-            consumer: app.name,
-            alias: remote.alias,
-            remoteName: remote.name,
-            url,
-          },
-          installed.filesFingerprint,
-          installed.zipHash,
-          manifestUrl === url,
-        );
+      let installedAny = false;
+      try {
+        for (const remote of app.remotes) {
+          signal?.throwIfAborted();
+          const producer = apps.find((item) => item.name === remote.name);
+          const manifestUrl =
+            producer?.generateTypes && producer.port != null
+              ? localManifestUrl(producer.port, producer.manifestPath)
+              : remote.url;
+          if (manifestUrl == null) throw new Error(`unreachable dependency: ${remote.name}`);
+          const installed = await operations
+            .installRemoteTypes(
+              app,
+              remote,
+              manifestUrl,
+              context.refetchCommand(),
+              undefined,
+              log,
+              apps,
+              signal,
+            )
+            .finally(() => context.typesDirectoryChanged?.(app.name, remote.alias));
+          const url = remote.url ?? manifestUrl;
+          confirmations.saveInstall(
+            {
+              consumer: app.name,
+              alias: remote.alias,
+              remoteName: remote.name,
+              url,
+            },
+            installed.filesFingerprint,
+            installed.zipHash,
+            manifestUrl === url,
+          );
+          installedAny = true;
+        }
+      } catch (error) {
+        if (signal?.aborted && installedAny) {
+          await persist().catch((saveError: unknown) => {
+            if (error === signal.reason) throw saveError;
+          });
+        }
+        throw error;
       }
       await persist();
     }
+    signal?.throwIfAborted();
     const manifestPath = resolveManifestPath(
       context.settings["mf-dashboard.apps"]?.[app.settingsKey ?? app.name]?.manifestPath,
       app.manifestPath,
     );
-    const sources = sourceIdentity(app.folder, app.tsconfig, app.typesFolder, log);
+    const sources = await readSources(app);
     const inputs = inputsFingerprint(app, context.settings, null, sources.tsconfigFingerprint, []);
     let zipHash: string;
     try {
       if (context.settings.rebuildCommand.trim() !== "") {
-        await runRebuildCommand(app, context.settings.rebuildCommand, log, operations.runShell);
+        await runRebuildCommand(
+          app,
+          context.settings.rebuildCommand,
+          log,
+          operations.runShell,
+          signal,
+        );
         if (app.port == null) throw new Error("generated zip is not published by a manifest");
         zipHash = (
           await operations.hashManifestZip({
@@ -118,25 +163,30 @@ export async function rebuildTypes(
             remoteName: app.name,
             alias: app.name,
             manifestUrl: localManifestUrl(app.port, manifestPath),
+            ...(signal && { signal }),
           })
         ).zipHash;
       } else {
         zipHash = (
-          await operations.generateFederatedTypes({
-            appDir: app.folder,
-            name: app.name,
-            configFile: app.buildConfigFile ?? app.configFile,
-            ...(app.bundler && { bundler: app.bundler }),
-            ...(app.launchEnvironment ?? { envMode: context.settings.envMode }),
-            port: app.port,
-            manifestPath,
-          })
+          await operations.generateFederatedTypes(
+            {
+              appDir: app.folder,
+              name: app.name,
+              configFile: app.buildConfigFile ?? app.configFile,
+              ...(app.bundler && { bundler: app.bundler }),
+              ...(app.launchEnvironment ?? { envMode: context.settings.envMode }),
+              port: app.port,
+              manifestPath,
+            },
+            signal,
+          )
         ).zipHash;
       }
     } finally {
       context.typesDirectoryChanged?.(app.name);
     }
-    const after = sourceIdentity(app.folder, app.tsconfig, app.typesFolder, log);
+    signal?.throwIfAborted();
+    const after = await readSources(app);
     if (
       sources.fingerprint !== after.fingerprint ||
       inputs !== inputsFingerprint(app, context.settings, null, after.tsconfigFingerprint, [])
@@ -147,6 +197,7 @@ export async function rebuildTypes(
     published.set(app.name, zipHash);
     const { dependencyZipHashes } = dependencyEvidence(app, apps, book, published);
     confirmations.saveGeneration(app.name, sources.fingerprint, zipHash, dependencyZipHashes);
+    if (step === lastBuild) context.onFinishing?.();
     await persist();
     context.rebuilt(app.name);
   }

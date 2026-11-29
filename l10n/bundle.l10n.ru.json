@@ -17,6 +17,8 @@
   "Start": "Запустить",
   "Rebuild types": "Сгенерировать типы",
   "Updating @mf-types": "Обновляем @mf-types",
+  "@mf-types build cancelled": "Сборка @mf-types отменена",
+  "Cancelled": "Отменено",
   "Queued": "В очереди",
   "Updating": "Обновляется",
   "Rebuilt": "Пересобрано",

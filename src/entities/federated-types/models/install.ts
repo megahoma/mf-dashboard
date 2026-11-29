@@ -28,6 +28,7 @@ export type InstallTypesInput = {
   fetchImpl?: typeof fetch;
   expectedZipHash?: string;
   beforeReplace?: () => void;
+  signal?: AbortSignal;
 };
 
 export type InstallTypesResult = {

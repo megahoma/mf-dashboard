@@ -28,9 +28,10 @@ import { rebuildAllTypes } from "../src/features/rebuild-types/lib/all.ts";
 import { listCompilerInputs } from "../src/features/rebuild-types/lib/compiler-inputs.ts";
 import { inputsFingerprint } from "../src/features/rebuild-types/lib/inputs-fingerprint.ts";
 import { rebuildTypes } from "../src/features/rebuild-types/lib/workflow.ts";
-import type {
-  RebuildAllContext,
-  RebuildAppStatus,
+import {
+  createRebuildAllReport,
+  type RebuildAllContext,
+  type RebuildAppStatus,
 } from "../src/features/rebuild-types/models/all.ts";
 import {
   generateFederatedTypes,
@@ -3306,6 +3307,190 @@ module.exports = { plugins: [pluginModuleFederation({
     JSON.stringify(timings),
   );
   assert.equal(timings.zipMs, 0);
+});
+
+test(
+  "cancelling an active type generator stops its process and keeps the previous ZIP",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const { name, folder } = fixture(t).app("catalog", 4501);
+    const configFile = path.join(folder, "rsbuild.config.cjs");
+    fs.writeFileSync(
+      configFile,
+      `
+    const { pluginModuleFederation } = require("@module-federation/rsbuild-plugin");
+    module.exports = { plugins: [pluginModuleFederation({
+      name: "catalog", exposes: { "./index": "./index.ts" }, dts: true
+    })] };`,
+    );
+    const record = path.join(folder, "generator-pid");
+    installGeneratorFixture(
+      folder,
+      `
+    fs.writeFileSync(${JSON.stringify(record)}, String(process.pid));
+    await new Promise(() => setInterval(() => {}, 1000));`,
+    );
+    const { zipPath } = writeZip(path.join(folder, "dist", "@mf-types.zip"), "previous types");
+    const previous = fs.readFileSync(zipPath);
+    const controller = new AbortController();
+    t.after(() => controller.abort());
+    const completion = assert.rejects(
+      generateLocalFederatedTypes(
+        {
+          appDir: folder,
+          name,
+          configFile,
+          envMode: "development",
+          workspaceFingerprint: "fixture",
+        },
+        6000,
+        undefined,
+        controller.signal,
+      ),
+      (error) => error === controller.signal.reason,
+    );
+    for (let attempt = 0; attempt < 200 && !fs.existsSync(record); attempt++) await delay(20);
+    const pid = Number(fs.readFileSync(record, "utf8"));
+    controller.abort();
+    await completion;
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    assert.deepEqual(fs.readFileSync(zipPath), previous);
+  },
+);
+
+test("cancelling a parallel build drains active apps, skips queued apps and persists completed work", async (t) => {
+  const f = fixture(t);
+  const apps = ["alpha", "beta", "gamma", "omega"].map((name, i) => f.app(name, 4600 + i));
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  let onActive = () => {};
+  const active = new Promise<void>((resolve) => {
+    onActive = resolve;
+  });
+  const waiting: string[] = [];
+  const statuses = new Map<string, string>();
+  const persist = t.mock.fn();
+  const build = rebuildAllTypes(
+    f.context(apps, {
+      signal: controller.signal,
+      buildConcurrency: 2,
+      status: (updates) => {
+        for (const { app, status } of updates) statuses.set(app, status);
+      },
+      persist,
+    }),
+    {
+      ...unused,
+      async generateLocalFederatedTypes(input, _timeoutMs, _timings, signal) {
+        assert.equal(signal, controller.signal);
+        if (input.name === "alpha")
+          return mockGeneration((folder) =>
+            writeZip(path.join(folder, "dist", "@mf-types.zip"), "alpha types"),
+          )(input);
+        waiting.push(input.name);
+        if (waiting.length === 2) onActive();
+        await new Promise<void>((_, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+        throw new Error("expected cancellation");
+      },
+    },
+  );
+  await Promise.race([active, build]);
+  controller.abort();
+  const report = await build;
+  assert.deepEqual(waiting.sort(), ["beta", "gamma"]);
+  assert.deepEqual(report.rebuilt, ["alpha"]);
+  assert.deepEqual(report.failed, []);
+  assert.deepEqual(
+    [statuses.get("beta"), statuses.get("gamma"), statuses.get("omega")],
+    ["cancelled", "cancelled", "queued"],
+  );
+  assert.ok(f.confirmations.generation("alpha"));
+  assert.equal(persist.mock.callCount(), 1);
+});
+
+test(
+  "cancelling while Rsbuild reads its config removes the capture directory",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const { name, folder } = fixture(t).app("catalog", 4501);
+    const configFile = path.join(folder, "rsbuild.config.cjs");
+    const record = path.join(folder, "capture-path");
+    fs.writeFileSync(
+      configFile,
+      `module.exports = async () => {
+    require("node:fs").writeFileSync(${JSON.stringify(record)}, globalThis.__mfFixturePluginAlias);
+    await new Promise(() => setInterval(() => {}, 1000));
+  };`,
+    );
+    installGeneratorFixture(folder, "");
+    const controller = new AbortController();
+    t.after(() => controller.abort());
+    const completion = assert.rejects(
+      generateLocalFederatedTypes(
+        {
+          appDir: folder,
+          name,
+          configFile,
+          envMode: "development",
+          workspaceFingerprint: "fixture",
+        },
+        6000,
+        undefined,
+        controller.signal,
+      ),
+      (error) => error === controller.signal.reason,
+    );
+    for (let attempt = 0; attempt < 200 && !fs.existsSync(record); attempt++) await delay(20);
+    const capture = fs.readFileSync(record, "utf8");
+    assert.ok(fs.existsSync(capture));
+    controller.abort();
+    await completion;
+    assert.equal(fs.existsSync(path.dirname(capture)), false);
+  },
+);
+
+test("a failed process stop during cancellation preserves its error and completed confirmations", async (t) => {
+  const f = fixture(t);
+  const alpha = f.app("alpha", 4600);
+  const consumer = f.app("consumer", 4601, {
+    consumeTypes: true,
+    remotes: [
+      { name: "external", alias: "external", url: "http://localhost:4602/mf-manifest.json" },
+    ],
+  });
+  const controller = new AbortController();
+  const stopFailure = new Error("Could not stop shell process tree");
+  const report = createRebuildAllReport();
+  let finishing = false;
+  const persist = t.mock.fn(() => assert.equal(finishing, true));
+  await assert.rejects(
+    rebuildAllTypes(
+      f.context([alpha, consumer], {
+        signal: controller.signal,
+        report,
+        persist,
+        onFinishing: () => {
+          finishing = true;
+        },
+      }),
+      {
+        ...unused,
+        generateLocalFederatedTypes: mockGeneration((folder) =>
+          writeZip(path.join(folder, "dist", "@mf-types.zip"), "alpha types"),
+        ),
+        async installRemoteTypes() {
+          controller.abort();
+          throw stopFailure;
+        },
+      },
+    ),
+    (error) => error === stopFailure,
+  );
+  assert.deepEqual(report.failed, [{ app: "consumer", reason: stopFailure.message }]);
+  assert.ok(f.confirmations.generation("alpha"));
+  assert.equal(persist.mock.callCount(), 1);
 });
 
 test("partial DTS options propagate SDK generation errors and keep explicit overrides", async (t) => {

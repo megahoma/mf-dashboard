@@ -12,7 +12,7 @@ import {
   type MeasureGenerationPhase,
 } from "./models/generate.ts";
 
-async function generate(input: GenerationRequest) {
+async function generate(input: GenerationRequest & { captureDirectory?: string }) {
   process.setSourceMapsEnabled(true);
   const timings = emptyGenerationPhaseTimings();
   const progress = (activePhase?: keyof typeof timings) => {
@@ -41,7 +41,7 @@ async function generate(input: GenerationRequest) {
     if (input.bundler !== "rslib" && input.env) Object.assign(process.env, input.env);
     reply = {
       kind: "mf-dashboard.generation-reply",
-      result: await generateTypesOnDisk(input, measure),
+      result: await generateTypesOnDisk(input, measure, input.captureDirectory),
       timings,
     };
   } catch (error) {

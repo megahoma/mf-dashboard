@@ -286,9 +286,20 @@ test("Start stays inline while Rebuild and Fetch use the types context menu", ()
   });
   assert.deepEqual(byCommand.get("mf-dashboard.rebuildTypes"), {
     command: "mf-dashboard.rebuildTypes",
-    when: "view == mf-dashboard && !mf-dashboard.discovering && viewItem =~ /^stale($| )/ && config.mf-dashboard.language != en && config.mf-dashboard.language != ru",
+    when: "view == mf-dashboard && mf-dashboard.canUpdateTypes && viewItem =~ /^stale($| )/ && config.mf-dashboard.language != en && config.mf-dashboard.language != ru",
     group: "1_types@2",
   });
+  for (const command of [
+    "mf-dashboard.rebuildTypes",
+    "mf-dashboard.rebuildTypes.en",
+    "mf-dashboard.rebuildTypes.ru",
+  ]) {
+    assert.match(byCommand.get(command)?.when ?? "", /mf-dashboard\.canUpdateTypes/);
+    assert.equal(
+      pkg.contributes.commands?.find((item) => item.command === command)?.enablement,
+      "isWorkspaceTrusted && mf-dashboard.canUpdateTypes",
+    );
+  }
   assert.deepEqual(byCommand.get("mf-dashboard.refetchTypes"), {
     command: "mf-dashboard.refetchTypes",
     when: "view == mf-dashboard && !mf-dashboard.discovering && viewItem =~ /^unfetched($| )/ && config.mf-dashboard.language != en && config.mf-dashboard.language != ru",

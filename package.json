@@ -170,13 +170,20 @@
       {
         "command": "mf-dashboard.rebuildTypes",
         "title": "%command.rebuildTypes%",
-        "icon": "$(tools)"
+        "icon": "$(tools)",
+        "enablement": "isWorkspaceTrusted && mf-dashboard.canUpdateTypes"
       },
       {
         "command": "mf-dashboard.rebuildAllTypes",
         "title": "%command.rebuildAllTypes%",
         "icon": "$(package)",
         "enablement": "isWorkspaceTrusted && mf-dashboard.canUpdateTypes"
+      },
+      {
+        "command": "mf-dashboard.cancelTypesBuild",
+        "title": "%command.cancelTypesBuild%",
+        "icon": "$(debug-stop)",
+        "enablement": "mf-dashboard.canCancelTypesBuild"
       },
       {
         "command": "mf-dashboard.rebuildAppTypes",
@@ -252,12 +259,14 @@
       {
         "command": "mf-dashboard.rebuildTypes.en",
         "title": "Rebuild types",
-        "icon": "$(tools)"
+        "icon": "$(tools)",
+        "enablement": "isWorkspaceTrusted && mf-dashboard.canUpdateTypes"
       },
       {
         "command": "mf-dashboard.rebuildTypes.ru",
         "title": "Сгенерировать типы",
-        "icon": "$(tools)"
+        "icon": "$(tools)",
+        "enablement": "isWorkspaceTrusted && mf-dashboard.canUpdateTypes"
       },
       {
         "command": "mf-dashboard.refetchTypes.en",
@@ -358,6 +367,18 @@
         "category": "%viewContainer.title%"
       },
       {
+        "command": "mf-dashboard.cancelTypesBuild.en",
+        "title": "Cancel @mf-types build",
+        "icon": "$(debug-stop)",
+        "enablement": "mf-dashboard.canCancelTypesBuild"
+      },
+      {
+        "command": "mf-dashboard.cancelTypesBuild.ru",
+        "title": "Отменить сборку @mf-types",
+        "icon": "$(debug-stop)",
+        "enablement": "mf-dashboard.canCancelTypesBuild"
+      },
+      {
         "command": "mf-dashboard.rebuildAllTypes.en",
         "title": "Update @mf-types across the workspace",
         "icon": "$(package)",
@@ -454,6 +475,18 @@
     ],
     "menus": {
       "commandPalette": [
+        {
+          "command": "mf-dashboard.cancelTypesBuild",
+          "when": "mf-dashboard.canCancelTypesBuild && config.mf-dashboard.language != en && config.mf-dashboard.language != ru"
+        },
+        {
+          "command": "mf-dashboard.cancelTypesBuild.en",
+          "when": "mf-dashboard.canCancelTypesBuild && config.mf-dashboard.language == en"
+        },
+        {
+          "command": "mf-dashboard.cancelTypesBuild.ru",
+          "when": "mf-dashboard.canCancelTypesBuild && config.mf-dashboard.language == ru"
+        },
         {
           "command": "mf-dashboard.start",
           "when": "false"
@@ -817,6 +850,21 @@
       ],
       "view/title": [
         {
+          "command": "mf-dashboard.cancelTypesBuild",
+          "when": "(view == mf-dashboard || view == mf-dashboard.typesBuild) && mf-dashboard.canCancelTypesBuild && config.mf-dashboard.language != en && config.mf-dashboard.language != ru",
+          "group": "navigation@1"
+        },
+        {
+          "command": "mf-dashboard.cancelTypesBuild.en",
+          "when": "(view == mf-dashboard || view == mf-dashboard.typesBuild) && mf-dashboard.canCancelTypesBuild && config.mf-dashboard.language == en",
+          "group": "navigation@1"
+        },
+        {
+          "command": "mf-dashboard.cancelTypesBuild.ru",
+          "when": "(view == mf-dashboard || view == mf-dashboard.typesBuild) && mf-dashboard.canCancelTypesBuild && config.mf-dashboard.language == ru",
+          "group": "navigation@1"
+        },
+        {
           "submenu": "mf-dashboard.viewSort",
           "when": "view == mf-dashboard && !mf-dashboard.discovering && config.mf-dashboard.language != en && config.mf-dashboard.language != ru",
           "group": "1_layout"
@@ -1000,17 +1048,17 @@
         },
         {
           "command": "mf-dashboard.rebuildTypes",
-          "when": "view == mf-dashboard && !mf-dashboard.discovering && viewItem =~ /^stale($| )/ && config.mf-dashboard.language != en && config.mf-dashboard.language != ru",
+          "when": "view == mf-dashboard && mf-dashboard.canUpdateTypes && viewItem =~ /^stale($| )/ && config.mf-dashboard.language != en && config.mf-dashboard.language != ru",
           "group": "1_types@2"
         },
         {
           "command": "mf-dashboard.rebuildTypes.en",
-          "when": "view == mf-dashboard && !mf-dashboard.discovering && viewItem =~ /^stale($| )/ && config.mf-dashboard.language == en",
+          "when": "view == mf-dashboard && mf-dashboard.canUpdateTypes && viewItem =~ /^stale($| )/ && config.mf-dashboard.language == en",
           "group": "1_types@2"
         },
         {
           "command": "mf-dashboard.rebuildTypes.ru",
-          "when": "view == mf-dashboard && !mf-dashboard.discovering && viewItem =~ /^stale($| )/ && config.mf-dashboard.language == ru",
+          "when": "view == mf-dashboard && mf-dashboard.canUpdateTypes && viewItem =~ /^stale($| )/ && config.mf-dashboard.language == ru",
           "group": "1_types@2"
         },
         {

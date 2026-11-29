@@ -19,10 +19,11 @@ import { prepareGeneration } from "./load-project.ts";
 export async function generateTypesOnDisk(
   input: GenerationRequest,
   measure: MeasureGenerationPhase,
+  captureDirectory?: string,
 ): Promise<GenerationResult> {
   const { mfRequire, remote, compilerCwd, zipPath, port, generate } = await measure(
     "prepareMs",
-    () => prepareGeneration(input),
+    () => prepareGeneration(input, captureDirectory),
   );
   if (!("workspaceFingerprint" in input)) {
     return {
