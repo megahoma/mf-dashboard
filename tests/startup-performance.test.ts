@@ -21,7 +21,10 @@ import {
   scanWorkspace,
   prepareWorkspaceScan,
   createProbeBook,
+  putAppResult,
+  putLinkResult,
 } from "../src/entities/microfrontend/index.ts";
+import { sourceIdentityAsync } from "../src/entities/federated-types/index.ts";
 import { DashboardSession } from "../src/widgets/mf-dashboard-tree/models/session.ts";
 import {
   createDiscoveryLookups,
@@ -36,12 +39,14 @@ import {
   writeWorkspaceGraphs,
 } from "../src/widgets/mf-dashboard-tree/lib/workspace-graph.ts";
 import { createLogger } from "../src/shared/lib/logging.ts";
+import { sha256 } from "../src/shared/lib/fingerprint.ts";
 import type {
   DashboardSettings,
   WorkspaceRoot,
 } from "../src/widgets/mf-dashboard-tree/models/session-types.ts";
 import type { TypesBuildView } from "../src/app/lib/types-build-view.ts";
 import type { MfDashboardProvider } from "../src/widgets/mf-dashboard-tree/index.ts";
+import { zipFixture } from "./support/zip.ts";
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -203,6 +208,283 @@ test("the types tree shows localized loading until its first populated read", as
   typesTree.setVisible(true);
   assert.equal(progress.mock.callCount(), 1);
 });
+
+test("the build shows a view progress bar and hides cancellation before finalizing the report", async (t) => {
+  const { root, writeApp } = fixture(t);
+  fs.writeFileSync(
+    writeApp("widget"),
+    "export default {name:'widget', dts:true, exposes:{'.':'./index.ts'}}",
+  );
+  const { dashboard, session, state, typesTree, typesView } = await start(t, root, {
+    "mf-dashboard.language": "en",
+    "mf-dashboard.probeIntervalMs": 0,
+  });
+  await session.discover();
+  typesView.getChildren();
+  const progress = t.mock.method(stub.window, "withProgress");
+  let finalizing = false;
+  let release = () => {};
+  const rebuildAll: MfDashboardProvider["rebuildAll"] = async (
+    _progress,
+    status,
+    _target,
+    onStart,
+    signal,
+    finish,
+  ) => {
+    assert.ok(signal);
+    onStart?.();
+    if (finalizing) {
+      status?.([{ app: "widget", status: "rebuilt" }]);
+      finish?.();
+      await new Promise<void>((resolve) => (release = resolve));
+      assert.equal(signal.aborted, false);
+      return;
+    }
+    status?.([{ app: "widget", status: "running" }]);
+    await new Promise<void>((resolve) =>
+      signal.addEventListener("abort", () => resolve(), { once: true }),
+    );
+  };
+  t.mock.method(dashboard, "rebuildAll", rebuildAll);
+  const run = (command: string) => stub.registeredCommands.get(`mf-dashboard.${command}`)!();
+  const build = run("rebuildAllTypes");
+  assert.deepEqual(progress.mock.calls[0].arguments[0], {
+    location: { viewId: "mf-dashboard.typesBuild" },
+  });
+  assert.equal(typesTree.message, undefined);
+  run("cancelTypesBuild");
+  await build;
+  assert.deepEqual(state.get("mf-dashboard.lastTypesBuild"), {
+    apps: [{ app: "widget", status: "cancelled", reason: undefined }],
+    error: undefined,
+    cancelled: true,
+  });
+
+  finalizing = true;
+  const finished = run("rebuildAllTypes");
+  run("cancelTypesBuild");
+  release();
+  await finished;
+  assert.deepEqual(state.get("mf-dashboard.lastTypesBuild"), {
+    apps: [{ app: "widget", status: "rebuilt" }],
+    error: undefined,
+  });
+});
+
+test("cancelling a queued build releases its progress while an unrelated refresh is still running", async (t) => {
+  const { root, writeApp } = fixture(t);
+  fs.writeFileSync(
+    writeApp("widget"),
+    "export default {name:'widget', dts:true, exposes:{'.':'./index.ts'}}",
+  );
+  const { dashboard, session, state, typesView } = await start(t, root, {
+    "mf-dashboard.probeIntervalMs": 0,
+  });
+  await session.discover();
+  typesView.getChildren();
+  const progress = t.mock.method(stub.window, "withProgress");
+  let release = () => {};
+  const blocked = new Promise<void>((resolve) => (release = resolve));
+  t.mock.method(session, "refresh", () => blocked);
+  const refresh = dashboard.refresh("graph");
+  const run = (command: string) => stub.registeredCommands.get(`mf-dashboard.${command}`)!();
+  try {
+    for (let count = 1; count <= 2; count++) {
+      const build = run("rebuildAllTypes");
+      assert.equal(progress.mock.callCount(), count);
+      run("cancelTypesBuild");
+      assert.equal(
+        await Promise.race([Promise.resolve(build).then(() => true), delay(250, false)]),
+        true,
+      );
+    }
+  } finally {
+    release();
+    await refresh;
+  }
+  await dashboard.refresh("graph");
+  assert.equal(state.get("mf-dashboard.lastTypesBuild"), undefined);
+});
+
+for (const stopWhen of ["during", "after"]) {
+  test(`a legacy retry rebuilds its dependency when cancellation comes ${stopWhen} generation`, async (t) => {
+    const { root, writeApp } = fixture(t);
+    const ports = { shared: 4510, storefront: 4511 };
+    const names = new Map(Object.entries(ports).map(([name, port]) => [String(port), name]));
+    const buildLog = path.join(root, "built.log");
+    const hold = path.join(root, "shared", "hold");
+    for (const [name, port] of Object.entries(ports)) {
+      const config = writeApp(name);
+      const folder = path.dirname(config);
+      const remotes =
+        name === "storefront" ? { shared: "shared@http://127.0.0.1:4510/mf-manifest.json" } : {};
+      fs.writeFileSync(
+        config,
+        `export default { server:{ port:${port} }, plugins:[pluginModuleFederation({
+        name:${JSON.stringify(name)}, dts:{generateTypes:true,consumeTypes:false},
+        exposes:{'.':'./index.ts'}, remotes:${JSON.stringify(remotes)}
+      })] };`,
+      );
+      fs.writeFileSync(path.join(folder, "index.ts"), "export type Example = string;");
+      fs.writeFileSync(
+        path.join(folder, "types.zip"),
+        zipFixture([{ file: "index.d.ts", text: "export type Old = string;" }]),
+      );
+      fs.writeFileSync(
+        path.join(folder, "next.zip"),
+        zipFixture([{ file: "index.d.ts", text: "export type Next = string;" }]),
+      );
+      fs.writeFileSync(
+        path.join(folder, "emit.cjs"),
+        `
+        const fs = require('node:fs');
+        fs.copyFileSync('next.zip', 'types.zip');
+        fs.appendFileSync('../built.log', ${JSON.stringify(name + "\n")});
+        if (fs.existsSync('hold')) setInterval(() => {}, 1000);
+      `,
+      );
+    }
+    if (stopWhen === "during") {
+      fs.writeFileSync(hold, "");
+    } else {
+      // Bulk checks the archive through the fixture workspace's decoder.
+      const decoder = path.join(root, "node_modules", "adm-zip");
+      fs.mkdirSync(decoder, { recursive: true });
+      fs.writeFileSync(
+        path.join(decoder, "index.js"),
+        `
+        const fs = require('node:fs');
+        const path = require('node:path');
+        module.exports = class {
+          constructor(bytes) {
+            const start = 30 + bytes.readUInt16LE(26);
+            this.content = bytes.subarray(start, start + bytes.readUInt32LE(18));
+          }
+          getEntries() { return [{ entryName: 'index.d.ts', isDirectory: false }]; }
+          extractAllTo(dir) { fs.writeFileSync(path.join(dir, 'index.d.ts'), this.content); }
+        };
+      `,
+      );
+    }
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      const name = names.get(url.port);
+      assert.ok(name, url.href);
+      if (url.pathname === "/mf-manifest.json")
+        return Response.json({ metaData: { publicPath: "auto", types: { zip: "types.zip" } } });
+      assert.equal(url.pathname, "/types.zip");
+      return new Response(fs.readFileSync(path.join(root, name, "types.zip")));
+    });
+    const { dashboard, session, state, channel, typesView } = await start(t, root, {
+      "mf-dashboard.probeIntervalMs": 0,
+      "mf-dashboard.types.autoCheck": false,
+      "mf-dashboard.types.structure": "flat",
+      "mf-dashboard.apps": Object.fromEntries(
+        Object.keys(ports).map((name) => [name, { path: name, typesZipPath: "types.zip" }]),
+      ),
+      "mf-dashboard.commands.rebuildTypes": `"${process.execPath}" emit.cjs`,
+    });
+    await session.discover();
+    const { book } = session;
+    const oldHash = sha256(fs.readFileSync(path.join(root, "shared", "types.zip")));
+    for (const app of session.loaded) {
+      const { fingerprint } = await sourceIdentityAsync(app.folder, app.tsconfig, app.typesFolder);
+      const zipHash = sha256(fs.readFileSync(path.join(app.folder, "types.zip")));
+      const zipUrl = `http://127.0.0.1:${app.port}/types.zip`;
+      const probe = {
+        portOpen: true,
+        manifestReachable: true,
+        buildVersion: null,
+        zipUrl,
+        zipMtime: Date.now() + 1000,
+        zipHash,
+        exposes: [],
+        shared: [],
+      };
+      putAppResult(book, app.name, probe);
+      book.zips.set(zipUrl, { zipHash, zipMtime: probe.zipMtime });
+      dashboard["confirmations"].saveGeneration(
+        app.name,
+        fingerprint,
+        zipHash,
+        app.name === "storefront" ? { shared: oldHash } : {},
+      );
+    }
+    const sharedId = appProbeId("shared");
+    const sharedProbe = book.apps.get(sharedId)!;
+    const storefront = session.loaded.find(({ name }) => name === "storefront")!;
+    const remote = storefront.remotes[0];
+    const link = {
+      consumer: storefront.name,
+      alias: remote.alias,
+      remoteName: remote.name,
+      url: remote.url,
+    };
+    putLinkResult(book, { ...sharedProbe, link });
+    dashboard["publishedZipHashes"].set("shared", oldHash);
+
+    const readBuildOrder = () =>
+      fs.existsSync(buildLog) ? fs.readFileSync(buildLog, "utf8").trim() : "";
+    const run = (command: string, ...args: unknown[]) =>
+      stub.registeredCommands.get(`mf-dashboard.${command}`)!(...args);
+    const storefrontRow = dashboard.getChildren().find(({ name }) => name === "storefront");
+    assert.ok(storefrontRow);
+    // With the old generation confirmations and probes, the legacy command skips both apps.
+    await run("rebuildTypes", storefrontRow);
+    assert.equal(readBuildOrder(), "");
+
+    if (stopWhen === "during") {
+      const sharedRow = typesView.getChildren().find((row) => "app" in row && row.app === "shared");
+      assert.ok(sharedRow);
+      const build = run("rebuildAppTypes", sharedRow);
+      try {
+        for (let attempt = 0; !readBuildOrder() && attempt < 150; attempt++) await delay(20);
+        assert.equal(readBuildOrder(), "shared");
+      } finally {
+        run("cancelTypesBuild");
+        await build;
+      }
+      assert.equal(
+        (state.get("mf-dashboard.lastTypesBuild") as { cancelled?: boolean }).cancelled,
+        true,
+      );
+      fs.unlinkSync(hold);
+    } else {
+      const controller = new AbortController();
+      const report = await dashboard.rebuildAll(
+        (name) => {
+          if (name === "storefront") controller.abort();
+        },
+        undefined,
+        undefined,
+        undefined,
+        controller.signal,
+      );
+      assert.ok(controller.signal.aborted);
+      assert.deepEqual(report?.rebuilt, ["shared"], JSON.stringify(report));
+      assert.equal(readBuildOrder(), "shared");
+      assert.notEqual(dashboard["confirmations"].generation("shared")?.zipHash, oldHash);
+    }
+    assert.notEqual(sha256(fs.readFileSync(path.join(root, "shared", "types.zip"))), oldHash);
+    assert.equal(dashboard["publishedZipHashes"].has("shared"), false);
+    assert.equal(book.apps.get(sharedId)?.portOpen, true);
+    assert.equal(book.apps.get(sharedId)?.zipHash, null);
+    assert.equal(book.zips.has(sharedProbe.zipUrl!), false);
+    assert.equal([...book.links.values()][0]?.zipHash, null);
+    assert.equal(book.apps.get(appProbeId("storefront"))?.zipMtime != null, true);
+
+    fs.unlinkSync(buildLog);
+    await run("rebuildTypes", storefrontRow);
+    assert.equal(readBuildOrder(), "shared\nstorefront", channel.messages.slice(-24).join("\n"));
+    const rebuiltHash = sha256(fs.readFileSync(path.join(root, "shared", "types.zip")));
+    assert.equal(dashboard["confirmations"].generation("shared")?.zipHash, rebuiltHash);
+    assert.equal(
+      dashboard["confirmations"].generation("storefront")?.builtDependencyHashes.shared,
+      rebuiltHash,
+    );
+  });
+}
 
 test("discovery shows progress and enables type builds only after apps load", async (t) => {
   const { root, writeApp } = fixture(t);

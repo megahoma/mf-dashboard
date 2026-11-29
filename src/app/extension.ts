@@ -114,14 +114,16 @@ export function activate(context: vscode.ExtensionContext): void {
   const typesLoaded = new Promise<void>((resolve) => {
     finishTypesLoading = () => {
       finishTypesLoading = undefined;
-      typesTree.message = undefined;
+      syncTypesBuildProgress();
       resolve();
     };
   });
   let typesLoadingProgressStarted = false;
   let discovering = false;
   let searching = false;
-  let updatingTypes = false;
+  let typesBuildController: AbortController | undefined;
+  let typesBuildFinishing = false;
+  let buildCancellable: boolean | undefined;
   let hadApps: boolean | undefined;
   let reportVersion = 0;
   let buildEnabled: boolean | undefined;
@@ -135,7 +137,22 @@ export function activate(context: vscode.ExtensionContext): void {
       label: noResults ? terms.searchAgain : terms.discover,
     };
   });
-  const canUpdateTypes = () => !discovering && !updatingTypes && provider.session.hasConfiguredApps;
+  const canUpdateTypes = () =>
+    !discovering && !typesBuildController && provider.session.hasConfiguredApps;
+  function syncTypesBuildProgress(): void {
+    const signal = typesBuildController?.signal;
+    const cancellable = signal !== undefined && !signal.aborted && !typesBuildFinishing;
+    if (cancellable !== buildCancellable) {
+      buildCancellable = cancellable;
+      void vscode.commands.executeCommand(
+        "setContext",
+        "mf-dashboard.canCancelTypesBuild",
+        cancellable,
+      );
+    }
+    typesTree.message =
+      !signal && finishTypesLoading ? provider.session.terms.loadingTypesTree : undefined;
+  }
   const syncBuildView = () => {
     const configured = provider.session.hasConfiguredApps;
     if (provider.session.workspaceGraph && !configured && hadApps !== false) {
@@ -219,7 +236,9 @@ export function activate(context: vscode.ExtensionContext): void {
     "mf-dashboard.start": (node?: DashboardNode) => provider.start(node),
     "mf-dashboard.rebuildAllTypes": () => runBuild(),
     "mf-dashboard.checkTypes": (node?: DashboardNode) => provider.checkTypes(node),
-    "mf-dashboard.rebuildTypes": (node?: DashboardNode) => provider.rebuild(node),
+    "mf-dashboard.rebuildTypes": (node?: DashboardNode) => {
+      if (node) return withTypesBuild((signal, finish) => provider.rebuild(node, signal, finish));
+    },
     "mf-dashboard.refetchTypes": (node?: DashboardNode) => {
       if (!node?.linkId || !provider.refetch(node.linkId)) return false;
       const linkId = node.linkId;
@@ -246,6 +265,7 @@ export function activate(context: vscode.ExtensionContext): void {
   for (const suffix of ["", ".en", ".ru"]) {
     context.subscriptions.push(
       vscode.commands.registerCommand(`mf-dashboard.showLogs${suffix}`, () => channel.show()),
+      vscode.commands.registerCommand(`mf-dashboard.cancelTypesBuild${suffix}`, cancelTypesBuild),
     );
   }
   function setSearching(value: boolean): void {
@@ -279,57 +299,82 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!hasConfiguredApps && extraUrls.length > 0)
       void vscode.window.showInformationMessage(terms.noMicrofrontends);
   }
-  async function runBuild(target?: ReturnType<TypesBuildView["targetFor"]>): Promise<void> {
+  function cancelTypesBuild(): void {
+    if (!buildCancellable) return;
+    typesBuildController?.abort();
+    syncTypesBuildProgress();
+  }
+  async function withTypesBuild(
+    run: (signal: AbortSignal, finish: () => void) => Promise<void>,
+  ): Promise<void> {
     if (!canUpdateTypes() || !vscode.workspace.isTrusted) return;
-    updatingTypes = true;
-    const version = reportVersion;
+    const controller = new AbortController();
+    typesBuildController = controller;
+    typesBuildFinishing = false;
     syncBuildView();
+    syncTypesBuildProgress();
+    const finish = () => {
+      if (typesBuildController !== controller || typesBuildFinishing) return;
+      typesBuildFinishing = true;
+      syncTypesBuildProgress();
+    };
     void vscode.commands
       .executeCommand(`${TYPES_BUILD_VIEW}.focus`)
       .then(undefined, (error: unknown) =>
-        log.event("warn", "types.rebuild.all.view-failed", safeError(error)),
+        log.event("warn", "types.build.view-failed", safeError(error)),
       );
-    let failure: string | undefined;
-    let started = false;
     try {
-      await vscode.window.withProgress(
-        {
-          location: { viewId: TYPES_BUILD_VIEW },
-          title: buildTranslator()("Updating @mf-types"),
-        },
-        (progress) =>
-          provider.rebuildAll(
-            (name, index, total) => {
-              progress.report({
-                message: buildTranslator()("{0} ({1}/{2})", name, index + 1, total),
-              });
-            },
-            (updates) => {
-              if (version === reportVersion) typesBuild.update(updates);
-            },
-            target,
-            () => {
-              started = true;
-              if (version === reportVersion) typesBuild.start(target);
-            },
-          ),
+      await vscode.window.withProgress({ location: { viewId: TYPES_BUILD_VIEW } }, () =>
+        run(controller.signal, finish),
       );
     } catch (error) {
-      log.event("error", "types.rebuild.all.command-failed", safeError(error));
-      failure = String(error);
+      if (!controller.signal.aborted || error !== controller.signal.reason) throw error;
     } finally {
-      try {
-        if (started && version === reportVersion)
-          await context.workspaceState.update(lastBuildKey, typesBuild.finish(failure));
-      } catch (error) {
-        log.event("warn", "types.rebuild.all.report-save-failed", safeError(error));
-      } finally {
-        updatingTypes = false;
-        syncBuildView();
-      }
+      typesBuildController = undefined;
+      syncBuildView();
+      syncTypesBuildProgress();
     }
   }
+  async function runBuild(target?: ReturnType<TypesBuildView["targetFor"]>): Promise<void> {
+    await withTypesBuild(async (signal, finish) => {
+      const version = reportVersion;
+      let failure: string | undefined;
+      let started = false;
+      try {
+        await provider.rebuildAll(
+          () => {},
+          (updates) => {
+            if (version === reportVersion) typesBuild.update(updates);
+          },
+          target,
+          () => {
+            started = true;
+            if (version === reportVersion) typesBuild.start(target);
+          },
+          signal,
+          finish,
+        );
+      } catch (error) {
+        if (!signal.aborted || error !== signal.reason) {
+          log.event("error", "types.rebuild.all.command-failed", safeError(error));
+          failure = String(error);
+        }
+      } finally {
+        finish();
+        try {
+          if (started && version === reportVersion)
+            await context.workspaceState.update(
+              lastBuildKey,
+              typesBuild.finish(failure, signal.aborted && !failure),
+            );
+        } catch (error) {
+          log.event("warn", "types.rebuild.all.report-save-failed", safeError(error));
+        }
+      }
+    });
+  }
   syncLayout();
+  syncTypesBuildProgress();
   const graphWatcher = vscode.workspace.createFileSystemWatcher(`**/${GRAPH_FILE}`);
   const reloadGraph = () => {
     void provider
@@ -359,6 +404,7 @@ export function activate(context: vscode.ExtensionContext): void {
         );
     }),
     { dispose: () => finishTypesLoading?.() },
+    { dispose: () => typesBuildController?.abort() },
     graphWatcher,
     graphWatcher.onDidCreate(reloadGraph),
     graphWatcher.onDidChange(reloadGraph),
@@ -373,7 +419,7 @@ export function activate(context: vscode.ExtensionContext): void {
       syncProbeMode();
       typesBuild.relabel(buildTranslator());
       typesTree.title = next.typesBuildTitle;
-      if (finishTypesLoading) typesTree.message = next.loadingTypesTree;
+      syncTypesBuildProgress();
       if (searching) discoveryView.message = next.findingApps;
       syncBuildView();
     }),

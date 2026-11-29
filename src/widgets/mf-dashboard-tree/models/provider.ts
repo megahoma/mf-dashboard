@@ -366,7 +366,11 @@ export class MfDashboardProvider
     });
   }
 
-  private enqueue<T>(source: string, work: (log: LogContext) => Promise<T>): Promise<T> {
+  private enqueue<T>(
+    source: string,
+    work: (log: LogContext) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
     const log = this.log.operation(source);
     const queued = Date.now();
     log.event(source === "timer" ? "debug" : "info", "action.queued");
@@ -385,7 +389,7 @@ export class MfDashboardProvider
       } finally {
         logDuration(log, "action.finished", started, { queueMs, totalMs: Date.now() - queued });
       }
-    });
+    }, signal);
   }
 
   checkTypes(node?: DashboardNode): Promise<void> {
@@ -645,8 +649,12 @@ export class MfDashboardProvider
     );
   }
 
-  rebuild(node?: DashboardNode): Promise<void> {
-    return this.enqueue("rebuild", (log) => this.rebuildNow(node, log));
+  rebuild(node?: DashboardNode, signal?: AbortSignal, onFinishing?: () => void): Promise<void> {
+    return this.enqueue(
+      "rebuild",
+      (log) => this.rebuildNow(node, log, signal, onFinishing),
+      signal,
+    );
   }
 
   rebuildAll(
@@ -654,180 +662,242 @@ export class MfDashboardProvider
     status?: Parameters<typeof rebuildAllTypes>[0]["status"],
     target?: Pick<RebuildAppStatus, "app" | "settingsKey">,
     onStart?: () => void,
+    signal?: AbortSignal,
+    onFinishing?: () => void,
   ): Promise<RebuildAllReport | undefined> {
-    return this.enqueue("rebuild-all", async (log) => {
-      const started = Date.now();
-      const report = createRebuildAllReport();
-      // The log includes unchanged consumers as well as cached generations.
-      const currentApps = new Set<string>();
-      let reason: string | undefined = "build-failed";
-      let resolveMs: number | undefined;
-      let refreshMs: number | undefined;
-      const directoryChanges: TypesDirectoryChange[] = [];
-      let directoriesChanged = false;
-      try {
-        const settings = readWorkspaceSettings();
-        const appsToBuild = this.session.workspaceGraph?.settings ?? settings.apps;
-        const roots = workspaceRoots();
-        if (!roots.length || !Object.keys(appsToBuild ?? {}).length) {
-          reason = "no-apps";
-          return;
-        }
-        onStart?.();
-        const resolveStarted = Date.now();
-        reason = "resolve-failed";
-        const resolved = await this.knownAppsWorker
-          .request("rebuild", { roots, settings: { ...settings, apps: appsToBuild } }, log)
-          .then(
-            (result) => {
-              resolveMs = Date.now() - resolveStarted;
-              log.event("info", "types.rebuild.all.resolve", {
-                apps: result.apps.length,
-                skipped: result.skipped.length,
-                target: target?.app,
-                durationMs: resolveMs,
-              });
-              return result;
-            },
-            (error: unknown) => {
-              resolveMs = Date.now() - resolveStarted;
-              log.event("error", "types.rebuild.all.resolve", {
-                ...safeError(error),
-                reason,
-                target: target?.app,
-                durationMs: resolveMs,
-              });
-              throw error;
-            },
-          );
-        const { apps, skipped: configIssues, zipPaths } = resolved;
-        reason = "build-failed";
-        const key = target?.settingsKey ?? target?.app;
-        const skipped = target ? configIssues.filter((issue) => issue.app === key) : configIssues;
-        if (
-          target &&
-          !apps.some((app) => app.name === target.app && (app.settingsKey ?? app.name) === key)
-        ) {
-          const issue = {
-            ...(skipped[0] ?? { reason: "Microfrontend configuration changed" }),
-            ...target,
-          };
-          status?.([{ ...issue, status: "skipped" }]);
-          report.skipped.push(issue);
-          reason = undefined;
-          return report;
-        }
-        status?.(skipped.map((issue) => ({ ...issue, status: "skipped" })));
-        log.event("info", "types.rebuild.all.started", { apps: apps.length, target: target?.app });
-        await rebuildAllTypes({
-          report,
-          apps,
-          target: target?.app,
-          buildConcurrency: settings.buildConcurrency,
-          useBuildCache: settings.useBuildCache,
-          confirmations: this.confirmations,
-          envMode: settings.envMode,
-          rebuildCommand: settings.rebuildCommand,
-          refetchCommand: settings.refetchCommand,
-          zipPathOverride: (app) => zipPaths.get(app.name),
-          rebuildConfigStamp: (app) => this.knownAppsWorker.request("rebuildConfigStamp", app, log),
-          fingerprintInputs: (app, zip, tsconfig, dependencies) =>
-            this.knownAppsWorker.request(
-              "fingerprint",
-              [
-                app,
-                { envMode: settings.envMode, rebuildCommand: settings.rebuildCommand },
-                zip,
-                tsconfig,
-                dependencies,
-              ],
-              log,
-            ),
-          persist: async () => {
-            reason = "persist-failed";
-            await this.persistConfirmations();
-            reason = "build-failed";
-          },
-          typesDirectoryChanged: (consumer, alias) => {
-            directoryChanges.push({ consumer, alias });
-          },
-          progress,
-          status: (updates) => {
-            for (const update of updates) {
-              const key = update.settingsKey ?? update.app;
-              if (update.status === "current" || update.status === "cached") currentApps.add(key);
-              else currentApps.delete(key);
-            }
-            status?.(updates);
-          },
-          log,
-        }).finally(() => {
-          report.skipped.push(...skipped);
-          directoriesChanged = this.refreshChangedTypesDirectories(directoryChanges);
-        });
-
-        const changedProducers = new Set([
-          ...report.rebuilt,
-          ...report.failed.map(({ app }) => app),
-        ]);
-        for (const name of changedProducers) this.publishedZipHashes.delete(name);
-        if (changedProducers.size || report.installed.length) {
-          reason = "refresh-failed";
-          const refreshStarted = Date.now();
-          try {
-            const links = linksOf(this.session.loaded);
-            const changedInstalls = new Set(
-              report.installed.map(({ consumer, alias }) => `${consumer}\0${alias}`),
-            );
-            this.observation.invalidateLinks(
-              links
-                .filter(
-                  (link) =>
-                    changedProducers.has(link.remoteName) ||
-                    changedInstalls.has(`${link.consumer}\0${link.alias}`),
-                )
-                .map(linkProbeId),
-            );
-            this.clearTypeCache();
-            this.observation.apply(
-              await this.observation.prepare(this.session.loaded, links, this.session.book),
-            );
-            for (const name of report.rebuilt) this.session.rebuildErrors.delete(name);
-            directoriesChanged = false;
-            this.notify();
-            reason = undefined;
-          } finally {
-            refreshMs = Date.now() - refreshStarted;
-            log.event(reason ? "error" : "info", "types.rebuild.all.refresh", {
-              changed: changedProducers.size,
-              installed: report.installed.length,
-              durationMs: refreshMs,
-              reason,
-            });
+    return this.enqueue(
+      "rebuild-all",
+      async (log) => {
+        if (signal?.aborted) return;
+        const started = Date.now();
+        const report = createRebuildAllReport();
+        // The log includes unchanged consumers as well as cached generations.
+        const currentApps = new Set<string>();
+        let reason: string | undefined = "build-failed";
+        let resolveMs: number | undefined;
+        let refreshMs: number | undefined;
+        const directoryChanges: TypesDirectoryChange[] = [];
+        let directoriesChanged = false;
+        let cancelFailure: { error: unknown } | undefined;
+        try {
+          const settings = readWorkspaceSettings();
+          const appsToBuild = this.session.workspaceGraph?.settings ?? settings.apps;
+          const roots = workspaceRoots();
+          if (!roots.length || !Object.keys(appsToBuild ?? {}).length) {
+            reason = "no-apps";
+            return;
           }
+          onStart?.();
+          const resolveStarted = Date.now();
+          reason = "resolve-failed";
+          const resolved = await this.knownAppsWorker
+            .request(
+              "rebuild",
+              { roots, settings: { ...settings, apps: appsToBuild } },
+              log,
+              signal,
+            )
+            .then(
+              (result) => {
+                resolveMs = Date.now() - resolveStarted;
+                log.event("info", "types.rebuild.all.resolve", {
+                  apps: result.apps.length,
+                  skipped: result.skipped.length,
+                  target: target?.app,
+                  durationMs: resolveMs,
+                });
+                return result;
+              },
+              (error: unknown) => {
+                resolveMs = Date.now() - resolveStarted;
+                if (signal?.aborted && error === signal.reason) throw error;
+                log.event("error", "types.rebuild.all.resolve", {
+                  ...safeError(error),
+                  reason,
+                  target: target?.app,
+                  durationMs: resolveMs,
+                });
+                throw error;
+              },
+            );
+          const { apps, skipped: configIssues, zipPaths } = resolved;
+          if (signal?.aborted) {
+            reason = "cancelled";
+            return report;
+          }
+          reason = "build-failed";
+          const key = target?.settingsKey ?? target?.app;
+          const skipped = target ? configIssues.filter((issue) => issue.app === key) : configIssues;
+          if (
+            target &&
+            !apps.some((app) => app.name === target.app && (app.settingsKey ?? app.name) === key)
+          ) {
+            const issue = {
+              ...(skipped[0] ?? { reason: "Microfrontend configuration changed" }),
+              ...target,
+            };
+            status?.([{ ...issue, status: "skipped" }]);
+            report.skipped.push(issue);
+            reason = undefined;
+            return report;
+          }
+          status?.(skipped.map((issue) => ({ ...issue, status: "skipped" })));
+          log.event("info", "types.rebuild.all.started", {
+            apps: apps.length,
+            target: target?.app,
+          });
+          await rebuildAllTypes({
+            signal,
+            onFinishing,
+            report,
+            apps,
+            target: target?.app,
+            buildConcurrency: settings.buildConcurrency,
+            useBuildCache: settings.useBuildCache,
+            confirmations: this.confirmations,
+            envMode: settings.envMode,
+            rebuildCommand: settings.rebuildCommand,
+            refetchCommand: settings.refetchCommand,
+            zipPathOverride: (app) => zipPaths.get(app.name),
+            rebuildConfigStamp: (app) =>
+              this.knownAppsWorker.request("rebuildConfigStamp", app, log, signal),
+            fingerprintInputs: (app, zip, tsconfig, dependencies) =>
+              this.knownAppsWorker.request(
+                "fingerprint",
+                [
+                  app,
+                  { envMode: settings.envMode, rebuildCommand: settings.rebuildCommand },
+                  zip,
+                  tsconfig,
+                  dependencies,
+                ],
+                log,
+                signal,
+              ),
+            persist: async () => {
+              reason = "persist-failed";
+              await this.persistConfirmations();
+              reason = "build-failed";
+            },
+            typesDirectoryChanged: (consumer, alias) => {
+              directoryChanges.push({ consumer, alias });
+            },
+            progress,
+            status: (updates) => {
+              for (const update of updates) {
+                const key = update.settingsKey ?? update.app;
+                if (update.status === "current" || update.status === "cached") currentApps.add(key);
+                else currentApps.delete(key);
+              }
+              status?.(updates);
+            },
+            log,
+          })
+            .catch((error: unknown) => {
+              if (!signal?.aborted || error === signal.reason) throw error;
+              cancelFailure = { error };
+            })
+            .finally(() => {
+              report.skipped.push(...skipped);
+              directoriesChanged = this.refreshChangedTypesDirectories(directoryChanges);
+            });
+
+          const changedProducers = new Set([
+            ...report.rebuilt,
+            ...report.failed.map(({ app }) => app),
+          ]);
+          const changedInstalls = new Set(
+            report.installed.map(({ consumer, alias }) => `${consumer}\0${alias}`),
+          );
+          const cancelledRunProducers = new Set<string>();
+          if (signal?.aborted) {
+            const unchanged = new Set(report.current);
+            for (const { consumer, alias } of directoryChanges) {
+              if (alias === undefined) {
+                if (!unchanged.has(consumer)) {
+                  changedProducers.add(consumer);
+                  cancelledRunProducers.add(consumer);
+                }
+              } else {
+                changedInstalls.add(`${consumer}\0${alias}`);
+              }
+            }
+          }
+          for (const name of changedProducers) this.publishedZipHashes.delete(name);
+          this.invalidateChangedZipProbes(cancelledRunProducers);
+          if (changedProducers.size || changedInstalls.size) {
+            reason = "refresh-failed";
+            const refreshStarted = Date.now();
+            try {
+              const links = linksOf(this.session.loaded);
+              this.observation.invalidateLinks(
+                links
+                  .filter(
+                    (link) =>
+                      changedProducers.has(link.remoteName) ||
+                      cancelledRunProducers.has(link.consumer) ||
+                      changedInstalls.has(`${link.consumer}\0${link.alias}`),
+                  )
+                  .map(linkProbeId),
+              );
+              this.clearTypeCache();
+              if (!signal?.aborted)
+                this.observation.apply(
+                  await this.observation.prepare(this.session.loaded, links, this.session.book),
+                );
+              for (const name of report.rebuilt) this.session.rebuildErrors.delete(name);
+              directoriesChanged = false;
+              this.notify();
+              reason = undefined;
+            } finally {
+              refreshMs = Date.now() - refreshStarted;
+              log.event(reason ? "error" : "info", "types.rebuild.all.refresh", {
+                changed: changedProducers.size,
+                installed: report.installed.length,
+                durationMs: refreshMs,
+                reason,
+              });
+            }
+          }
+          if (cancelFailure) {
+            reason = "build-failed";
+            throw cancelFailure.error;
+          }
+          reason = signal?.aborted ? "cancelled" : undefined;
+          return report;
+        } catch (error) {
+          if (signal?.aborted && error === signal.reason) {
+            reason = "cancelled";
+            return report;
+          }
+          throw error;
+        } finally {
+          if (directoriesChanged) this.notify();
+          log.event("info", "types.rebuild.all.completed", {
+            rebuilt: report.rebuilt.length,
+            installed: report.installed.length,
+            current: currentApps.size,
+            skipped: report.skipped.length,
+            failed: report.failed.length,
+            reason,
+            target: target?.app,
+            resolveMs,
+            refreshMs,
+            durationMs: Date.now() - started,
+          });
         }
-        reason = undefined;
-        return report;
-      } finally {
-        if (directoriesChanged) this.notify();
-        log.event("info", "types.rebuild.all.completed", {
-          rebuilt: report.rebuilt.length,
-          installed: report.installed.length,
-          current: currentApps.size,
-          skipped: report.skipped.length,
-          failed: report.failed.length,
-          reason,
-          target: target?.app,
-          resolveMs,
-          refreshMs,
-          durationMs: Date.now() - started,
-        });
-      }
-    });
+      },
+      signal,
+    );
   }
 
-  private async rebuildNow(node: DashboardNode | undefined, log: LogContext): Promise<void> {
-    if (!node) return;
+  private async rebuildNow(
+    node: DashboardNode | undefined,
+    log: LogContext,
+    signal?: AbortSignal,
+    onFinishing?: () => void,
+  ): Promise<void> {
+    if (!node || signal?.aborted) return;
     const rootName = node.name;
     const started = Date.now();
     log.event("info", "types.rebuild.started", { app: rootName });
@@ -847,10 +917,13 @@ export class MfDashboardProvider
                 settings: { ...settings, apps: appSettings },
               },
               log,
+              signal,
             )
           ).apps
         : this.session.loaded;
       await rebuildTypes(rootName, {
+        signal,
+        onFinishing,
         log,
         apps,
         book: this.session.book,
@@ -872,6 +945,7 @@ export class MfDashboardProvider
           this.session.clearRebuildError(name);
         },
       }).finally(() => {
+        onFinishing?.();
         directoriesChanged = this.refreshChangedTypesDirectories(directoryChanges);
       });
       this.session.clearRebuildError(rootName);
@@ -880,21 +954,68 @@ export class MfDashboardProvider
         durationMs: Date.now() - started,
       });
     } catch (error) {
+      if (signal?.aborted && error === signal.reason) return;
       log.event("error", "types.rebuild.failed", { app: rootName, ...safeError(error) });
       this.session.noteRebuildError(rootName, String(error));
       directoriesChanged = false;
       return;
     } finally {
-      if (rebuilt.size && readWorkspaceSettings().probeIntervalMs === 0) {
+      const cancelledRunProducers = new Set<string>();
+      const interruptedInstalls = new Set<string>();
+      if (signal?.aborted) {
+        for (const { consumer, alias } of directoryChanges) {
+          if (alias === undefined) {
+            cancelledRunProducers.add(consumer);
+          } else {
+            interruptedInstalls.add(`${consumer}\0${alias}`);
+          }
+        }
+        for (const name of cancelledRunProducers)
+          if (!rebuilt.has(name)) this.publishedZipHashes.delete(name);
+        this.invalidateChangedZipProbes(cancelledRunProducers);
+        if (directoryChanges.length) {
+          this.clearTypeCache();
+          directoriesChanged = true;
+        }
+      }
+      if (signal?.aborted || (rebuilt.size && readWorkspaceSettings().probeIntervalMs === 0)) {
         const affected = linksOf(this.session.loaded).filter(
-          (link) => rebuilt.has(link.consumer) || rebuilt.has(link.remoteName),
+          (link) =>
+            rebuilt.has(link.consumer) ||
+            rebuilt.has(link.remoteName) ||
+            cancelledRunProducers.has(link.consumer) ||
+            cancelledRunProducers.has(link.remoteName) ||
+            interruptedInstalls.has(`${link.consumer}\0${link.alias}`),
         );
         this.observation.invalidateLinks(affected.map(linkProbeId));
         directoriesChanged ||= affected.length > 0;
       }
       if (directoriesChanged) this.notify();
     }
-    await this.reload("rebuild", log);
+    if (!signal?.aborted) await this.reload("rebuild", log);
+  }
+
+  private invalidateChangedZipProbes(producers: ReadonlySet<string>): void {
+    const { apps, links, zips } = this.session.book;
+    const urls = new Set<string>();
+    for (const name of producers) {
+      const id = appProbeId(name);
+      const probe = apps.get(id);
+      if (!probe) continue;
+      apps.set(id, { ...probe, zipMtime: null, zipHash: null });
+      if (probe.zipUrl) {
+        urls.add(probe.zipUrl);
+        zips.delete(probe.zipUrl);
+      }
+    }
+    if (urls.size === 0) return;
+    const affected = [];
+    for (const [id, probe] of links) {
+      if (!probe.zipUrl || !urls.has(probe.zipUrl)) continue;
+      links.set(id, { ...probe, zipMtime: null, zipHash: null });
+      affected.push(id);
+    }
+    this.observation.invalidateLinks(affected);
   }
 
   getTreeItem(element: DashboardNode): vscode.TreeItem {

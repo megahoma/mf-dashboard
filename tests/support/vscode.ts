@@ -117,7 +117,7 @@ export const outputChannels: {
 export const registeredCommands = new Map<string, (...args: unknown[]) => unknown>();
 export const window = {
   async withProgress<T>(
-    _options: { location: { viewId: string }; title: string },
+    _options: { location: { viewId: string }; title?: string },
     task: (progress: { report(message: { message: string }): void }) => Promise<T>,
   ): Promise<T> {
     return task({ report() {} });
