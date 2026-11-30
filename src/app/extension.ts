@@ -221,7 +221,10 @@ export function activate(context: vscode.ExtensionContext): void {
     (...args: Args) =>
       (allowWhileProbing ? searching : discovering) ? undefined : command(...args);
   const localizedActions = {
-    "mf-dashboard.refresh": () => provider.refresh(),
+    "mf-dashboard.refresh": async () =>
+      vscode.window.withProgress({ location: { viewId: "mf-dashboard" } }, () =>
+        provider.refresh(),
+      ),
     "mf-dashboard.discover": runDiscovery,
     "mf-dashboard.useFlat": () => updateLayout("structure", "flat"),
     "mf-dashboard.useTree": () => updateLayout("structure", "tree"),

@@ -186,6 +186,36 @@ async function start(
   };
 }
 
+test("the dashboard shows view progress until a manual refresh finishes", async (t) => {
+  const { root, writeApp } = fixture(t);
+  writeApp("catalog");
+  const { dashboard, session } = await start(t, root, { "mf-dashboard.probeIntervalMs": 0 });
+  await session.discover();
+  const progress = t.mock.method(stub.window, "withProgress");
+  let finish = () => {};
+  const pending = new Promise<void>((resolve) => (finish = resolve));
+  const refresh = t.mock.method(session, "refresh", async (source?: string) => {
+    if (source === "manual") await pending;
+  });
+  await dashboard.refresh("graph");
+  assert.equal(progress.mock.callCount(), 0);
+  let finished = false;
+  const manual = Promise.resolve(stub.registeredCommands.get("mf-dashboard.refresh.ru")!()).then(
+    () => (finished = true),
+  );
+  try {
+    await delay(0);
+    assert.equal(refresh.mock.calls.at(-1)?.arguments[0], "manual");
+    assert.deepEqual(progress.mock.calls[0]?.arguments[0], {
+      location: { viewId: "mf-dashboard" },
+    });
+    assert.equal(finished, false);
+  } finally {
+    finish();
+    await manual;
+  }
+});
+
 test("the types tree shows localized loading until its first populated read", async (t) => {
   const { root, writeApp } = fixture(t);
   writeApp("catalog");
