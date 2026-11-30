@@ -47,14 +47,17 @@ export function createConfirmationStore(snapshot?: ConfirmationSnapshot): Confir
       return record ? copyGeneration(record) : null;
     },
     saveGeneration(name, sourceFingerprint, zipHash, builtDependencyHashes, local, builtAt) {
-      generations.set(name, {
+      generations.set(
         name,
-        sourceFingerprint,
-        zipHash,
-        builtDependencyHashes: { ...builtDependencyHashes },
-        ...(local && { local: { ...local } }),
-        ...(builtAt !== undefined && { builtAt }),
-      });
+        copyGeneration({
+          name,
+          sourceFingerprint,
+          zipHash,
+          builtDependencyHashes,
+          ...(local && { local }),
+          ...(builtAt !== undefined && { builtAt }),
+        }),
+      );
     },
     generationConfirmed(name, sourceFingerprint, zipHash, builtDependencyHashes) {
       const record = generations.get(name);
@@ -94,6 +97,13 @@ function copyGeneration(record: GenerationConfirmation): GenerationConfirmation 
   return {
     ...record,
     builtDependencyHashes: { ...record.builtDependencyHashes },
-    ...(record.local && { local: { ...record.local } }),
+    ...(record.local && {
+      local: {
+        ...record.local,
+        ...(record.local.dependencyTypes && {
+          dependencyTypes: { ...record.local.dependencyTypes },
+        }),
+      },
+    }),
   };
 }

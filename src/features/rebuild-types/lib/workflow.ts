@@ -1,4 +1,4 @@
-import { sourceIdentity } from "../../../entities/federated-types/index.ts";
+import { sourceIdentityAsync } from "../../../entities/federated-types/index.ts";
 import { hashManifestZip } from "../../../entities/microfrontend/index.ts";
 import { noLog } from "../../../shared/config/logging.ts";
 import { safeError } from "../../../shared/lib/logging.ts";
@@ -104,8 +104,22 @@ export async function rebuildTypes(
       context.settings["mf-dashboard.apps"]?.[app.settingsKey ?? app.name]?.manifestPath,
       app.manifestPath,
     );
-    const sources = sourceIdentity(app.folder, app.tsconfig, app.typesFolder, log);
+    const readSources = () =>
+      sourceIdentityAsync(app.folder, app.tsconfig, app.typesFolder, log, true);
+    const sources = await readSources();
     const inputs = inputsFingerprint(app, context.settings, null, sources.tsconfigFingerprint, []);
+    let checkedBeforePublish = false;
+    const verifySources = async () => {
+      const after = await readSources();
+      if (
+        sources.fingerprint !== after.fingerprint ||
+        inputs !== inputsFingerprint(app, context.settings, null, after.tsconfigFingerprint, [])
+      ) {
+        throw new Error(
+          `Sources or build configuration changed during type generation: ${app.name}`,
+        );
+      }
+    };
     let zipHash: string;
     try {
       if (context.settings.rebuildCommand.trim() !== "") {
@@ -122,27 +136,29 @@ export async function rebuildTypes(
         ).zipHash;
       } else {
         zipHash = (
-          await operations.generateFederatedTypes({
-            appDir: app.folder,
-            name: app.name,
-            configFile: app.buildConfigFile ?? app.configFile,
-            ...(app.bundler && { bundler: app.bundler }),
-            ...(app.launchEnvironment ?? { envMode: context.settings.envMode }),
-            port: app.port,
-            manifestPath,
-          })
+          await operations.generateFederatedTypes(
+            {
+              appDir: app.folder,
+              name: app.name,
+              configFile: app.buildConfigFile ?? app.configFile,
+              configInputs: app.configInputs,
+              configDependencies: app.configDependencies,
+              ...(app.bundler && { bundler: app.bundler }),
+              ...(app.launchEnvironment ?? { envMode: context.settings.envMode }),
+              port: app.port,
+              manifestPath,
+            },
+            async () => {
+              await verifySources();
+              checkedBeforePublish = true;
+            },
+          )
         ).zipHash;
       }
     } finally {
       context.typesDirectoryChanged?.(app.name);
     }
-    const after = sourceIdentity(app.folder, app.tsconfig, app.typesFolder, log);
-    if (
-      sources.fingerprint !== after.fingerprint ||
-      inputs !== inputsFingerprint(app, context.settings, null, after.tsconfigFingerprint, [])
-    ) {
-      throw new Error(`Sources or build configuration changed during type generation: ${app.name}`);
-    }
+    if (!checkedBeforePublish) await verifySources();
     log.event("debug", "types.generate.completed", { app: app.name });
     published.set(app.name, zipHash);
     const { dependencyZipHashes } = dependencyEvidence(app, apps, book, published);

@@ -24,8 +24,14 @@ import {
   type RebuildAllReport,
   type RebuildAppStatus,
 } from "../models/all.ts";
-import type { GenerationTimings, LocalGeneratedZip } from "../models/generate.ts";
-import { runRebuildCommand } from "./command.ts";
+import type { CacheBypass, CacheReason } from "../models/compiler-inputs.ts";
+import type {
+  GenerationTimings,
+  LocalGeneratedZip,
+  LocalGenerationInput,
+} from "../models/generate.ts";
+import { declaredCompilerInputs, rebuildLocalArchive } from "./build-cache.ts";
+import { rebuildCommandLine, runRebuildCommand } from "./command.ts";
 import { generateLocalFederatedTypes } from "./generate.mts";
 import { generatedZip, zipRevision } from "./generated-zip.ts";
 import { inputsFingerprint, rebuildConfigFingerprint } from "./inputs-fingerprint.ts";
@@ -175,10 +181,14 @@ export async function rebuildAllTypes(
     };
     let outcome: RebuildAppStatus["status"] | undefined = "failed";
     let generationTimings: GenerationTimings | undefined;
+    let cacheReason: CacheReason | undefined;
+    let changedDependencies: string | undefined;
     const recordApp = () => {
       log.event("info", "types.rebuild.all.app", {
         app: app.name,
         status: outcome,
+        cacheReason,
+        changedDependencies,
         index: index + 1,
         total,
         durationMs: Date.now() - appStarted,
@@ -334,84 +344,147 @@ export async function rebuildAllTypes(
       const fingerprint = (tsconfig: string) =>
         context.fingerprintInputs?.(app, customZipPath, tsconfig, dependencyInputs) ??
         inputsFingerprint(app, context, customZipPath, tsconfig, dependencyInputs);
+      const declaredCacheInputs = context.declaredCacheInputs?.(app);
+      const readSources = () =>
+        sourceIdentityAsync(
+          app.folder,
+          app.tsconfig,
+          app.typesFolder,
+          log,
+          declaredCacheInputs !== undefined,
+        );
       const { sources, inputs } = await measured(
         async () => {
-          const sources = await sourceIdentityAsync(app.folder, app.tsconfig, app.typesFolder, log);
+          const sources = await readSources();
           const inputs = await fingerprint(sources.tsconfigFingerprint);
           await verifyConfig(app);
           return { sources, inputs };
         },
         (durationMs) => (phases.prepareMs += durationMs),
       );
-      let zip: LocalGeneratedZip;
-      let localFingerprint: string | null = inputs;
-      let current = false;
-      const previous =
-        customZipPath === null && context.useBuildCache !== false && app.name !== context.target
-          ? confirmations.generation(app.name)
-          : undefined;
+      let verifiedBeforePublish = false;
+      const verifyGeneration = () =>
+        measured(
+          async () => {
+            const after = await readSources();
+            if (
+              after.fingerprint !== sources.fingerprint ||
+              (await fingerprint(after.tsconfigFingerprint)) !== inputs
+            )
+              throw new Error(CHANGED_CONFIG);
+            for (const [destination, installedFingerprint] of installedInputs) {
+              const evidence = await readInstalledEvidenceAsync(destination, log, true);
+              if (evidence.filesFingerprint !== installedFingerprint)
+                throw new Error("Installed dependency types changed during type generation");
+            }
+            await verifyConfig(app);
+          },
+          (durationMs) => (phases.verifyMs += durationMs),
+        );
+      const previous = confirmations.generation(app.name);
+      const cacheBypass: CacheBypass | undefined =
+        context.useBuildCache === false
+          ? "cache-disabled"
+          : app.name === context.target
+            ? "forced-rebuild"
+            : previous && previous.sourceFingerprint !== sources.fingerprint
+              ? "source-changed"
+              : undefined;
+      const generation: LocalGenerationInput = {
+        appDir: app.folder,
+        name: app.name,
+        configFile: app.buildConfigFile ?? app.configFile,
+        configInputs: app.configInputs,
+        configDependencies: app.configDependencies,
+        ...(app.bundler && { bundler: app.bundler }),
+        ...(app.launchEnvironment ?? {
+          envMode: context.envMode,
+          ...(customZipPath === null &&
+            app.bundler !== "rslib" && {
+              env: readModeEnv(app.folder, context.envMode),
+            }),
+        }),
+        workspaceFingerprint: inputs,
+        confirmed:
+          !cacheBypass && previous?.local
+            ? { ...previous.local, zipHash: previous.zipHash }
+            : undefined,
+        cacheBypass,
+        declaredCacheInputs,
+        ...(parallel && { parallel }),
+      };
+      let result;
       const generateStarted = Date.now();
       try {
         if (customZipPath !== null) {
-          const before = zipRevision(customZipPath);
-          await io.runRebuildCommand(app, command, log);
-          zip = await generatedZip(customZipPath, before, app.folder);
-        } else {
-          const confirmed =
-            previous?.local && previous.sourceFingerprint === sources.fingerprint
-              ? { ...previous.local, zipHash: previous.zipHash }
-              : undefined;
-          const environment = app.launchEnvironment ?? {
-            envMode: context.envMode,
-            ...(app.bundler !== "rslib" && { env: readModeEnv(app.folder, context.envMode) }),
-          };
-          const result = await io.generateLocalFederatedTypes(
-            {
-              appDir: app.folder,
-              name: app.name,
-              configFile: app.buildConfigFile ?? app.configFile,
-              ...(app.bundler && { bundler: app.bundler }),
-              ...environment,
-              workspaceFingerprint: inputs,
-              confirmed,
-              ...(parallel && { parallel }),
+          const custom = declaredCompilerInputs(
+            app.folder,
+            [
+              "shell",
+              rebuildCommandLine(app, command),
+              process.platform,
+              process.execPath,
+              process.version,
+            ],
+            declaredCacheInputs,
+            { reason: "custom-inputs-required", allowDeclaredOnly: true },
+          );
+          result = await rebuildLocalArchive(
+            generation,
+            customZipPath,
+            custom.inputs ?? null,
+            async () => {
+              const before = zipRevision(customZipPath);
+              await io.runRebuildCommand(app, command, log);
+              return generatedZip(customZipPath, before, app.folder);
             },
+            undefined,
+            custom.reason,
+          );
+        } else {
+          result = await io.generateLocalFederatedTypes(
+            generation,
             undefined,
             (timings) => {
               generationTimings = timings;
             },
+            async () => {
+              await verifyGeneration();
+              verifiedBeforePublish = true;
+            },
           );
-          const { timings, ...archive } = result;
-          generationTimings = timings;
-          zip = archive;
-          localFingerprint = result.inputsFingerprint;
-          current = result.current;
         }
       } finally {
         phases.generateMs += Date.now() - generateStarted;
         context.typesDirectoryChanged?.(app.name);
       }
-      const builtAt = current ? previous?.builtAt : Date.now();
-      await measured(
-        async () => {
-          const after = await sourceIdentityAsync(app.folder, app.tsconfig, app.typesFolder, log);
-          if (
-            after.fingerprint !== sources.fingerprint ||
-            (await fingerprint(after.tsconfigFingerprint)) !== inputs
-          )
-            throw new Error(CHANGED_CONFIG);
-          for (const [destination, installedFingerprint] of installedInputs) {
-            const evidence = await readInstalledEvidenceAsync(destination, log, true);
-            if (evidence.filesFingerprint !== installedFingerprint)
-              throw new Error("Installed dependency types changed during type generation");
-          }
-          await verifyConfig(app);
-        },
-        (durationMs) => (phases.verifyMs += durationMs),
+      const { current, timings } = result;
+      // Custom ZIPs are also used as local evidence for comparison with a published archive.
+      const localFingerprint = result.inputsFingerprint ?? (customZipPath !== null ? inputs : null);
+      const zip: LocalGeneratedZip = { zipPath: result.zipPath, zipHash: result.zipHash };
+      generationTimings = timings;
+      cacheReason = result.cacheReason;
+      const dependencyTypes = Object.fromEntries(
+        dependencyInputs.map(([alias, , hash]) => [alias, hash]),
       );
+      const priorTypes = previous?.local?.dependencyTypes;
+      if (priorTypes && (cacheReason === "inputs-changed" || cacheReason === "source-changed")) {
+        changedDependencies =
+          [...new Set([...Object.keys(priorTypes), ...Object.keys(dependencyTypes)])]
+            .filter(
+              (alias) =>
+                Object.hasOwn(priorTypes, alias) !== Object.hasOwn(dependencyTypes, alias) ||
+                priorTypes[alias] !== dependencyTypes[alias],
+            )
+            .sort()
+            .join(",") || undefined;
+      }
+      const builtAt = current ? previous?.builtAt : Date.now();
+      if (!verifiedBeforePublish) await verifyGeneration();
       zips.set(app.name, zip);
       if (
         !current ||
+        !priorTypes ||
         !confirmations.generationConfirmed(
           app.name,
           sources.fingerprint,
@@ -425,7 +498,12 @@ export async function rebuildAllTypes(
           zip.zipHash,
           dependencyHashes,
           localFingerprint
-            ? { zipPath: zip.zipPath, inputsFingerprint: localFingerprint }
+            ? {
+                zipPath: zip.zipPath,
+                inputsFingerprint: localFingerprint,
+                ...(result.apiHash && { apiHash: result.apiHash }),
+                dependencyTypes,
+              }
             : undefined,
           builtAt,
         );

@@ -23,7 +23,7 @@ parentPort!.on("message", async (task: EvidenceTask) => {
   try {
     switch (task.kind) {
       case "sources":
-        reply.value = sourceIdentity(task.folder, task.tsconfig, task.typesFolder, log);
+        reply.value = sourceIdentity(task.folder, task.tsconfig, task.typesFolder, log, task.fresh);
         break;
       case "sources-for-file":
         reply.value = sourceIdentity(task.folder, task.tsconfig, task.typesFolder, log, task.file);

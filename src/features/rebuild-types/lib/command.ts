@@ -5,6 +5,15 @@ import { LocatedError } from "../../../shared/models/source-problem.ts";
 import { REBUILD_TIMEOUT_MS } from "../config/command.ts";
 import { compilerProblems, COMPILER_OUTPUT_LIMIT } from "./compiler-problems.mts";
 
+export function rebuildCommandLine(app: LocalApp, template: string): string {
+  return fillTemplate(template, {
+    folder: app.folder,
+    name: app.name,
+    port: app.port == null ? "" : String(app.port),
+    tsconfig: app.tsconfig ?? "",
+  });
+}
+
 export async function runRebuildCommand(
   app: LocalApp,
   template: string,
@@ -13,12 +22,7 @@ export async function runRebuildCommand(
 ): Promise<void> {
   const started = Date.now();
   log.event("debug", "shell.started", { app: app.name, kind: "rebuild" });
-  const command = fillTemplate(template, {
-    folder: app.folder,
-    name: app.name,
-    port: app.port == null ? "" : String(app.port),
-    tsconfig: app.tsconfig ?? "",
-  });
+  const command = rebuildCommandLine(app, template);
   const chunks: Record<"stdout" | "stderr", Buffer[]> = { stdout: [], stderr: [] };
   let remaining = COMPILER_OUTPUT_LIMIT;
   const code = await run(command, app.folder, REBUILD_TIMEOUT_MS, (chunk, stream) => {

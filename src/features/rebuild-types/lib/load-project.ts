@@ -21,9 +21,11 @@ import type {
   GenerationInput,
   MeasureGenerationPhase,
   MfOptions,
+  PreparedGeneratedZip,
   RsbuildConfigExport,
 } from "../models/generate.ts";
-import { generatedZip, zipRevision } from "./generated-zip.ts";
+import type { CompilerOutput } from "../models/compiler-inputs.ts";
+import { generatedZip, type stageTypesOutput, zipRevision } from "./generated-zip.ts";
 
 export async function prepareGeneration(input: GenerationInput) {
   try {
@@ -119,11 +121,53 @@ async function prepare(input: GenerationInput) {
     mfRequire,
     remote: dtsManagerOptions?.remote,
     compilerCwd: configuredDts?.cwd,
-    generate(measure: MeasureGenerationPhase) {
+    generate(
+      measure: MeasureGenerationPhase,
+      inputs?: CompilerOutput,
+      staged?: ReturnType<typeof stageTypesOutput>,
+    ): Promise<PreparedGeneratedZip> {
       return captureCompilerProblems(async () => {
+        if (staged) {
+          try {
+            await measure("compileMs", () =>
+              dts.generateTypesAPI({
+                dtsManagerOptions: { ...dtsManagerOptions, remote: staged.options },
+              }),
+            );
+          } catch (error) {
+            const sdkRequire = createRequire(mfRequire.resolve("@module-federation/dts-plugin"));
+            const { TEMP_DIR } = sdkRequire("@module-federation/sdk") as { TEMP_DIR: string };
+            throw staged.repairReplay(
+              error,
+              path.resolve(
+                input.appDir,
+                configuredDts?.cwd ?? input.appDir,
+                "node_modules",
+                TEMP_DIR,
+              ),
+            );
+          }
+          return measure("zipMs", () => staged.preparePublication());
+        }
         const before = zipRevision(zipPath);
-        // Same API as `mf dts` in @module-federation/cli@2.9.1, including afterGenerate.
-        await measure("compileMs", () => dts.generateTypesAPI({ dtsManagerOptions }));
+        // TypeScript's incremental cache does not track changes to declaration transformers.
+        const build = inputs?.freshBuildInfo
+          ? mkdtempSync(path.join(tmpdir(), "mf-build-info-"))
+          : undefined;
+        try {
+          const options = build
+            ? {
+                ...dtsManagerOptions,
+                remote: {
+                  ...dtsManagerOptions?.remote,
+                  compilerInstance: `${dtsManagerOptions?.remote?.compilerInstance ?? "tspc"} --tsBuildInfoFile ${JSON.stringify(path.join(build, "compiler.tsbuildinfo"))}`,
+                },
+              }
+            : dtsManagerOptions;
+          await measure("compileMs", () => dts.generateTypesAPI({ dtsManagerOptions: options }));
+        } finally {
+          if (build) rmSync(build, { recursive: true, force: true });
+        }
         return measure("zipMs", () => generatedZip(zipPath, before, input.appDir));
       });
     },

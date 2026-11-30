@@ -1,8 +1,11 @@
 import { fork } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { hashManifestZip } from "../../../entities/microfrontend/index.ts";
+import { errorMessage } from "../../../shared/lib/errors.ts";
 import { createSerialQueue } from "../../../shared/lib/queue.ts";
 import { isRecord } from "../../../shared/lib/record.ts";
 import { stopProcessTree } from "../../../shared/lib/shell.ts";
@@ -13,6 +16,7 @@ import { REBUILD_TIMEOUT_MS } from "../config/command.ts";
 import { REBUILD_HINT } from "../config/generate.ts";
 import {
   emptyGenerationPhaseTimings,
+  GENERATION_REGISTRY_ENV,
   type GeneratedZip,
   type GenerationInput,
   type GenerationMessage,
@@ -24,6 +28,7 @@ import {
   type GenerationTimings,
   type LocalGenerationInput,
   type LocalGenerationResult,
+  type PublicationDecision,
 } from "../models/generate.ts";
 
 const oneGeneration = createSerialQueue();
@@ -36,6 +41,7 @@ function isDuration(value: unknown): value is number {
 function isGenerationMessage(value: unknown): value is GenerationMessage {
   if (!isRecord(value)) return false;
   const { kind, timings, activePhase, result, error } = value;
+  if (kind === "mf-dashboard.before-publish") return true;
   if (!isRecord(timings) || !phaseNames.every((phase) => isDuration(timings[phase]))) return false;
   if (kind === "mf-dashboard.generation-progress") {
     return (
@@ -51,12 +57,14 @@ function isGenerationMessage(value: unknown): value is GenerationMessage {
       (value.problems === undefined || Array.isArray(value.problems))
     );
   if (!isRecord(result) || !isRecord(result.archive)) return false;
-  const { zipPath, zipHash, inputsFingerprint, current } = result.archive;
+  const { zipPath, zipHash, apiHash, inputsFingerprint, current, cacheReason } = result.archive;
   return (
     typeof zipPath === "string" &&
     typeof zipHash === "string" &&
+    (apiHash === undefined || typeof apiHash === "string") &&
     (typeof inputsFingerprint === "string" || inputsFingerprint === null) &&
     typeof current === "boolean" &&
+    (typeof cacheReason === "string" || cacheReason === undefined) &&
     (typeof result.port === "number" || result.port === null)
   );
 }
@@ -65,6 +73,7 @@ export function generateLocalFederatedTypes(
   input: LocalGenerationInput,
   timeoutMs = REBUILD_TIMEOUT_MS,
   onFailureTimings?: (timings: GenerationTimings) => void,
+  beforePublish?: () => Promise<void>,
 ): Promise<LocalGenerationResult> {
   const queuedAt = performance.now();
   const run = async () => {
@@ -77,7 +86,12 @@ export function generateLocalFederatedTypes(
       processMs: Math.round(performance.now() - started),
     });
     try {
-      const { archive } = await runGenerationProcess(input, timeoutMs, (value) => (phases = value));
+      const { archive } = await runGenerationProcess(
+        input,
+        timeoutMs,
+        (value) => (phases = value),
+        beforePublish,
+      );
       return { ...archive, timings: timings() };
     } catch (error) {
       onFailureTimings?.(timings());
@@ -91,10 +105,13 @@ function runGenerationProcess(
   input: GenerationRequest,
   timeoutMs: number,
   onTimings?: (timings: GenerationPhaseTimings) => void,
+  beforePublish?: () => Promise<void>,
 ): Promise<GenerationResult> {
   let progress: GenerationProgress = { timings: emptyGenerationPhaseTimings() };
   let progressReceivedAt = 0;
   let timedOutAt: number | undefined;
+  let safeToClean = true;
+  const registry = mkdtempSync(path.join(tmpdir(), "mf-generation-"));
   return new Promise<GenerationResult>((resolve, reject) => {
     const bundled = typeof __dirname === "string";
     const entry = bundled
@@ -103,12 +120,13 @@ function runGenerationProcess(
     // The SDK and project config use process.cwd() and process.env during generation.
     const child = fork(entry, [], {
       cwd: input.appDir,
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", [GENERATION_REGISTRY_ENV]: registry },
       execArgv: bundled ? [] : undefined,
       stdio: ["ignore", "ignore", "ignore", "ipc"],
       detached: process.platform !== "win32",
     });
     let reply: GenerationReply | undefined;
+    let publicationRequested = false;
     const timer = setTimeout(() => {
       timedOutAt = performance.now();
       void stopProcessTree(child.pid).then(
@@ -120,13 +138,31 @@ function runGenerationProcess(
               timeoutMs,
             }),
           ),
-        (cause: unknown) =>
-          reject(new Error("Could not stop timed-out type generator process tree", { cause })),
+        (cause: unknown) => {
+          safeToClean = false;
+          reject(new Error("Could not stop timed-out type generator process tree", { cause }));
+        },
       );
     }, timeoutMs);
     child.on("message", (message: unknown) => {
       if (timedOutAt !== undefined || reply || !isGenerationMessage(message)) return;
-      if (message.kind === "mf-dashboard.generation-progress") {
+      if (message.kind === "mf-dashboard.before-publish") {
+        if (publicationRequested) return;
+        publicationRequested = true;
+        const sendDecision = (error?: string) => {
+          if (timedOutAt !== undefined || reply || !child.connected) return;
+          child.send(
+            { kind: "mf-dashboard.publish-decision", error } satisfies PublicationDecision,
+            () => {},
+          );
+        };
+        void Promise.resolve()
+          .then(beforePublish)
+          .then(
+            () => sendDecision(),
+            (error: unknown) => sendDecision(errorMessage(error)),
+          );
+      } else if (message.kind === "mf-dashboard.generation-progress") {
         progressReceivedAt = performance.now();
         progress = message;
       } else {
@@ -160,6 +196,20 @@ function runGenerationProcess(
       }
     });
   }).finally(() => {
+    if (safeToClean) {
+      try {
+        const output = readFileSync(path.join(registry, "output"), { encoding: "utf8", flag: "r" });
+        if (
+          path.isAbsolute(output) &&
+          path.basename(output) === `.mf-stage-${path.basename(registry)}`
+        )
+          rmSync(output, { recursive: true, force: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      } finally {
+        rmSync(registry, { recursive: true, force: true });
+      }
+    }
     if (!onTimings) return;
     const { prepareMs, inputsMs, compileMs, zipMs } = progress.timings;
     const timings = { prepareMs, inputsMs, compileMs, zipMs };
@@ -174,9 +224,15 @@ function runGenerationProcess(
 
 export function generateFederatedTypes(
   input: GenerationInput & { port: number | null; manifestPath: string },
+  beforePublish?: () => Promise<void>,
 ): Promise<GeneratedZip> {
   return oneGeneration(async () => {
-    const { archive, port: configuredPort } = await runGenerationProcess(input, REBUILD_TIMEOUT_MS);
+    const { archive, port: configuredPort } = await runGenerationProcess(
+      input,
+      REBUILD_TIMEOUT_MS,
+      undefined,
+      beforePublish,
+    );
     const { zipPath, zipHash } = archive;
     const port = input.port ?? configuredPort;
     if (port == null)

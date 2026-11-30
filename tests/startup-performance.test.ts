@@ -15,6 +15,7 @@ import type {
 } from "vscode";
 import { developmentFederationConfig, localApp } from "./support/app.ts";
 import * as stub from "./support/vscode.ts";
+import { zipFixture } from "./support/zip.ts";
 import { defaultWorkspaceSettings } from "../src/features/init-settings/lib/defaults.ts";
 import {
   appProbeId,
@@ -599,6 +600,68 @@ test("refresh keeps the saved graph while an explicit build reports changed conf
     /Duplicate Module Federation name: alpha/.test(String(item.tooltip)),
   );
   assert.deepEqual(conflicts.map((item) => item.label).sort(), ["alpha", "alpha (beta)"]);
+});
+
+test("the types build command accepts proxied VS Code cache settings", async (t) => {
+  const { root } = fixture(t);
+  const folder = path.join(root, "catalog");
+  fs.mkdirSync(folder);
+  fs.writeFileSync(
+    path.join(folder, "rslib.config.ts"),
+    `export default {
+      server: { port: 4100 },
+      lib: [{ format: "mf", plugins: [pluginModuleFederation({
+        name: "catalog", exposes: { ".": "./index.ts" }, dts: { consumeTypes: false }
+      })] }]
+    };`,
+  );
+  const bytes = zipFixture([{ file: "index.d.ts", text: "export type Catalog = string;" }]);
+  const decoder = path.join(root, "node_modules", "adm-zip");
+  fs.mkdirSync(decoder, { recursive: true });
+  fs.writeFileSync(
+    path.join(decoder, "index.js"),
+    `module.exports = class {
+      constructor(bytes) {
+        const start = 30 + bytes.readUInt16LE(26);
+        this.content = bytes.subarray(start, start + bytes.readUInt32LE(18));
+      }
+      getEntries() { return [{ entryName: "index.d.ts", isDirectory: false }]; }
+      extractAllTo(dir) { require("node:fs").writeFileSync(dir + "/index.d.ts", this.content); }
+    };`,
+  );
+  fs.writeFileSync(path.join(folder, "index.ts"), "export type Catalog = string;");
+  fs.writeFileSync(
+    path.join(folder, "build.cjs"),
+    `require("node:fs").writeFileSync("catalog-types.zip", Buffer.from(${JSON.stringify(bytes.toString("base64"))}, "base64"));`,
+  );
+  const { session, channel } = await start(t, root, {
+    "mf-dashboard.probeIntervalMs": 0,
+    "mf-dashboard.apps": {
+      catalog: {
+        path: "catalog",
+        configFile: "rslib.config.ts",
+        typesZipPath: "catalog-types.zip",
+      },
+    },
+    "mf-dashboard.commands.rebuildTypes": `"${process.execPath}" build.cjs`,
+    "mf-dashboard.types.cacheInputs": new Proxy(
+      { catalog: new Proxy({ files: new Proxy(["build.cjs"], {}) }, {}) },
+      {},
+    ),
+  });
+  await session.discover();
+  const rebuild = stub.registeredCommands.get("mf-dashboard.rebuildAllTypes")!;
+  await rebuild();
+  assert.ok(
+    channel.messages.some((line) => line.includes("status=rebuilt")),
+    channel.messages.join("\n"),
+  );
+  assert.deepEqual(fs.readFileSync(path.join(folder, "catalog-types.zip")), bytes);
+  await rebuild();
+  assert.ok(
+    channel.messages.some((line) => line.includes("status=cached")),
+    channel.messages.join("\n"),
+  );
 });
 
 test("deleting the graph clears the types report, while clearing legacy settings keeps the graph", async (t) => {

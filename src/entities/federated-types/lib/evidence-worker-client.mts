@@ -105,8 +105,9 @@ export function sourceIdentityAsync(
   tsconfig: string | null,
   typesFolder: string,
   log: LogContext = noLog,
+  fresh = false,
 ): Promise<SourceIdentity> {
-  return runEvidenceTask({ kind: "sources", folder, tsconfig, typesFolder }, log);
+  return runEvidenceTask({ kind: "sources", folder, tsconfig, typesFolder, fresh }, log);
 }
 
 export function sourceContainsAsync(
