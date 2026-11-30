@@ -13,8 +13,10 @@ import { stopProcessTree } from "../../../shared/lib/shell.ts";
 import { localManifestUrl } from "../../../shared/lib/urls.ts";
 import { DiagnosticError } from "../../../shared/models/diagnostic-error.ts";
 import { LocatedError } from "../../../shared/models/source-problem.ts";
+import { isCompilerTrace } from "../compiler-discovery.mts";
 import { REBUILD_TIMEOUT_MS } from "../config/command.ts";
 import { REBUILD_HINT } from "../config/generate.ts";
+import type { CompilerDiscovery } from "../models/compiler-inputs.ts";
 import {
   emptyGenerationPhaseTimings,
   GENERATION_REGISTRY_ENV,
@@ -77,6 +79,7 @@ function isGenerationMessage(value: unknown): value is GenerationMessage {
     inputsFingerprint,
     current,
     cacheReason,
+    compilerResolutionReused,
   } = result.archive;
   return (
     typeof zipPath === "string" &&
@@ -85,8 +88,25 @@ function isGenerationMessage(value: unknown): value is GenerationMessage {
     (retainedTypesFingerprint === undefined || typeof retainedTypesFingerprint === "string") &&
     (typeof inputsFingerprint === "string" || inputsFingerprint === null) &&
     typeof current === "boolean" &&
+    (compilerResolutionReused === undefined || compilerResolutionReused === true) &&
     (typeof cacheReason === "string" || cacheReason === undefined) &&
     (typeof result.port === "number" || result.port === null)
+  );
+}
+
+const compilerDiscoveries = new Map<string, CompilerDiscovery>();
+
+function isCompilerDiscovery(value: unknown): value is CompilerDiscovery {
+  if (!isRecord(value) || !isRecord(value.resolution)) return false;
+  const { files, packageManifests } = value.resolution;
+  return (
+    typeof value.key === "string" &&
+    typeof value.shownConfig === "string" &&
+    Array.isArray(files) &&
+    files.every((file) => typeof file === "string" && path.isAbsolute(file)) &&
+    Array.isArray(packageManifests) &&
+    packageManifests.every((file) => typeof file === "string" && path.isAbsolute(file)) &&
+    isCompilerTrace(value.reads)
   );
 }
 
@@ -108,13 +128,20 @@ export function generateLocalFederatedTypes(
       processMs: Math.round(performance.now() - started),
     });
     try {
-      const { archive } = await runGenerationProcess(
-        input,
+      const key = JSON.stringify([input.appDir, input.configFile]);
+      const { archive, compilerDiscovery } = await runGenerationProcess(
+        { ...input, compilerDiscovery: compilerDiscoveries.get(key) },
         timeoutMs,
         (value) => (phases = value),
         signal,
         beforePublish,
       );
+      compilerDiscoveries.delete(key);
+      if (isCompilerDiscovery(compilerDiscovery)) {
+        compilerDiscoveries.set(key, compilerDiscovery);
+        if (compilerDiscoveries.size > 128)
+          compilerDiscoveries.delete(compilerDiscoveries.keys().next().value!);
+      }
       return { ...archive, timings: timings() };
     } catch (error) {
       onFailureTimings?.(timings());

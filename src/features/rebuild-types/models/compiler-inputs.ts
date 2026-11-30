@@ -1,3 +1,12 @@
+import type { CompilerRead } from "../compiler-discovery.mts";
+
+export type CompilerDiscovery = {
+  key: string;
+  shownConfig: string;
+  resolution: { files: string[]; packageManifests: string[] };
+  reads: CompilerRead[];
+};
+
 export type CompilerRemoteOptions = {
   context?: string;
   typesFolder?: string;
@@ -25,6 +34,7 @@ export type CompilerInputs = CompilerOutput & {
   packageManifests?: readonly string[];
   declaredFiles?: readonly string[];
   retainedTypesPath?: string;
+  discovery?: CompilerDiscovery;
   env?: readonly string[];
   writePaths?: () => Promise<{ paths: readonly string[]; declarationTrees: readonly string[] }>;
 };

@@ -23,6 +23,10 @@ import {
   type LocalApp,
 } from "../src/entities/microfrontend/index.ts";
 import { verifyTypeInstalls } from "../src/features/observe-types/lib/verify.ts";
+import {
+  compilerReadsUnchanged,
+  sourceMapSupportReads,
+} from "../src/features/rebuild-types/compiler-discovery.mts";
 import { rebuildAllTypes } from "../src/features/rebuild-types/lib/all.ts";
 import { rebuildLocalArchive } from "../src/features/rebuild-types/lib/build-cache.ts";
 import { runRebuildCommand } from "../src/features/rebuild-types/lib/command.ts";
@@ -35,6 +39,7 @@ import {
   type RebuildAllContext,
   type RebuildAppStatus,
 } from "../src/features/rebuild-types/models/all.ts";
+import type { CompilerInputs } from "../src/features/rebuild-types/models/compiler-inputs.ts";
 import {
   generateFederatedTypes,
   generateLocalFederatedTypes,
@@ -5271,6 +5276,183 @@ fs.writeFileSync("build/types/@mf-types.zip", Buffer.from([0x50, 0x4b, 3, 4, 1])
     f.confirmations.generation("catalog")?.local?.zipPath,
     path.join(folder, "build/types/@mf-types.zip"),
   );
+});
+
+test("a patched compiler probes resolution again when a missing import candidate appears", async (t) => {
+  const { name, folder } = fixture(t).app("gallery", 4501);
+  const configFile = path.join(folder, "rsbuild.config.cjs");
+  const source = path.join(folder, "index.ts");
+  const fallback = path.join(path.dirname(folder), "fallback.d.ts");
+  const preferred = path.join(path.dirname(folder), "preferred.d.ts");
+  fs.writeFileSync(source, 'export type { Color } from "palette";');
+  fs.writeFileSync(fallback, 'export type Color = "ochre";');
+  fs.writeFileSync(path.join(folder, "tsconfig.json"), '{"files":["index.ts"]}');
+  fs.writeFileSync(
+    configFile,
+    `const { pluginModuleFederation } = require("@module-federation/rsbuild-plugin");
+module.exports = { plugins: [pluginModuleFederation({
+  name: ${JSON.stringify(name)}, exposes: { ".": "./index.ts" },
+  dts: { generateTypes: { generateAPITypes: false } },
+})] };
+`,
+  );
+  const choose = `(() => {
+  try { fs.accessSync(${JSON.stringify(preferred)}); return ${JSON.stringify(preferred)}; }
+  catch { return ${JSON.stringify(fallback)}; }
+})()`;
+  installGeneratorFixture(
+    folder,
+    `const files = fs.readFileSync(${choose});
+fs.mkdirSync("dist/@mf-types", { recursive: true });
+fs.writeFileSync("dist/@mf-types/index.d.ts", files);
+fs.writeFileSync("dist/@mf-types.zip", Buffer.concat([Buffer.from([80, 75, 3, 4]), files]));
+`,
+  );
+  fs.appendFileSync(
+    path.join(folder, "node_modules/@module-federation/dts-plugin/core.js"),
+    `
+const config = exports.retrieveRemoteConfig;
+exports.retrieveRemoteConfig = options => ({
+  ...config(options), remoteOptions: { ...options, deleteTypesFolder: false }
+});
+exports.retrieveMfTypesPath = (_config, options) => path.join(options.context, "dist/@mf-types");
+`,
+  );
+  const compiler = path.join(folder, "node_modules/typescript");
+  const calls = path.join(folder, "compiler-calls");
+  fs.mkdirSync(path.join(compiler, "bin"));
+  fs.mkdirSync(path.join(compiler, "lib"));
+  fs.writeFileSync(
+    path.join(compiler, "package.json"),
+    '{"name":"typescript","version":"5.9.3","bin":{"tsc":"./bin/tsc"}}',
+  );
+  fs.writeFileSync(path.join(compiler, "bin/tsc"), 'require("../lib/tsc.js");');
+  fs.writeFileSync(
+    path.join(compiler, "lib/tsc.js"),
+    `const fs = require("node:fs");
+const path = require("node:path");
+fs.readFileSync(__filename);
+fs.readFileSync(path.join(__dirname, "../bin/tsc"));
+fs.appendFileSync(${JSON.stringify(calls)}, "probe\\n");
+const project = process.argv[process.argv.indexOf("--project") + 1];
+const config = JSON.parse(fs.readFileSync(project, "utf8"));
+if (process.argv.includes("--showConfig")) {
+  console.log(JSON.stringify({ compilerOptions: { incremental: true } }));
+} else {
+  const candidate = ${choose};
+  for (const input of [...config.files, candidate]) {
+    fs.readFileSync(input);
+    console.log(input);
+  }
+}
+`,
+  );
+  const input = {
+    appDir: folder,
+    name,
+    configFile,
+    envMode: "development",
+    workspaceFingerprint: "unchanged",
+  };
+  const cold = await generateLocalFederatedTypes(input);
+  assert.ok(cold.inputsFingerprint);
+  const confirmed = { ...cold, inputsFingerprint: cold.inputsFingerprint };
+  const warm = await generateLocalFederatedTypes({ ...input, confirmed });
+  assert.equal(warm.compilerResolutionReused, undefined);
+  assert.equal(warm.cacheReason, "cache-hit");
+  assert.equal(fs.readFileSync(calls, "utf8"), "probe\n".repeat(4));
+
+  fs.writeFileSync(preferred, 'export type Color = "indigo";');
+  const changed = await generateLocalFederatedTypes({ ...input, confirmed });
+  assert.equal(changed.compilerResolutionReused, undefined);
+  assert.equal(changed.cacheReason, "inputs-changed");
+  assert.equal(fs.readFileSync(calls, "utf8"), "probe\n".repeat(6));
+  assert.match(fs.readFileSync(changed.zipPath, "utf8"), /indigo/);
+});
+
+test("compiler discovery notices source-map-support installed after probing", (t) => {
+  const { folder } = fixture(t).app("gallery", 4501);
+  const modules = path.join(fs.realpathSync.native(folder), "node_modules");
+  const compiler = path.join(modules, "typescript/lib/_tsc.js");
+  fs.mkdirSync(path.dirname(compiler), { recursive: true });
+  fs.writeFileSync(compiler, "");
+  const previous = process.env.NODE_ENV;
+  t.after(() => {
+    if (previous === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previous;
+  });
+  process.env.NODE_ENV = "development";
+
+  const reads = sourceMapSupportReads(compiler, folder)?.filter(
+    ([, file]) => path.dirname(file) === modules,
+  );
+  assert.ok(reads?.length);
+  assert.ok(compilerReadsUnchanged(reads));
+  const helper = path.join(modules, "source-map-support.js");
+  fs.writeFileSync(helper, "exports.install = () => {};");
+  assert.equal(compilerReadsUnchanged(reads), false);
+  fs.unlinkSync(helper);
+  fs.mkdirSync(path.join(modules, "source-map-support"));
+  assert.equal(compilerReadsUnchanged(reads), false);
+
+  process.env.NODE_ENV = "production";
+  assert.deepEqual(sourceMapSupportReads(compiler, folder), []);
+});
+
+test("ZIP cache rechecks missing compiler inputs before reuse and after generation", async (t) => {
+  const { name, folder, configFile } = fixture(t).app("gallery", 4501);
+  const preferred = path.join(path.dirname(folder), "preferred.d.ts");
+  const zipPath = path.join(folder, "dist/@mf-types.zip");
+  const input = {
+    appDir: folder,
+    name,
+    configFile,
+    envMode: "development",
+    workspaceFingerprint: "unchanged",
+  };
+  const inputs: CompilerInputs = {
+    config: "{}",
+    files: [],
+    discovery: {
+      key: "gallery",
+      shownConfig: "{}",
+      resolution: { files: [], packageManifests: [] },
+      reads: [["exists", preferred, "false"]],
+    },
+  };
+  const cold = await rebuildLocalArchive(input, zipPath, inputs, async () =>
+    writeZip(zipPath, "ochre"),
+  );
+  assert.ok(cold.inputsFingerprint);
+  await assert.rejects(
+    rebuildLocalArchive(
+      { ...input, confirmed: { ...cold, inputsFingerprint: cold.inputsFingerprint } },
+      zipPath,
+      inputs,
+      async () => assert.fail("stale compiler inputs must be discarded before generation"),
+      async (phase, work) => {
+        const result = await work();
+        if (phase === "zipMs") fs.writeFileSync(preferred, 'export type Color = "indigo";');
+        return result;
+      },
+    ),
+    /Compiler resolution changed during type generation/,
+  );
+  assert.match(fs.readFileSync(zipPath, "utf8"), /ochre/);
+
+  fs.unlinkSync(preferred);
+  const rebuilt = await rebuildLocalArchive(
+    { ...input, cacheBypass: "forced-rebuild" },
+    zipPath,
+    inputs,
+    async () => {
+      fs.writeFileSync(preferred, 'export type Color = "indigo";');
+      return writeZip(zipPath, "indigo");
+    },
+  );
+  assert.equal(rebuilt.current, false);
+  assert.equal(rebuilt.inputsFingerprint, null);
+  assert.match(fs.readFileSync(zipPath, "utf8"), /indigo/);
 });
 
 test("third-party extraction rebuilds declarations outside the compiler program", async (t) => {
