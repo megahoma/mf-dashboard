@@ -1,6 +1,7 @@
 import path from "node:path";
 import { EMPTY_TYPES_FINGERPRINT } from "../../../entities/federated-types/config/freshness.ts";
 import { readInstalledEvidenceAsync } from "../../../entities/federated-types/lib/evidence-worker-client.mts";
+import { compilerReadsUnchanged } from "../compiler-discovery.mts";
 import type {
   CacheUnavailable,
   CompilerInputDiscovery,
@@ -59,6 +60,12 @@ export async function rebuildLocalArchive(
     measure("inputsMs", () => compilerInputsFingerprint(input.workspaceFingerprint, value));
   const observed = inputs ? await fingerprintInputs(inputs).catch(() => null) : null;
   const fingerprint = unavailable ? null : observed;
+  const discoveryIsCurrent = () =>
+    !fingerprint || !inputs?.discovery || compilerReadsUnchanged(inputs.discovery.reads);
+  const verifyDiscovery = () => {
+    if (!discoveryIsCurrent())
+      throw new Error("Compiler resolution changed during type generation");
+  };
   const retainedTypesPath = inputs?.retainedTypesPath;
   const readRetainedTypes = async () => {
     if (!retainedTypesPath) return;
@@ -89,7 +96,8 @@ export async function rebuildLocalArchive(
           !retainedTypesPath ||
           (retainedTypesFingerprint &&
             retainedTypesFingerprint === confirmed.retainedTypesFingerprint)
-        )
+        ) {
+          verifyDiscovery();
           return {
             ...zip,
             ...(apiHash && { apiHash }),
@@ -98,6 +106,7 @@ export async function rebuildLocalArchive(
             current: true,
             cacheReason: "cache-hit",
           };
+        }
         cacheReason = "retained-types-changed";
       } else cacheReason = apiHash ? "api-types-changed" : "api-types-missing-or-invalid";
     } else {
@@ -105,6 +114,7 @@ export async function rebuildLocalArchive(
     }
   }
   const beforeApi = apiPath && fingerprint ? apiTypesRevision(apiPath) : undefined;
+  verifyDiscovery();
   const generated = await generate();
   const { publish } = generated;
   let apiHash: string | undefined;
@@ -127,11 +137,13 @@ export async function rebuildLocalArchive(
     : generated;
   if (!publish) await verifyFingerprint();
   const retainedTypesFingerprint = fingerprint ? await readRetainedTypes() : undefined;
+  // Emission can create output directories that were absent during resolution.
+  const verifiedFingerprint = discoveryIsCurrent() ? fingerprint : null;
   return {
     ...zip,
     ...(apiHash && { apiHash }),
     ...(retainedTypesFingerprint && { retainedTypesFingerprint }),
-    inputsFingerprint: fingerprint,
+    inputsFingerprint: verifiedFingerprint,
     current: false,
     cacheReason,
   };

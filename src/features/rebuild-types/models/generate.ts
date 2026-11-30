@@ -2,7 +2,12 @@ import type { ConfigDirectory, LocalApp } from "../../../entities/microfrontend/
 import type { DiagnosticDetails } from "../../../shared/models/diagnostic-error-types.ts";
 import type { SourceProblem } from "../../../shared/models/source-problem.ts";
 import { cliDefaults } from "../config/generate.ts";
-import type { CacheBypass, CacheReason, CompilerRemoteOptions } from "./compiler-inputs.ts";
+import type {
+  CacheBypass,
+  CacheReason,
+  CompilerDiscovery,
+  CompilerRemoteOptions,
+} from "./compiler-inputs.ts";
 
 export const GENERATION_REGISTRY_ENV = "MF_DASHBOARD_GENERATION_REGISTRY";
 
@@ -99,6 +104,7 @@ export type LocalGenerationInput = GenerationInput & {
   };
   cacheBypass?: CacheBypass;
   declaredCacheInputs?: unknown;
+  compilerDiscovery?: CompilerDiscovery;
 };
 
 export type GenerationPhaseTimings = {
@@ -127,6 +133,7 @@ export type LocalGenerationResult = LocalGeneratedZip & {
   apiHash?: string;
   retainedTypesFingerprint?: string;
   current: boolean;
+  compilerResolutionReused?: true;
   cacheReason?: CacheReason;
   timings?: GenerationTimings;
 };
@@ -136,6 +143,7 @@ export type GenerationRequest = GenerationInput | LocalGenerationInput;
 export type GenerationResult = {
   archive: LocalGenerationResult;
   port: number | null;
+  compilerDiscovery?: CompilerDiscovery;
 };
 
 export type GenerationProgress = {

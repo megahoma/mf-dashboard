@@ -185,6 +185,7 @@ export async function rebuildAllTypes(
     };
     let outcome: RebuildAppStatus["status"] | undefined = "failed";
     let generationTimings: GenerationTimings | undefined;
+    let compilerResolutionReused: true | undefined;
     let cacheReason: CacheReason | undefined;
     let changedDependencies: string | undefined;
     const recordApp = () => {
@@ -192,6 +193,7 @@ export async function rebuildAllTypes(
         app: app.name,
         status: outcome,
         cacheReason,
+        compilerResolutionReused,
         changedDependencies,
         index: index + 1,
         total,
@@ -474,6 +476,7 @@ export async function rebuildAllTypes(
       const localFingerprint = result.inputsFingerprint ?? (customZipPath !== null ? inputs : null);
       const zip: LocalGeneratedZip = { zipPath: result.zipPath, zipHash: result.zipHash };
       generationTimings = timings;
+      compilerResolutionReused = result.compilerResolutionReused;
       cacheReason = result.cacheReason;
       const dependencyTypes = Object.fromEntries(
         dependencyInputs.map(([alias, , hash]) => [alias, hash]),

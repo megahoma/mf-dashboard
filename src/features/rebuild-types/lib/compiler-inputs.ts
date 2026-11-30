@@ -6,13 +6,25 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { promisify } from "node:util";
 import { pathIsInside } from "../../../shared/lib/paths.ts";
+import {
+  compilerReadsUnchanged,
+  compilerTracePreload,
+  COMPILER_TRACE_ENV,
+  isCompilerTrace,
+  MAX_COMPILER_TRACE_BYTES,
+  mergeCompilerReads,
+  sourceMapSupportReads,
+  type CompilerRead,
+} from "../compiler-discovery.mts";
 import type {
   CacheUnavailable,
+  CompilerDiscovery,
   CompilerInputDiscovery,
   CompilerInputs,
   CompilerOutput,
   CompilerRemoteOptions,
 } from "../models/compiler-inputs.ts";
+import { GENERATION_REGISTRY_ENV } from "../models/generate.ts";
 import type { stageTypesOutput } from "./generated-zip.ts";
 
 const run = promisify(execFile);
@@ -31,6 +43,11 @@ type SdkTsConfig = {
 };
 
 const pathTransformer = "typescript-transform-paths";
+// SHA-256 from the npm TypeScript release tarballs. Other builds still run both compiler probes.
+const stockCompilerEngineHashes = new Map([
+  ["5.9.2", "a040f97c9d0223f64c8ebc380c5e48eb7945f1142f7c1dc9c3ec4acdb6c1c613"],
+  ["5.9.3", "e8f349eabd48486bdb2bf9dc1a00c89d58297270c54b745838879e2859194419"],
+]);
 
 type PackageManifest = {
   name?: string;
@@ -317,6 +334,7 @@ export async function listCompilerInputs(
   prepareStage?: (
     readAssets: (options: CompilerRemoteOptions) => { apiTypesPath: string; zipTypesPath: string },
   ) => ReturnType<typeof stageTypesOutput>,
+  reuse?: { registry: string; workspaceFingerprint: string; previous?: CompilerDiscovery },
 ): Promise<CompilerInputDiscovery> {
   const command = splitCompilerCommand(remote?.compilerInstance ?? "tsc");
   if (!remote || !command?.length) return { reason: "compiler-unverified" };
@@ -365,20 +383,88 @@ export async function listCompilerInputs(
             paths: [cwd, appDir],
           },
     );
-    const { bin } = JSON.parse(await readFile(compilerPackage, "utf8")) as {
-      bin?: string | { tsc?: string };
-    };
+    const manifest = await readFile(compilerPackage, "utf8");
+    const { bin, name: compilerName, version } = JSON.parse(manifest) as PackageManifest;
     const executable =
       patch?.compiler ??
       path.resolve(
         path.dirname(compilerPackage),
-        typeof bin === "string" ? bin : (bin?.tsc ?? "./bin/tsc"),
+        typeof bin === "string" ? bin : (!Array.isArray(bin) && bin?.tsc) || "./bin/tsc",
       );
 
     // Relative compiler options resolve from the same directory as the SDK's temporary config.
     const directory = path.join(cwd, "node_modules", TEMP_DIR);
     const file = path.join(directory, `mf-dashboard-inputs-${randomUUID()}.json`);
     const config = JSON.stringify(tsConfig);
+    const keepsTypes = (remoteOptions?.deleteTypesFolder ?? remote.deleteTypesFolder) === false;
+    const keepsCompilerConfig = (remoteOptions?.deleteTsConfig ?? remote.deleteTsConfig) === false;
+    const compilerDir = path.dirname(compilerPackage);
+    const engineHash = version ? stockCompilerEngineHashes.get(version) : undefined;
+    const stockRuntime: CompilerRead[] = engineHash
+      ? [
+          [
+            "file",
+            path.join(compilerDir, "bin/tsc"),
+            "8d5fa5bd883fec0979fc2004f1fe1d99aef40570155d550eadc0b03b55513bf0",
+          ],
+          [
+            "file",
+            path.join(compilerDir, "lib/tsc.js"),
+            "2cffde0b8c6760dfb0b5b0382bbb7e00ba6a8b2d981b9205b256a700a481d983",
+          ],
+          ["file", path.join(compilerDir, "lib/_tsc.js"), engineHash],
+        ]
+      : [];
+    // The direct SDK path keeps the project paths stable between invocations.
+    const observe =
+      reuse &&
+      keepsTypes &&
+      !keepsCompilerConfig &&
+      !patch &&
+      !extractsTypes &&
+      !hasDeclaredInputs &&
+      compilerName === "typescript" &&
+      stockRuntime.length > 0 &&
+      executable === stockRuntime[0]![1];
+    const helperReads = observe
+      ? sourceMapSupportReads(path.join(compilerDir, "lib/_tsc.js"), cwd)
+      : undefined;
+    // A nested package scope can change how the stock CLI loads modules.
+    const runtimeReads: CompilerRead[] | undefined = helperReads && [
+      ...helperReads,
+      ["exists", path.join(compilerDir, "bin/package.json"), "false"],
+      ["exists", path.join(compilerDir, "lib/package.json"), "false"],
+    ];
+    const key =
+      observe && runtimeReads && compilerReadsUnchanged(runtimeReads)
+        ? createHash("sha256")
+            .update(
+              JSON.stringify([
+                reuse.workspaceFingerprint,
+                config,
+                command,
+                cwd,
+                directory,
+                compilerPackage,
+                manifest,
+                runtimeReads,
+                process.execPath,
+                process.version,
+                Object.entries(process.env)
+                  .filter(([name]) => name !== GENERATION_REGISTRY_ENV)
+                  .sort(),
+              ]),
+            )
+            .digest("hex")
+        : undefined;
+    const candidate = reuse?.previous;
+    const previous =
+      key && candidate?.key === key && compilerReadsUnchanged(candidate.reads)
+        ? candidate
+        : undefined;
+    const recordCompiler = key && !previous && compilerReadsUnchanged(stockRuntime);
+    const traces = new Map<string, CompilerRead[]>();
+    let shownConfig: string | undefined;
     const withCompilerRequest = async <T>(contents: string, read: () => Promise<T>) => {
       await mkdir(directory, { recursive: true });
       await writeFile(file, contents, { flag: "wx" });
@@ -390,35 +476,57 @@ export async function listCompilerInputs(
     };
     const readCompiler = (option: "--listFilesOnly" | "--showConfig", project = config) =>
       withCompilerRequest(project, async () => {
-        const { stdout } = await run(
-          patch?.runtime ?? process.execPath,
-          [
-            executable,
-            ...args,
-            option,
-            ...(option === "--listFilesOnly" ? ["--traceResolution"] : []),
-            "--pretty",
-            "false",
-            "--project",
-            file,
-          ],
-          {
-            cwd,
-            encoding: "utf8",
-            timeout: 60_000,
-            maxBuffer: (option === "--listFilesOnly" ? 64 : 16) * 1024 * 1024,
-            ...(patch && { env: { ...process.env, TSP_SKIP_CACHE: "true" } }),
-          },
-        );
+        let trace =
+          recordCompiler && reuse ? path.join(reuse.registry, `${option}.json`) : undefined;
+        const invoke = async (record?: string) =>
+          run(
+            patch?.runtime ?? process.execPath,
+            [
+              ...(record ? ["--import", compilerTracePreload] : []),
+              executable,
+              ...args,
+              option,
+              ...(option === "--listFilesOnly" ? ["--traceResolution"] : []),
+              "--pretty",
+              "false",
+              "--project",
+              file,
+            ],
+            {
+              cwd,
+              encoding: "utf8",
+              timeout: 60_000,
+              maxBuffer: (option === "--listFilesOnly" ? 64 : 16) * 1024 * 1024,
+              ...(patch && { env: { ...process.env, TSP_SKIP_CACHE: "true" } }),
+              ...(record && { env: { ...process.env, [COMPILER_TRACE_ENV]: record } }),
+            },
+          );
+        const { stdout } = trace
+          ? await invoke(trace).catch((error: NodeJS.ErrnoException & { signal?: string }) => {
+              if (error.signal || error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw error;
+              trace = undefined;
+              return invoke();
+            })
+          : await invoke();
+        if (trace) {
+          try {
+            const evidence = await readFile(trace);
+            if (evidence.length <= MAX_COMPILER_TRACE_BYTES) {
+              const reads: unknown = JSON.parse(evidence.toString());
+              if (isCompilerTrace(reads)) traces.set(option, reads);
+            }
+          } catch {
+            // The full compiler result still works without a trace.
+          }
+        }
+        if (option === "--showConfig") shownConfig = stdout;
         return stdout;
       });
     let effectiveConfig: Promise<SdkTsConfig> | undefined;
     const showConfig = () =>
-      (effectiveConfig ??= readCompiler("--showConfig").then(
-        (stdout) => JSON.parse(stdout) as SdkTsConfig,
-      ));
-    const keepsTypes = (remoteOptions?.deleteTypesFolder ?? remote.deleteTypesFolder) === false;
-    const keepsCompilerConfig = (remoteOptions?.deleteTsConfig ?? remote.deleteTsConfig) === false;
+      (effectiveConfig ??= (
+        previous ? Promise.resolve(previous.shownConfig) : readCompiler("--showConfig")
+      ).then((stdout) => JSON.parse(stdout) as SdkTsConfig));
     const canStage =
       prepareStage &&
       typeof retrieveTypesAssetsInfo === "function" &&
@@ -449,7 +557,9 @@ export async function listCompilerInputs(
     if (bypass && !staged) return { reason: bypass, output: { freshBuildInfo } };
     const stagedConfig = staged ? retrieveRemoteConfig(staged.options) : undefined;
     const compilerConfig = stagedConfig ? JSON.stringify(stagedConfig.tsConfig) : config;
-    const resolution = compilerResolution(await readCompiler("--listFilesOnly", compilerConfig));
+    const resolution =
+      previous?.resolution ??
+      compilerResolution(await readCompiler("--listFilesOnly", compilerConfig));
     const { files, packageManifests } = resolution;
     if (!files.length || (staged && files.some((file) => pathIsInside(staged.directory, file))))
       return { reason: "compiler-unverified", output: { freshBuildInfo } };
@@ -576,6 +686,7 @@ for (const [from, name, entry] of requests) {
       "isolated-output-v3",
       command,
       cwd,
+      directory,
       normalize(stagedConfig?.tsConfig ?? tsConfig),
       stagedConfig?.mapComponentsToExpose ?? mapComponentsToExpose,
       remote.generateAPITypes,
@@ -612,8 +723,26 @@ for (const [from, name, entry] of requests) {
         },
       };
     const typescriptRuntime = ["tsc.js", "_tsc.js", "typescript.js"]
-      .map((name) => path.join(path.dirname(compilerPackage), "lib", name))
+      .map((name) => path.join(compilerDir, "lib", name))
       .filter((file) => lstatSync(file, { throwIfNoEntry: false }));
+    const reads =
+      traces.size === 2 && runtimeReads
+        ? mergeCompilerReads([runtimeReads, ...traces.values()])
+        : undefined;
+    const tracedFiles = new Map(
+      reads?.filter(([operation]) => operation === "file").map(([, file, hash]) => [file, hash]),
+    );
+    const discovery =
+      previous ??
+      (key &&
+      shownConfig &&
+      reads &&
+      stockRuntime.every(([, file, hash]) => tracedFiles.get(file) === hash) &&
+      files.every((source) => tracedFiles.has(source)) &&
+      Buffer.byteLength(JSON.stringify([shownConfig, resolution, reads])) <=
+        MAX_COMPILER_TRACE_BYTES
+        ? { key, shownConfig, resolution, reads }
+        : undefined);
     return {
       inputs: {
         config: JSON.stringify([...identity, process.execPath, process.version, process.execArgv]),
@@ -622,6 +751,7 @@ for (const [from, name, entry] of requests) {
         ],
         packageManifests,
         retainedTypesPath,
+        discovery,
         ...output,
         writePaths: extractsTypes
           ? undefined

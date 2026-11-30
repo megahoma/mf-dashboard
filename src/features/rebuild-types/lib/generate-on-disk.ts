@@ -58,6 +58,13 @@ export async function generateTypesOnDisk(
               registry,
               publication,
             )),
+        local && registry
+          ? {
+              registry,
+              workspaceFingerprint: input.workspaceFingerprint,
+              previous: input.compilerDiscovery,
+            }
+          : undefined,
       ),
     );
     const { verifyResolution, verifyContents } = automatic.inputs ?? automatic.output ?? {};
@@ -149,7 +156,14 @@ export async function generateTypesOnDisk(
       verifyCompilerInputs,
       apiPath,
     );
-    return { archive, port };
+    return {
+      archive:
+        inputs?.discovery && inputs.discovery === input.compilerDiscovery
+          ? { ...archive, compilerResolutionReused: true }
+          : archive,
+      port,
+      compilerDiscovery: archive.inputsFingerprint ? inputs?.discovery : undefined,
+    };
   } finally {
     staged?.dispose();
   }
