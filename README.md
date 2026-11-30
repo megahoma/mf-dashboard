@@ -48,7 +48,7 @@ Set `mf-dashboard.types.buildConcurrency` above `1` to build independent microfr
 
 Set `mf-dashboard.types.useBuildCache` to `false` to regenerate types for every selected app that exposes them. Turning the setting back on reuses up-to-date ZIPs, including those produced while it was off. Rebuilding an individual app explicitly regenerates its ZIP and can reuse its dependencies.
 
-For custom commands, compilers or transformers, declare the extra inputs under `mf-dashboard.types.cacheInputs`. Use the app key from `mf-dashboard.apps`.
+For custom commands, compilers or transformers, declare the extra inputs under `mf-dashboard.types.cacheInputs`. Use the app key from `mf-dashboard.apps`. Compile-time transformers disable ZIP caching with `tsc`. With `tspc`, ZIP caching requires a transformer configuration the extension can verify.
 
 ```json
 {

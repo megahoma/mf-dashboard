@@ -25,6 +25,7 @@ type SdkTsConfig = {
     outFile?: string;
     incremental?: boolean;
     composite?: boolean;
+    declarationMap?: boolean;
     plugins?: unknown;
   };
 };
@@ -321,8 +322,7 @@ export async function listCompilerInputs(
   if (!remote || !command?.length) return { reason: "compiler-unverified" };
   const [compiler, ...args] = command;
   const extractsTypes = Boolean(remote?.extractRemoteTypes || remote?.extractThirdParty);
-  // Extraction can add declarations to the ZIP that the compiler never reads.
-  if (compiler !== "tsc" && remote?.afterGenerate) return { reason: "after-generate-hook" };
+  if (remote.afterGenerate) return { reason: "after-generate-hook" };
   if (compiler !== "tsc" && compiler !== "tspc")
     return { reason: "compiler-unverified", allowDeclaredOnly: true };
   if (
@@ -417,24 +417,31 @@ export async function listCompilerInputs(
       (effectiveConfig ??= readCompiler("--showConfig").then(
         (stdout) => JSON.parse(stdout) as SdkTsConfig,
       ));
+    const keepsTypes = (remoteOptions?.deleteTypesFolder ?? remote.deleteTypesFolder) === false;
+    const keepsCompilerConfig = (remoteOptions?.deleteTsConfig ?? remote.deleteTsConfig) === false;
     const canStage =
       prepareStage &&
       typeof retrieveTypesAssetsInfo === "function" &&
-      !remote.afterGenerate &&
-      remote.deleteTypesFolder !== false;
+      (remoteOptions?.abortOnError ?? remote.abortOnError) !== false &&
+      !keepsTypes &&
+      !keepsCompilerConfig;
     const originalOptions =
-      canStage || patch ? (await showConfig().catch(() => undefined))?.compilerOptions : undefined;
+      canStage || patch || !outputOnly || keepsTypes
+        ? (await showConfig().catch(() => undefined))?.compilerOptions
+        : undefined;
+    const incremental =
+      originalOptions?.incremental === true || originalOptions?.composite === true;
     const staged =
-      canStage &&
-      !originalOptions?.outFile &&
-      (originalOptions?.incremental === true || originalOptions?.composite === true)
+      canStage && !originalOptions?.outFile && !originalOptions?.declarationMap && incremental
         ? prepareStage(retrieveTypesAssetsInfo)
         : undefined;
-    const freshBuildInfo = Boolean(
-      patch && (originalOptions?.incremental === true || originalOptions?.composite === true),
-    );
-    const bypass =
-      extractsTypes && !hasDeclaredInputs
+    const freshBuildInfo =
+      incremental &&
+      !staged &&
+      (Boolean(patch) || keepsTypes || originalOptions?.declarationMap === true);
+    const bypass = keepsCompilerConfig
+      ? "retained-compiler-config"
+      : extractsTypes && !hasDeclaredInputs
         ? "extraction-unverified"
         : outputOnly
           ? "compiler-unverified"
@@ -499,12 +506,10 @@ export async function listCompilerInputs(
           file,
           effective?.compilerOptions?.plugins,
         );
-        if (!patchInputs && hasDeclaredInputs)
-          patchInputs = await tsPatchInputs(patch.manifest, patch.compiler, file, undefined);
       } catch {
-        return withoutCache(bypass ?? "transformer-unverified");
+        return withoutCache("transformer-unverified");
       }
-      if (!patchInputs) return withoutCache(bypass ?? "transformer-unverified");
+      if (!patchInputs) return withoutCache("transformer-unverified");
       if (staged) {
         const { resolutions, runtimeFilesChanged } = patchInputs;
         output.verifyContents = async () => {
@@ -536,6 +541,29 @@ for (const [from, name, entry] of requests) {
       }
     }
     if (bypass) return withoutCache(bypass, patchInputs?.files);
+    const retainedTypesPath =
+      keepsTypes && typeof retrieveMfTypesPath === "function"
+        ? retrieveMfTypesPath(tsConfig, remoteOptions ?? remote)
+        : undefined;
+    if (keepsTypes && (!retainedTypesPath || !path.isAbsolute(retainedTypesPath)))
+      return withoutCache("compiler-unverified");
+    if (!patch) {
+      if (!originalOptions) return withoutCache("compiler-unverified");
+      const { plugins } = originalOptions;
+      // An installed patch can load transformers even when invoked as tsc.
+      if (
+        plugins !== undefined &&
+        (!Array.isArray(plugins) ||
+          plugins.some(
+            (plugin) =>
+              !plugin ||
+              typeof plugin.name !== "string" ||
+              plugin.transform !== undefined ||
+              plugin.customTransformers,
+          ))
+      )
+        return withoutCache("transformer-unverified");
+    }
     const normalize = (value: unknown) => {
       const json = JSON.stringify(value);
       return staged && json
@@ -551,6 +579,7 @@ for (const [from, name, entry] of requests) {
       normalize(stagedConfig?.tsConfig ?? tsConfig),
       stagedConfig?.mapComponentsToExpose ?? mapComponentsToExpose,
       remote.generateAPITypes,
+      retainedTypesPath,
     ];
     const dtsFiles = [dtsEntry, mfRequire.resolve("@module-federation/dts-plugin/core")];
     for (const [req, manifest] of [
@@ -578,6 +607,7 @@ for (const [from, name, entry] of requests) {
             ...new Set([compilerPackage, executable, ...dtsFiles, ...patchInputs.files, ...files]),
           ],
           packageManifests,
+          retainedTypesPath,
           ...output,
         },
       };
@@ -591,6 +621,7 @@ for (const [from, name, entry] of requests) {
           ...new Set([compilerPackage, executable, ...dtsFiles, ...typescriptRuntime, ...files]),
         ],
         packageManifests,
+        retainedTypesPath,
         ...output,
         writePaths: extractsTypes
           ? undefined

@@ -1,4 +1,6 @@
 import path from "node:path";
+import { EMPTY_TYPES_FINGERPRINT } from "../../../entities/federated-types/config/freshness.ts";
+import { readInstalledEvidenceAsync } from "../../../entities/federated-types/lib/evidence-worker-client.mts";
 import type {
   CacheUnavailable,
   CompilerInputDiscovery,
@@ -49,18 +51,28 @@ export async function rebuildLocalArchive(
   inputs: CompilerInputs | null,
   generate: () => Promise<PreparedGeneratedZip>,
   measure: MeasureGenerationPhase = (_phase, work) => work(),
-  unavailable: CacheUnavailable = "compiler-unverified",
-  beforePublish?: () => Promise<void>,
+  unavailable?: CacheUnavailable,
+  verifyCompilerInputs?: () => Promise<void>,
   apiPath?: string | null,
 ): Promise<LocalGenerationResult> {
   const fingerprintInputs = (value: CompilerInputs) =>
     measure("inputsMs", () => compilerInputsFingerprint(input.workspaceFingerprint, value));
-  const fingerprint = inputs ? await fingerprintInputs(inputs).catch(() => null) : null;
+  const observed = inputs ? await fingerprintInputs(inputs).catch(() => null) : null;
+  const fingerprint = unavailable ? null : observed;
+  const retainedTypesPath = inputs?.retainedTypesPath;
+  const readRetainedTypes = async () => {
+    if (!retainedTypesPath) return;
+    const evidence = await measure("zipMs", () =>
+      readInstalledEvidenceAsync(retainedTypesPath, undefined, true),
+    ).catch(() => undefined);
+    const hash = evidence?.filesFingerprint;
+    return hash && hash !== EMPTY_TYPES_FINGERPRINT ? hash : undefined;
+  };
   const { confirmed, cacheBypass } = input;
   let cacheReason: NonNullable<LocalGenerationResult["cacheReason"]>;
   if (cacheBypass === "cache-disabled" || cacheBypass === "forced-rebuild")
     cacheReason = cacheBypass;
-  else if (!inputs) cacheReason = unavailable;
+  else if (unavailable || !inputs) cacheReason = unavailable ?? "compiler-unverified";
   else if (!fingerprint)
     cacheReason = inputs.declaredFiles ? "declared-inputs-unavailable" : "inputs-unavailable";
   else if (cacheBypass === "source-changed") cacheReason = cacheBypass;
@@ -71,15 +83,23 @@ export async function rebuildLocalArchive(
     const zip = await measure("zipMs", () => readTypesZip(zipPath)).catch(() => null);
     if (zip?.zipHash === confirmed.zipHash) {
       const apiHash = apiPath ? await measure("zipMs", () => readApiTypesHash(apiPath)) : undefined;
-      if (apiPath === undefined || (apiHash && apiHash === confirmed.apiHash))
-        return {
-          ...zip,
-          ...(apiHash && { apiHash }),
-          inputsFingerprint: fingerprint,
-          current: true,
-          cacheReason: "cache-hit",
-        };
-      cacheReason = apiHash ? "api-types-changed" : "api-types-missing-or-invalid";
+      if (apiPath === undefined || (apiHash && apiHash === confirmed.apiHash)) {
+        const retainedTypesFingerprint = await readRetainedTypes();
+        if (
+          !retainedTypesPath ||
+          (retainedTypesFingerprint &&
+            retainedTypesFingerprint === confirmed.retainedTypesFingerprint)
+        )
+          return {
+            ...zip,
+            ...(apiHash && { apiHash }),
+            ...(retainedTypesFingerprint && { retainedTypesFingerprint }),
+            inputsFingerprint: fingerprint,
+            current: true,
+            cacheReason: "cache-hit",
+          };
+        cacheReason = "retained-types-changed";
+      } else cacheReason = apiHash ? "api-types-changed" : "api-types-missing-or-invalid";
     } else {
       cacheReason = zip ? "zip-changed" : "zip-missing-or-invalid";
     }
@@ -93,13 +113,24 @@ export async function rebuildLocalArchive(
     else if (beforeApi !== undefined)
       apiHash = await measure("zipMs", () => readApiTypesHash(apiPath, beforeApi));
   }
-  if (publish) await beforePublish?.();
-  if (inputs && fingerprint && (await fingerprintInputs(inputs)) !== fingerprint)
-    throw new Error("Compiler inputs changed during type generation");
-  const zip = publish ? await measure("zipMs", async () => publish()) : generated;
+  const verifyFingerprint = async () => {
+    if (inputs && observed && (await fingerprintInputs(inputs)) !== observed)
+      throw new Error("Compiler inputs changed during type generation");
+  };
+  const zip = publish
+    ? await publish(async () => {
+        if (inputs && !observed)
+          throw new Error("Could not verify compiler inputs for type publication");
+        await verifyCompilerInputs?.();
+        await verifyFingerprint();
+      })
+    : generated;
+  if (!publish) await verifyFingerprint();
+  const retainedTypesFingerprint = fingerprint ? await readRetainedTypes() : undefined;
   return {
     ...zip,
     ...(apiHash && { apiHash }),
+    ...(retainedTypesFingerprint && { retainedTypesFingerprint }),
     inputsFingerprint: fingerprint,
     current: false,
     cacheReason,

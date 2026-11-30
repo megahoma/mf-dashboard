@@ -9,6 +9,7 @@ import type {
   GenerationRequest,
   GenerationResult,
   MeasureGenerationPhase,
+  PublicationGate,
 } from "../models/generate.ts";
 import { declaredCompilerInputs, rebuildLocalArchive } from "./build-cache.ts";
 import { listCompilerInputs } from "./compiler-inputs.ts";
@@ -20,7 +21,7 @@ export async function generateTypesOnDisk(
   input: GenerationRequest,
   measure: MeasureGenerationPhase,
   registry?: string,
-  beforePublish?: () => Promise<void>,
+  publication?: PublicationGate,
   captureDirectory?: string,
 ): Promise<GenerationResult> {
   const readBuildConfig = () =>
@@ -32,7 +33,7 @@ export async function generateTypesOnDisk(
   };
   const { mfRequire, remote, compilerCwd, zipPath, port, generate } = await measure(
     "prepareMs",
-    () => prepareGeneration(input, captureDirectory),
+    () => prepareGeneration(input, captureDirectory, registry),
   );
   const local = "workspaceFingerprint" in input;
   let staged: ReturnType<typeof stageTypesOutput>;
@@ -55,20 +56,21 @@ export async function generateTypesOnDisk(
               readAssets,
               verifyBuildConfig,
               registry,
+              publication,
             )),
       ),
     );
     const { verifyResolution, verifyContents } = automatic.inputs ?? automatic.output ?? {};
-    const verifyBeforePublish = async () => {
-      await beforePublish?.();
+    if (staged && !verifyResolution)
+      throw new Error("Could not verify compiler inputs for type publication");
+    const verifyCompilerInputs = async () => {
       if (verifyResolution) await measure("inputsMs", verifyResolution);
       if (verifyContents) await measure("inputsMs", verifyContents);
     };
     if (!local) {
       const generated = await generate(measure, automatic.output, staged);
       const { publish } = generated;
-      if (publish) await verifyBeforePublish();
-      const zip = publish ? await measure("zipMs", async () => publish()) : generated;
+      const zip = publish ? await publish(verifyCompilerInputs) : generated;
       return {
         archive: {
           ...zip,
@@ -112,7 +114,7 @@ export async function generateTypesOnDisk(
     const archive = await rebuildLocalArchive(
       input,
       zipPath,
-      inputs ?? null,
+      inputs ?? (staged ? automatic.inputs : undefined) ?? null,
       async () => {
         if (input.parallel) {
           try {
@@ -140,11 +142,11 @@ export async function generateTypesOnDisk(
             );
           }
         }
-        return generate(measure, inputs ?? automatic.output, staged);
+        return generate(measure, inputs ?? automatic.inputs ?? automatic.output, staged);
       },
       measure,
       reason,
-      verifyBeforePublish,
+      verifyCompilerInputs,
       apiPath,
     );
     return { archive, port };

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -27,9 +27,13 @@ import type {
 import type { CompilerOutput } from "../models/compiler-inputs.ts";
 import { generatedZip, type stageTypesOutput, zipRevision } from "./generated-zip.ts";
 
-export async function prepareGeneration(input: GenerationInput, captureDirectory?: string) {
+export async function prepareGeneration(
+  input: GenerationInput,
+  captureDirectory?: string,
+  registry?: string,
+) {
   try {
-    return await prepare(input, captureDirectory);
+    return await prepare(input, captureDirectory, registry);
   } catch (error) {
     const message = errorMessage(error);
     const stack = error instanceof Error ? (error.stack ?? "") : "";
@@ -71,7 +75,7 @@ export async function prepareGeneration(input: GenerationInput, captureDirectory
   }
 }
 
-async function prepare(input: GenerationInput, captureDirectory?: string) {
+async function prepare(input: GenerationInput, captureDirectory?: string, registry?: string) {
   const loaded =
     input.bundler === "rslib"
       ? await loadStaticProject(input)
@@ -117,6 +121,9 @@ async function prepare(input: GenerationInput, captureDirectory?: string) {
     (generate && generate.outputDir) || outputDir,
     `${typesFolderOf(loaded.mf)}.zip`,
   );
+  const apiPath = dtsManagerOptions?.remote?.generateAPITypes
+    ? zipPath.replace(/\.zip$/, ".d.ts")
+    : undefined;
   return {
     port: loaded.port,
     zipPath,
@@ -149,12 +156,19 @@ async function prepare(input: GenerationInput, captureDirectory?: string) {
               ),
             );
           }
-          return measure("zipMs", () => staged.preparePublication());
+          return measure("zipMs", () => staged.preparePublication(measure));
+        }
+        if (apiPath) {
+          const stat = lstatSync(apiPath, { throwIfNoEntry: false });
+          if (stat?.isFile() && stat.nlink > 1)
+            throw new Error(
+              `Cannot generate types directly while the published declaration has multiple hard links: ${apiPath}`,
+            );
         }
         const before = zipRevision(zipPath);
-        // TypeScript's incremental cache does not track changes to declaration transformers.
+        // Isolate this emit from the SDK's persistent incremental state.
         const build = inputs?.freshBuildInfo
-          ? mkdtempSync(path.join(tmpdir(), "mf-build-info-"))
+          ? mkdtempSync(path.join(registry ?? tmpdir(), "mf-build-info-"))
           : undefined;
         try {
           const options = build
@@ -162,7 +176,7 @@ async function prepare(input: GenerationInput, captureDirectory?: string) {
                 ...dtsManagerOptions,
                 remote: {
                   ...dtsManagerOptions?.remote,
-                  compilerInstance: `${dtsManagerOptions?.remote?.compilerInstance ?? "tspc"} --tsBuildInfoFile ${JSON.stringify(path.join(build, "compiler.tsbuildinfo"))}`,
+                  compilerInstance: `${dtsManagerOptions?.remote?.compilerInstance ?? "tsc"} --tsBuildInfoFile ${JSON.stringify(path.join(build, "compiler.tsbuildinfo"))}`,
                 },
               }
             : dtsManagerOptions;

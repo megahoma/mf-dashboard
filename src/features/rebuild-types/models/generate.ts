@@ -69,7 +69,7 @@ export type LocalGeneratedZip = {
 
 export type PreparedGeneratedZip = LocalGeneratedZip & {
   apiHash?: string;
-  publish?(): LocalGeneratedZip;
+  publish?(verifyInputs: () => Promise<void>): Promise<LocalGeneratedZip>;
 };
 
 export type GeneratedZip = LocalGeneratedZip & {
@@ -92,7 +92,11 @@ export type GenerationInput = {
 export type LocalGenerationInput = GenerationInput & {
   parallel?: boolean;
   workspaceFingerprint: string;
-  confirmed?: LocalGeneratedZip & { inputsFingerprint: string; apiHash?: string };
+  confirmed?: LocalGeneratedZip & {
+    inputsFingerprint: string;
+    apiHash?: string;
+    retainedTypesFingerprint?: string;
+  };
   cacheBypass?: CacheBypass;
   declaredCacheInputs?: unknown;
 };
@@ -121,6 +125,7 @@ export type GenerationTimings = GenerationPhaseTimings & {
 export type LocalGenerationResult = LocalGeneratedZip & {
   inputsFingerprint: string | null;
   apiHash?: string;
+  retainedTypesFingerprint?: string;
   current: boolean;
   cacheReason?: CacheReason;
   timings?: GenerationTimings;
@@ -150,6 +155,17 @@ export type GenerationReply = (
 export type GenerationMessage =
   | GenerationReply
   | ({ kind: "mf-dashboard.generation-progress" } & GenerationProgress)
-  | { kind: "mf-dashboard.before-publish" };
+  | { kind: "mf-dashboard.before-publish"; requestId: number }
+  | { kind: "mf-dashboard.publication-finished"; error?: string; keepRecovery?: boolean };
 
-export type PublicationDecision = { kind: "mf-dashboard.publish-decision"; error?: string };
+export type PublicationDecision = {
+  kind: "mf-dashboard.publish-decision";
+  requestId: number;
+  error?: string;
+};
+
+export type PublicationGate = {
+  request(): Promise<void>;
+  claim(): boolean;
+  finish(error?: string, keepRecovery?: boolean): Promise<void>;
+};

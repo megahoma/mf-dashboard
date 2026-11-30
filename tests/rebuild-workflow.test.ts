@@ -67,9 +67,13 @@ test("a dependency named __proto__ retains its published ZIP hash", () => {
   assert.equal(JSON.stringify(evidence.dependencyZipHashes), '{"__proto__":"hash"}');
 });
 
-for (const command of ["", "build {name}"]) {
+for (const [generator, command, staged] of [
+  ["the built-in", "", false],
+  ["the staged", "", true],
+  ["a custom", "build {name}", false],
+] as const) {
   for (const changed of ["source", "config", "tsconfig"]) {
-    test(`single rebuild rejects a moving ${changed} with ${command ? "a custom" : "the built-in"} generator`, async (t) => {
+    test(`single rebuild rejects a moving ${changed} with ${generator} generator`, async (t) => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "mf-moving-rebuild-"));
       t.after(() => fs.rmSync(root, { recursive: true, force: true }));
       const app = localApp("app", root);
@@ -112,7 +116,8 @@ for (const command of ["", "build {name}"]) {
           async installRemoteTypes() {
             throw new Error("no dependencies");
           },
-          async generateFederatedTypes() {
+          async generateFederatedTypes(_input, _signal, beforePublish) {
+            if (staged) await beforePublish?.();
             mutate();
             return { zipHash: "old-source-zip", zipPath: "unused", zipUrl: "unused" };
           },
@@ -526,6 +531,26 @@ test("custom rebuild checks the published archive and never confirms a failed co
   assert.match(messages[0], /shell.failed operation=1 source=rebuild/);
   assert.match(messages[0], /kind=rebuild reason=shell-exit exitCode=3/);
   assert.equal(messages[0].includes("build 'app'"), false);
+
+  const saved = confirmations.generation("app")!;
+  const local = {
+    zipPath: path.join(root, "dist", "@mf-types.zip"),
+    inputsFingerprint: "previous-compiler-inputs",
+    apiHash: "previous-api",
+    dependencyTypes: {},
+  };
+  confirmations.saveGeneration("app", saved.sourceFingerprint, saved.zipHash, {}, local, 123);
+  await rebuildTypes("app", context, operations);
+  assert.deepEqual(confirmations.generation("app")?.local, local);
+  assert.equal(confirmations.generation("app")?.builtAt, 123);
+  await rebuildTypes("app", context, {
+    ...operations,
+    async hashManifestZip() {
+      return { zipUrl: "unused", zipHash: "different-zip" };
+    },
+  });
+  assert.equal(confirmations.generation("app")?.zipHash, "different-zip");
+  assert.equal(confirmations.generation("app")?.local, undefined);
 });
 
 test("failed fetch commands expose the exit code at Info without logging the command or error message", async () => {

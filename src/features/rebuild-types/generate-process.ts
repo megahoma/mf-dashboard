@@ -5,6 +5,7 @@ import { DiagnosticError } from "../../shared/models/diagnostic-error.ts";
 import { LocatedError } from "../../shared/models/source-problem.ts";
 import { observeSdkWorker } from "./lib/compiler-problems.mts";
 import { generateTypesOnDisk } from "./lib/generate-on-disk.ts";
+import { claimPublication, PUBLICATION_FD } from "./lib/publication-lock.ts";
 import {
   emptyGenerationPhaseTimings,
   GENERATION_REGISTRY_ENV,
@@ -14,20 +15,44 @@ import {
   type MeasureGenerationPhase,
 } from "./models/generate.ts";
 
-function confirmPublication(): Promise<void> {
+let lastPublicationRequest = 0;
+
+function requestPublication(): Promise<void> {
+  const requestId = ++lastPublicationRequest;
   return new Promise((resolve, reject) => {
     const onDecision = (message: unknown) => {
-      if (!isRecord(message) || message.kind !== "mf-dashboard.publish-decision") return;
+      if (
+        !isRecord(message) ||
+        message.kind !== "mf-dashboard.publish-decision" ||
+        message.requestId !== requestId
+      )
+        return;
       process.off("message", onDecision);
       if (typeof message.error === "string") reject(new Error(message.error));
       else resolve();
     };
     process.on("message", onDecision);
-    process.send!({ kind: "mf-dashboard.before-publish" } satisfies GenerationMessage, (error) => {
-      if (!error) return;
-      process.off("message", onDecision);
-      reject(error);
-    });
+    process.send!(
+      { kind: "mf-dashboard.before-publish", requestId } satisfies GenerationMessage,
+      (error) => {
+        if (!error) return;
+        process.off("message", onDecision);
+        reject(error);
+      },
+    );
+  });
+}
+
+function finishPublication(error?: string, keepRecovery?: boolean): Promise<void> {
+  return new Promise((resolve) => {
+    process.send!(
+      {
+        kind: "mf-dashboard.publication-finished",
+        error,
+        keepRecovery,
+      } satisfies GenerationMessage,
+      () => resolve(),
+    );
   });
 }
 
@@ -65,7 +90,11 @@ async function generate(input: GenerationRequest & { captureDirectory?: string }
         input,
         measure,
         registry,
-        confirmPublication,
+        {
+          request: requestPublication,
+          claim: () => claimPublication(PUBLICATION_FD, "write"),
+          finish: finishPublication,
+        },
         input.captureDirectory,
       ),
       timings,

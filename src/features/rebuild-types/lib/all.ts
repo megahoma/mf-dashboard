@@ -374,7 +374,6 @@ export async function rebuildAllTypes(
         },
         (durationMs) => (phases.prepareMs += durationMs),
       );
-      let verifiedBeforePublish = false;
       const verifyGeneration = () =>
         measured(
           async () => {
@@ -463,10 +462,7 @@ export async function rebuildAllTypes(
               generationTimings = timings;
             },
             signal,
-            async () => {
-              await verifyGeneration();
-              verifiedBeforePublish = true;
-            },
+            verifyGeneration,
           );
         }
       } finally {
@@ -496,7 +492,7 @@ export async function rebuildAllTypes(
       }
       const builtAt = current ? previous?.builtAt : Date.now();
       signal?.throwIfAborted();
-      if (!verifiedBeforePublish) await verifyGeneration();
+      await verifyGeneration();
       signal?.throwIfAborted();
       zips.set(app.name, zip);
       if (
@@ -519,6 +515,9 @@ export async function rebuildAllTypes(
                 zipPath: zip.zipPath,
                 inputsFingerprint: localFingerprint,
                 ...(result.apiHash && { apiHash: result.apiHash }),
+                ...(result.retainedTypesFingerprint && {
+                  retainedTypesFingerprint: result.retainedTypesFingerprint,
+                }),
                 dependencyTypes,
               }
             : undefined,

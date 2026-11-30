@@ -146,7 +146,6 @@ export async function rebuildTypes(
     );
     const sources = await readSources(app, true);
     const inputs = inputsFingerprint(app, context.settings, null, sources.tsconfigFingerprint, []);
-    let checkedBeforePublish = false;
     const verifySources = async () => {
       const after = await readSources(app, true);
       if (
@@ -194,10 +193,7 @@ export async function rebuildTypes(
               manifestPath,
             },
             signal,
-            async () => {
-              await verifySources();
-              checkedBeforePublish = true;
-            },
+            verifySources,
           )
         ).zipHash;
       }
@@ -205,12 +201,26 @@ export async function rebuildTypes(
       context.typesDirectoryChanged?.(app.name);
     }
     signal?.throwIfAborted();
-    if (!checkedBeforePublish) await verifySources();
+    await verifySources();
     signal?.throwIfAborted();
     log.event("debug", "types.generate.completed", { app: app.name });
     published.set(app.name, zipHash);
     const { dependencyZipHashes } = dependencyEvidence(app, apps, book, published);
-    confirmations.saveGeneration(app.name, sources.fingerprint, zipHash, dependencyZipHashes);
+    const previous = confirmations.generation(app.name);
+    const unchanged = confirmations.generationConfirmed(
+      app.name,
+      sources.fingerprint,
+      zipHash,
+      dependencyZipHashes,
+    );
+    confirmations.saveGeneration(
+      app.name,
+      sources.fingerprint,
+      zipHash,
+      dependencyZipHashes,
+      unchanged ? previous?.local : undefined,
+      (unchanged ? previous?.builtAt : undefined) ?? Date.now(),
+    );
     if (step === lastBuild) context.onFinishing?.();
     await persist();
     context.rebuilt(app.name);
