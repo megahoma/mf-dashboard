@@ -4,7 +4,13 @@ import type { LogContext, LogFields, LogLevel } from "../../../shared/models/log
 import type { ComparisonArchive } from "./install.ts";
 
 export type EvidenceTask =
-  | { kind: "sources"; folder: string; tsconfig: string | null; typesFolder: string }
+  | {
+      kind: "sources";
+      folder: string;
+      tsconfig: string | null;
+      typesFolder: string;
+      fresh?: boolean;
+    }
   | {
       kind: "sources-for-file";
       folder: string;

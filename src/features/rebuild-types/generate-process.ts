@@ -1,16 +1,60 @@
 import { performance } from "node:perf_hooks";
 import { errorMessage } from "../../shared/lib/errors.ts";
+import { isRecord } from "../../shared/lib/record.ts";
 import { DiagnosticError } from "../../shared/models/diagnostic-error.ts";
 import { LocatedError } from "../../shared/models/source-problem.ts";
 import { observeSdkWorker } from "./lib/compiler-problems.mts";
 import { generateTypesOnDisk } from "./lib/generate-on-disk.ts";
+import { claimPublication, PUBLICATION_FD } from "./lib/publication-lock.ts";
 import {
   emptyGenerationPhaseTimings,
+  GENERATION_REGISTRY_ENV,
   type GenerationMessage,
   type GenerationReply,
   type GenerationRequest,
   type MeasureGenerationPhase,
 } from "./models/generate.ts";
+
+let lastPublicationRequest = 0;
+
+function requestPublication(): Promise<void> {
+  const requestId = ++lastPublicationRequest;
+  return new Promise((resolve, reject) => {
+    const onDecision = (message: unknown) => {
+      if (
+        !isRecord(message) ||
+        message.kind !== "mf-dashboard.publish-decision" ||
+        message.requestId !== requestId
+      )
+        return;
+      process.off("message", onDecision);
+      if (typeof message.error === "string") reject(new Error(message.error));
+      else resolve();
+    };
+    process.on("message", onDecision);
+    process.send!(
+      { kind: "mf-dashboard.before-publish", requestId } satisfies GenerationMessage,
+      (error) => {
+        if (!error) return;
+        process.off("message", onDecision);
+        reject(error);
+      },
+    );
+  });
+}
+
+function finishPublication(error?: string, keepRecovery?: boolean): Promise<void> {
+  return new Promise((resolve) => {
+    process.send!(
+      {
+        kind: "mf-dashboard.publication-finished",
+        error,
+        keepRecovery,
+      } satisfies GenerationMessage,
+      () => resolve(),
+    );
+  });
+}
 
 async function generate(input: GenerationRequest & { captureDirectory?: string }) {
   process.setSourceMapsEnabled(true);
@@ -37,11 +81,22 @@ async function generate(input: GenerationRequest & { captureDirectory?: string }
   };
   let reply: GenerationReply;
   try {
+    const registry = process.env[GENERATION_REGISTRY_ENV];
     // Rslib resolves the fixed dotenv helper before applying project environment variables.
     if (input.bundler !== "rslib" && input.env) Object.assign(process.env, input.env);
     reply = {
       kind: "mf-dashboard.generation-reply",
-      result: await generateTypesOnDisk(input, measure, input.captureDirectory),
+      result: await generateTypesOnDisk(
+        input,
+        measure,
+        registry,
+        {
+          request: requestPublication,
+          claim: () => claimPublication(PUBLICATION_FD, "write"),
+          finish: finishPublication,
+        },
+        input.captureDirectory,
+      ),
       timings,
     };
   } catch (error) {

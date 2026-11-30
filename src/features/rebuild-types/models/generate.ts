@@ -1,8 +1,10 @@
-import type { ConfigDirectory } from "../../../entities/microfrontend/index.ts";
+import type { ConfigDirectory, LocalApp } from "../../../entities/microfrontend/index.ts";
 import type { DiagnosticDetails } from "../../../shared/models/diagnostic-error-types.ts";
 import type { SourceProblem } from "../../../shared/models/source-problem.ts";
 import { cliDefaults } from "../config/generate.ts";
-import type { CompilerRemoteOptions } from "./compiler-inputs.ts";
+import type { CacheBypass, CacheReason, CompilerRemoteOptions } from "./compiler-inputs.ts";
+
+export const GENERATION_REGISTRY_ENV = "MF_DASHBOARD_GENERATION_REGISTRY";
 
 type GeneratedDts = {
   typesFolder?: string;
@@ -65,6 +67,11 @@ export type LocalGeneratedZip = {
   zipHash: string;
 };
 
+export type PreparedGeneratedZip = LocalGeneratedZip & {
+  apiHash?: string;
+  publish?(verifyInputs: () => Promise<void>): Promise<LocalGeneratedZip>;
+};
+
 export type GeneratedZip = LocalGeneratedZip & {
   zipUrl: string;
 };
@@ -73,6 +80,8 @@ export type GenerationInput = {
   appDir: string;
   name: string;
   configFile: string;
+  configInputs?: LocalApp["configInputs"];
+  configDependencies?: LocalApp["configDependencies"];
   bundler?: "rslib";
   envMode: string;
   env?: Readonly<Record<string, string>>;
@@ -83,7 +92,13 @@ export type GenerationInput = {
 export type LocalGenerationInput = GenerationInput & {
   parallel?: boolean;
   workspaceFingerprint: string;
-  confirmed?: LocalGeneratedZip & { inputsFingerprint: string };
+  confirmed?: LocalGeneratedZip & {
+    inputsFingerprint: string;
+    apiHash?: string;
+    retainedTypesFingerprint?: string;
+  };
+  cacheBypass?: CacheBypass;
+  declaredCacheInputs?: unknown;
 };
 
 export type GenerationPhaseTimings = {
@@ -109,7 +124,10 @@ export type GenerationTimings = GenerationPhaseTimings & {
 
 export type LocalGenerationResult = LocalGeneratedZip & {
   inputsFingerprint: string | null;
+  apiHash?: string;
+  retainedTypesFingerprint?: string;
   current: boolean;
+  cacheReason?: CacheReason;
   timings?: GenerationTimings;
 };
 
@@ -135,4 +153,19 @@ export type GenerationReply = (
 ) & { kind: "mf-dashboard.generation-reply"; timings: GenerationPhaseTimings };
 
 export type GenerationMessage =
-  GenerationReply | ({ kind: "mf-dashboard.generation-progress" } & GenerationProgress);
+  | GenerationReply
+  | ({ kind: "mf-dashboard.generation-progress" } & GenerationProgress)
+  | { kind: "mf-dashboard.before-publish"; requestId: number }
+  | { kind: "mf-dashboard.publication-finished"; error?: string; keepRecovery?: boolean };
+
+export type PublicationDecision = {
+  kind: "mf-dashboard.publish-decision";
+  requestId: number;
+  error?: string;
+};
+
+export type PublicationGate = {
+  request(): Promise<void>;
+  claim(): boolean;
+  finish(error?: string, keepRecovery?: boolean): Promise<void>;
+};

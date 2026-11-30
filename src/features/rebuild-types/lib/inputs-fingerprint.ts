@@ -14,7 +14,7 @@ import { pathIsInside } from "../../../shared/lib/paths.ts";
 import type { RebuildAllContext } from "../models/all.ts";
 
 export function rebuildConfigFingerprint(
-  app: LocalApp,
+  app: Pick<LocalApp, "configInputs" | "configDependencies">,
   observations?: ReadonlyMap<string, string>,
   usePlannedDirectories = false,
 ): string {

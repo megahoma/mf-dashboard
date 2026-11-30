@@ -123,6 +123,7 @@ export function activate(context: vscode.ExtensionContext): void {
   let searching = false;
   let typesBuildController: AbortController | undefined;
   let typesBuildFinishing = false;
+  let buildActive: boolean | undefined;
   let buildCancellable: boolean | undefined;
   let hadApps: boolean | undefined;
   let reportVersion = 0;
@@ -141,7 +142,12 @@ export function activate(context: vscode.ExtensionContext): void {
     !discovering && !typesBuildController && provider.session.hasConfiguredApps;
   function syncTypesBuildProgress(): void {
     const signal = typesBuildController?.signal;
-    const cancellable = signal !== undefined && !signal.aborted && !typesBuildFinishing;
+    const active = signal !== undefined;
+    if (active !== buildActive) {
+      buildActive = active;
+      void vscode.commands.executeCommand("setContext", "mf-dashboard.typesBuildActive", active);
+    }
+    const cancellable = active && !signal.aborted && !typesBuildFinishing;
     if (cancellable !== buildCancellable) {
       buildCancellable = cancellable;
       void vscode.commands.executeCommand(
@@ -314,8 +320,8 @@ export function activate(context: vscode.ExtensionContext): void {
     const controller = new AbortController();
     typesBuildController = controller;
     typesBuildFinishing = false;
-    syncBuildView();
     syncTypesBuildProgress();
+    syncBuildView();
     const finish = () => {
       if (typesBuildController !== controller || typesBuildFinishing) return;
       typesBuildFinishing = true;

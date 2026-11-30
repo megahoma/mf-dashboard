@@ -239,7 +239,7 @@ test("the types tree shows localized loading until its first populated read", as
   assert.equal(progress.mock.callCount(), 1);
 });
 
-test("the build shows a view progress bar and hides cancellation before finalizing the report", async (t) => {
+test("the build keeps a disabled cancel action visible while stopping or finalizing", async (t) => {
   const { root, writeApp } = fixture(t);
   fs.writeFileSync(
     writeApp("widget"),
@@ -252,6 +252,14 @@ test("the build shows a view progress bar and hides cancellation before finalizi
   await session.discover();
   typesView.getChildren();
   const progress = t.mock.method(stub.window, "withProgress");
+  const context = t.mock.method(stub.commands, "executeCommand");
+  const flag = (name: string) =>
+    context.mock.calls
+      .filter(
+        ({ arguments: [command, key] }) =>
+          command === "setContext" && key === `mf-dashboard.${name}`,
+      )
+      .at(-1)?.arguments[2];
   let finalizing = false;
   let release = () => {};
   const rebuildAll: MfDashboardProvider["rebuildAll"] = async (
@@ -272,9 +280,8 @@ test("the build shows a view progress bar and hides cancellation before finalizi
       return;
     }
     status?.([{ app: "widget", status: "running" }]);
-    await new Promise<void>((resolve) =>
-      signal.addEventListener("abort", () => resolve(), { once: true }),
-    );
+    await new Promise<void>((resolve) => (release = resolve));
+    assert.equal(signal.aborted, true);
   };
   t.mock.method(dashboard, "rebuildAll", rebuildAll);
   const run = (command: string) => stub.registeredCommands.get(`mf-dashboard.${command}`)!();
@@ -283,8 +290,16 @@ test("the build shows a view progress bar and hides cancellation before finalizi
     location: { viewId: "mf-dashboard.typesBuild" },
   });
   assert.equal(typesTree.message, undefined);
+  assert.equal(flag("typesBuildActive"), true);
+  assert.equal(flag("canCancelTypesBuild"), true);
   run("cancelTypesBuild");
+  assert.equal(flag("typesBuildActive"), true);
+  assert.equal(flag("canCancelTypesBuild"), false);
+  assert.equal(flag("canUpdateTypes"), false);
+  release();
   await build;
+  assert.equal(flag("typesBuildActive"), false);
+  assert.equal(flag("canUpdateTypes"), true);
   assert.deepEqual(state.get("mf-dashboard.lastTypesBuild"), {
     apps: [{ app: "widget", status: "cancelled", reason: undefined }],
     error: undefined,
@@ -293,6 +308,8 @@ test("the build shows a view progress bar and hides cancellation before finalizi
 
   finalizing = true;
   const finished = run("rebuildAllTypes");
+  assert.equal(flag("typesBuildActive"), true);
+  assert.equal(flag("canCancelTypesBuild"), false);
   run("cancelTypesBuild");
   release();
   await finished;
@@ -911,6 +928,68 @@ test("refresh keeps the saved graph while an explicit build reports changed conf
     /Duplicate Module Federation name: alpha/.test(String(item.tooltip)),
   );
   assert.deepEqual(conflicts.map((item) => item.label).sort(), ["alpha", "alpha (beta)"]);
+});
+
+test("the types build command accepts proxied VS Code cache settings", async (t) => {
+  const { root } = fixture(t);
+  const folder = path.join(root, "catalog");
+  fs.mkdirSync(folder);
+  fs.writeFileSync(
+    path.join(folder, "rslib.config.ts"),
+    `export default {
+      server: { port: 4100 },
+      lib: [{ format: "mf", plugins: [pluginModuleFederation({
+        name: "catalog", exposes: { ".": "./index.ts" }, dts: { consumeTypes: false }
+      })] }]
+    };`,
+  );
+  const bytes = zipFixture([{ file: "index.d.ts", text: "export type Catalog = string;" }]);
+  const decoder = path.join(root, "node_modules", "adm-zip");
+  fs.mkdirSync(decoder, { recursive: true });
+  fs.writeFileSync(
+    path.join(decoder, "index.js"),
+    `module.exports = class {
+      constructor(bytes) {
+        const start = 30 + bytes.readUInt16LE(26);
+        this.content = bytes.subarray(start, start + bytes.readUInt32LE(18));
+      }
+      getEntries() { return [{ entryName: "index.d.ts", isDirectory: false }]; }
+      extractAllTo(dir) { require("node:fs").writeFileSync(dir + "/index.d.ts", this.content); }
+    };`,
+  );
+  fs.writeFileSync(path.join(folder, "index.ts"), "export type Catalog = string;");
+  fs.writeFileSync(
+    path.join(folder, "build.cjs"),
+    `require("node:fs").writeFileSync("catalog-types.zip", Buffer.from(${JSON.stringify(bytes.toString("base64"))}, "base64"));`,
+  );
+  const { session, channel } = await start(t, root, {
+    "mf-dashboard.probeIntervalMs": 0,
+    "mf-dashboard.apps": {
+      catalog: {
+        path: "catalog",
+        configFile: "rslib.config.ts",
+        typesZipPath: "catalog-types.zip",
+      },
+    },
+    "mf-dashboard.commands.rebuildTypes": `"${process.execPath}" build.cjs`,
+    "mf-dashboard.types.cacheInputs": new Proxy(
+      { catalog: new Proxy({ files: new Proxy(["build.cjs"], {}) }, {}) },
+      {},
+    ),
+  });
+  await session.discover();
+  const rebuild = stub.registeredCommands.get("mf-dashboard.rebuildAllTypes")!;
+  await rebuild();
+  assert.ok(
+    channel.messages.some((line) => line.includes("status=rebuilt")),
+    channel.messages.join("\n"),
+  );
+  assert.deepEqual(fs.readFileSync(path.join(folder, "catalog-types.zip")), bytes);
+  await rebuild();
+  assert.ok(
+    channel.messages.some((line) => line.includes("status=cached")),
+    channel.messages.join("\n"),
+  );
 });
 
 test("deleting the graph clears the types report, while clearing legacy settings keeps the graph", async (t) => {

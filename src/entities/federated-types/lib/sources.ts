@@ -14,6 +14,7 @@ export function sourceIdentity(
   tsconfig: string | null,
   typesFolder: string,
   log?: LogContext,
+  fresh?: boolean,
 ): SourceIdentity;
 export function sourceIdentity(
   folder: string,
@@ -27,7 +28,7 @@ export function sourceIdentity(
   tsconfig: string | null,
   typesFolder: string,
   log: LogContext = noLog,
-  file?: string,
+  fileOrFresh?: string | boolean,
 ): SourceIdentity | null {
   let tsconfigFingerprint = "";
   const entries = sourceEntries(folder, tsconfig, typesFolder, (config) => {
@@ -35,8 +36,8 @@ export function sourceIdentity(
       { name: "tsconfig", bytes: Buffer.from(JSON.stringify(config)) },
     ]);
   });
-  if (file !== undefined) {
-    const full = path.resolve(file);
+  if (typeof fileOrFresh === "string") {
+    const full = path.resolve(fileOrFresh);
     if (!entries.some((entry) => entry.fullPath === full)) return null;
   }
   const stamp = entries
@@ -45,7 +46,7 @@ export function sourceIdentity(
     .join("\n");
   const key = `${path.resolve(folder)}\0${tsconfig ?? ""}\0${typesFolder}`;
   const hit = sourceCache.get(key);
-  if (hit?.stamp === stamp) {
+  if (fileOrFresh !== true && hit?.stamp === stamp) {
     log.event("debug", "fingerprint.sources.hit", {
       folder,
       scans: 1,

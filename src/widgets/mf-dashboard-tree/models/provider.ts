@@ -58,6 +58,7 @@ import {
   writeWorkspaceGraphs,
 } from "../lib/workspace-graph.ts";
 import {
+  readTypesCacheInputs,
   readWorkspaceSettings,
   settingsDiagnosticFile,
   workspaceRoots,
@@ -687,6 +688,7 @@ export class MfDashboardProvider
             reason = "no-apps";
             return;
           }
+          const cacheInputs = readTypesCacheInputs();
           onStart?.();
           const resolveStarted = Date.now();
           reason = "resolve-failed";
@@ -759,6 +761,10 @@ export class MfDashboardProvider
             rebuildCommand: settings.rebuildCommand,
             refetchCommand: settings.refetchCommand,
             zipPathOverride: (app) => zipPaths.get(app.name),
+            declaredCacheInputs: (app) => {
+              const key = app.settingsKey ?? app.name;
+              return cacheInputs && Object.hasOwn(cacheInputs, key) ? cacheInputs[key] : undefined;
+            },
             rebuildConfigStamp: (app) =>
               this.knownAppsWorker.request("rebuildConfigStamp", app, log, signal),
             fingerprintInputs: (app, zip, tsconfig, dependencies) =>

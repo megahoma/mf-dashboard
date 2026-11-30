@@ -851,17 +851,32 @@
       "view/title": [
         {
           "command": "mf-dashboard.cancelTypesBuild",
-          "when": "(view == mf-dashboard || view == mf-dashboard.typesBuild) && mf-dashboard.canCancelTypesBuild && config.mf-dashboard.language != en && config.mf-dashboard.language != ru",
+          "when": "view == mf-dashboard && mf-dashboard.typesBuildActive && !mf-dashboard.canUpdateTypes && config.mf-dashboard.language != en && config.mf-dashboard.language != ru",
+          "group": "navigation@3"
+        },
+        {
+          "command": "mf-dashboard.cancelTypesBuild.en",
+          "when": "view == mf-dashboard && mf-dashboard.typesBuildActive && !mf-dashboard.canUpdateTypes && config.mf-dashboard.language == en",
+          "group": "navigation@3"
+        },
+        {
+          "command": "mf-dashboard.cancelTypesBuild.ru",
+          "when": "view == mf-dashboard && mf-dashboard.typesBuildActive && !mf-dashboard.canUpdateTypes && config.mf-dashboard.language == ru",
+          "group": "navigation@3"
+        },
+        {
+          "command": "mf-dashboard.cancelTypesBuild",
+          "when": "view == mf-dashboard.typesBuild && mf-dashboard.typesBuildActive && !mf-dashboard.canUpdateTypes && config.mf-dashboard.language != en && config.mf-dashboard.language != ru",
           "group": "navigation@1"
         },
         {
           "command": "mf-dashboard.cancelTypesBuild.en",
-          "when": "(view == mf-dashboard || view == mf-dashboard.typesBuild) && mf-dashboard.canCancelTypesBuild && config.mf-dashboard.language == en",
+          "when": "view == mf-dashboard.typesBuild && mf-dashboard.typesBuildActive && !mf-dashboard.canUpdateTypes && config.mf-dashboard.language == en",
           "group": "navigation@1"
         },
         {
           "command": "mf-dashboard.cancelTypesBuild.ru",
-          "when": "(view == mf-dashboard || view == mf-dashboard.typesBuild) && mf-dashboard.canCancelTypesBuild && config.mf-dashboard.language == ru",
+          "when": "view == mf-dashboard.typesBuild && mf-dashboard.typesBuildActive && !mf-dashboard.canUpdateTypes && config.mf-dashboard.language == ru",
           "group": "navigation@1"
         },
         {
@@ -1231,6 +1246,37 @@
           "type": "boolean",
           "default": true,
           "description": "%configuration.types.useBuildCache%"
+        },
+        "mf-dashboard.types.cacheInputs": {
+          "type": "object",
+          "default": {},
+          "description": "%configuration.types.cacheInputs%",
+          "additionalProperties": {
+            "type": "object",
+            "required": [
+              "files"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "files": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "description": "%configuration.types.cacheInputs.files%"
+              },
+              "env": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "description": "%configuration.types.cacheInputs.env%"
+              }
+            }
+          }
         },
         "mf-dashboard.types.autoCheck": {
           "type": "boolean",

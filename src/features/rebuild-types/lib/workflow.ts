@@ -27,13 +27,14 @@ export async function rebuildTypes(
   const { apps, book, confirmations, published, signal } = context;
   signal?.throwIfAborted();
   const log = context.log ?? noLog;
-  const readSources = async (app: LocalApp) => {
+  const readSources = async (app: LocalApp, fresh = false) => {
     const sources = await sourceIdentityAsync(
       app.folder,
       app.tsconfig,
       app.typesFolder,
       log,
       signal,
+      fresh,
     );
     signal?.throwIfAborted();
     return sources;
@@ -143,8 +144,19 @@ export async function rebuildTypes(
       context.settings["mf-dashboard.apps"]?.[app.settingsKey ?? app.name]?.manifestPath,
       app.manifestPath,
     );
-    const sources = await readSources(app);
+    const sources = await readSources(app, true);
     const inputs = inputsFingerprint(app, context.settings, null, sources.tsconfigFingerprint, []);
+    const verifySources = async () => {
+      const after = await readSources(app, true);
+      if (
+        sources.fingerprint !== after.fingerprint ||
+        inputs !== inputsFingerprint(app, context.settings, null, after.tsconfigFingerprint, [])
+      ) {
+        throw new Error(
+          `Sources or build configuration changed during type generation: ${app.name}`,
+        );
+      }
+    };
     let zipHash: string;
     try {
       if (context.settings.rebuildCommand.trim() !== "") {
@@ -173,12 +185,15 @@ export async function rebuildTypes(
               appDir: app.folder,
               name: app.name,
               configFile: app.buildConfigFile ?? app.configFile,
+              configInputs: app.configInputs,
+              configDependencies: app.configDependencies,
               ...(app.bundler && { bundler: app.bundler }),
               ...(app.launchEnvironment ?? { envMode: context.settings.envMode }),
               port: app.port,
               manifestPath,
             },
             signal,
+            verifySources,
           )
         ).zipHash;
       }
@@ -186,17 +201,26 @@ export async function rebuildTypes(
       context.typesDirectoryChanged?.(app.name);
     }
     signal?.throwIfAborted();
-    const after = await readSources(app);
-    if (
-      sources.fingerprint !== after.fingerprint ||
-      inputs !== inputsFingerprint(app, context.settings, null, after.tsconfigFingerprint, [])
-    ) {
-      throw new Error(`Sources or build configuration changed during type generation: ${app.name}`);
-    }
+    await verifySources();
+    signal?.throwIfAborted();
     log.event("debug", "types.generate.completed", { app: app.name });
     published.set(app.name, zipHash);
     const { dependencyZipHashes } = dependencyEvidence(app, apps, book, published);
-    confirmations.saveGeneration(app.name, sources.fingerprint, zipHash, dependencyZipHashes);
+    const previous = confirmations.generation(app.name);
+    const unchanged = confirmations.generationConfirmed(
+      app.name,
+      sources.fingerprint,
+      zipHash,
+      dependencyZipHashes,
+    );
+    confirmations.saveGeneration(
+      app.name,
+      sources.fingerprint,
+      zipHash,
+      dependencyZipHashes,
+      unchanged ? previous?.local : undefined,
+      (unchanged ? previous?.builtAt : undefined) ?? Date.now(),
+    );
     if (step === lastBuild) context.onFinishing?.();
     await persist();
     context.rebuilt(app.name);

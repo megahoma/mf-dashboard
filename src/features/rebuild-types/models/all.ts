@@ -14,6 +14,7 @@ export type RebuildAllContext = {
   rebuildCommand: string;
   refetchCommand: string;
   zipPathOverride(app: LocalApp): string | undefined;
+  declaredCacheInputs?(app: LocalApp): unknown;
   rebuildConfigStamp?(app: LocalApp): Promise<string>;
   fingerprintInputs?(
     app: LocalApp,
