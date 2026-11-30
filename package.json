@@ -41,6 +41,7 @@
           "id": "mf-dashboard.welcome",
           "name": "%view.title%",
           "type": "webview",
+          "icon": "media/mf-dashboard.svg",
           "when": "!mf-dashboard.searching && mf-dashboard.welcomeVisible",
           "initialSize": 3
         },
@@ -55,6 +56,7 @@
           "id": "mf-dashboard.details",
           "name": "%view.details%",
           "type": "webview",
+          "icon": "media/mf-dashboard.svg",
           "when": "!mf-dashboard.searching && !mf-dashboard.welcomeVisible && config.mf-dashboard.language != en && config.mf-dashboard.language != ru",
           "visibility": "collapsed",
           "initialSize": 1
@@ -63,6 +65,7 @@
           "id": "mf-dashboard.details.en",
           "name": "Details",
           "type": "webview",
+          "icon": "media/mf-dashboard.svg",
           "when": "!mf-dashboard.searching && !mf-dashboard.welcomeVisible && config.mf-dashboard.language == en",
           "visibility": "collapsed",
           "initialSize": 1
@@ -71,6 +74,7 @@
           "id": "mf-dashboard.details.ru",
           "name": "Подробности",
           "type": "webview",
+          "icon": "media/mf-dashboard.svg",
           "when": "!mf-dashboard.searching && !mf-dashboard.welcomeVisible && config.mf-dashboard.language == ru",
           "visibility": "collapsed",
           "initialSize": 1
@@ -78,6 +82,7 @@
         {
           "id": "mf-dashboard.typesBuild",
           "name": "%view.typesBuild%",
+          "icon": "media/mf-dashboard.svg",
           "when": "mf-dashboard.appsVisible",
           "visibility": "collapsed",
           "initialSize": 1
