@@ -128,7 +128,7 @@ test("refresh and discover are declared commands", () => {
   assert.equal(ru["command.discover"], "Найти микрофронты");
 });
 
-test("refresh and the localized workspace types update are available in the view title", () => {
+test("refresh and the localized types build actions are available in the view title", () => {
   const title = pkg.contributes.menus?.["view/title"] ?? [];
   assert.deepEqual(
     title.find((item) => item.command === "mf-dashboard.refresh"),
@@ -149,6 +149,16 @@ test("refresh and the localized workspace types update are available in the view
     "view == mf-dashboard && mf-dashboard.canUpdateTypes && config.mf-dashboard.language != en && config.mf-dashboard.language != ru",
   );
   assert.match(update?.group ?? "", /^navigation/);
+  const cancel = title.find((item) => item.command === "mf-dashboard.cancelTypesBuild");
+  assert.equal(
+    cancel?.when,
+    "view == mf-dashboard && mf-dashboard.typesBuildActive && !mf-dashboard.canUpdateTypes && config.mf-dashboard.language != en && config.mf-dashboard.language != ru",
+  );
+  assert.equal(cancel?.group, update?.group);
+  assert.equal(
+    pkg.contributes.commands?.find((item) => item.command === cancel?.command)?.enablement,
+    "mf-dashboard.canCancelTypesBuild",
+  );
   const command = pkg.contributes.commands?.find((item) => item.command === update?.command);
   assert.equal(command?.title, "%command.rebuildAllTypes%");
   assert.equal(command?.enablement, "isWorkspaceTrusted && mf-dashboard.canUpdateTypes");
@@ -156,7 +166,15 @@ test("refresh and the localized workspace types update are available in the view
   assert.equal(ru["command.rebuildAllTypes"], "Обновить все @mf-types");
   const items = pkg.contributes.menus?.["view/item/context"] ?? [];
   const declared = new Map(pkg.contributes.commands?.map((entry) => [entry.command, entry]));
-  for (const name of ["refresh", "discover", "useFlat", "useTree", "rebuildAllTypes", "start"]) {
+  for (const name of [
+    "refresh",
+    "discover",
+    "useFlat",
+    "useTree",
+    "rebuildAllTypes",
+    "cancelTypesBuild",
+    "start",
+  ]) {
     const command = `mf-dashboard.${name}`;
     const menu = name === "start" ? items : title;
     const original = menu.find((entry) => entry.command === command);
@@ -218,6 +236,11 @@ test("mf-types offers a layout switch and a rebuild action on app rows", () => {
     ["typesUseFlat", "view/title", " && !mf-dashboard.typesFlat"],
     ["typesUseTree", "view/title", " && mf-dashboard.typesFlat"],
     ["rebuildAllTypes", "view/title", " && mf-dashboard.canUpdateTypes"],
+    [
+      "cancelTypesBuild",
+      "view/title",
+      " && mf-dashboard.typesBuildActive && !mf-dashboard.canUpdateTypes",
+    ],
     ["openTypesBuildReport", "view/title", ""],
     ["rebuildAppTypes", "view/item/context", " && viewItem == typesBuildApp"],
   ] as const) {

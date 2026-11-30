@@ -239,7 +239,7 @@ test("the types tree shows localized loading until its first populated read", as
   assert.equal(progress.mock.callCount(), 1);
 });
 
-test("the build shows a view progress bar and hides cancellation before finalizing the report", async (t) => {
+test("the build keeps a disabled cancel action visible while stopping or finalizing", async (t) => {
   const { root, writeApp } = fixture(t);
   fs.writeFileSync(
     writeApp("widget"),
@@ -252,6 +252,14 @@ test("the build shows a view progress bar and hides cancellation before finalizi
   await session.discover();
   typesView.getChildren();
   const progress = t.mock.method(stub.window, "withProgress");
+  const context = t.mock.method(stub.commands, "executeCommand");
+  const flag = (name: string) =>
+    context.mock.calls
+      .filter(
+        ({ arguments: [command, key] }) =>
+          command === "setContext" && key === `mf-dashboard.${name}`,
+      )
+      .at(-1)?.arguments[2];
   let finalizing = false;
   let release = () => {};
   const rebuildAll: MfDashboardProvider["rebuildAll"] = async (
@@ -272,9 +280,8 @@ test("the build shows a view progress bar and hides cancellation before finalizi
       return;
     }
     status?.([{ app: "widget", status: "running" }]);
-    await new Promise<void>((resolve) =>
-      signal.addEventListener("abort", () => resolve(), { once: true }),
-    );
+    await new Promise<void>((resolve) => (release = resolve));
+    assert.equal(signal.aborted, true);
   };
   t.mock.method(dashboard, "rebuildAll", rebuildAll);
   const run = (command: string) => stub.registeredCommands.get(`mf-dashboard.${command}`)!();
@@ -283,8 +290,16 @@ test("the build shows a view progress bar and hides cancellation before finalizi
     location: { viewId: "mf-dashboard.typesBuild" },
   });
   assert.equal(typesTree.message, undefined);
+  assert.equal(flag("typesBuildActive"), true);
+  assert.equal(flag("canCancelTypesBuild"), true);
   run("cancelTypesBuild");
+  assert.equal(flag("typesBuildActive"), true);
+  assert.equal(flag("canCancelTypesBuild"), false);
+  assert.equal(flag("canUpdateTypes"), false);
+  release();
   await build;
+  assert.equal(flag("typesBuildActive"), false);
+  assert.equal(flag("canUpdateTypes"), true);
   assert.deepEqual(state.get("mf-dashboard.lastTypesBuild"), {
     apps: [{ app: "widget", status: "cancelled", reason: undefined }],
     error: undefined,
@@ -293,6 +308,8 @@ test("the build shows a view progress bar and hides cancellation before finalizi
 
   finalizing = true;
   const finished = run("rebuildAllTypes");
+  assert.equal(flag("typesBuildActive"), true);
+  assert.equal(flag("canCancelTypesBuild"), false);
   run("cancelTypesBuild");
   release();
   await finished;
