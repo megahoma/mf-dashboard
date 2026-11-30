@@ -78,16 +78,35 @@ function drain(): void {
   worker.postMessage(active.task);
 }
 
-export function runEvidenceTask<T>(task: EvidenceTask, log: LogContext = noLog): Promise<T> {
+export function runEvidenceTask<T>(
+  task: EvidenceTask,
+  log: LogContext = noLog,
+  signal?: AbortSignal,
+): Promise<T> {
   return new Promise((resolve, reject) => {
-    pending.push({
+    signal?.throwIfAborted();
+    const item: Pending = {
       task,
       log,
       queuedAt: Date.now(),
       startedAt: 0,
-      resolve: (value) => resolve(value as T),
-      reject,
-    });
+      resolve: (value) => {
+        signal?.removeEventListener("abort", cancel);
+        resolve(value as T);
+      },
+      reject: (error) => {
+        signal?.removeEventListener("abort", cancel);
+        reject(error);
+      },
+    };
+    const cancel = () => {
+      const index = pending.indexOf(item);
+      if (index !== -1) pending.splice(index, 1);
+      // An active read can finish on the shared worker without delaying the caller.
+      reject(signal?.reason);
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
+    pending.push(item);
     try {
       drain();
     } catch (error) {
@@ -105,9 +124,10 @@ export function sourceIdentityAsync(
   tsconfig: string | null,
   typesFolder: string,
   log: LogContext = noLog,
+  signal?: AbortSignal,
   fresh = false,
 ): Promise<SourceIdentity> {
-  return runEvidenceTask({ kind: "sources", folder, tsconfig, typesFolder, fresh }, log);
+  return runEvidenceTask({ kind: "sources", folder, tsconfig, typesFolder, fresh }, log, signal);
 }
 
 export function sourceContainsAsync(
@@ -133,8 +153,9 @@ export function readInstalledEvidenceAsync(
   destination: string | null,
   log: LogContext = noLog,
   fresh = false,
+  signal?: AbortSignal,
 ): Promise<InstalledEvidence> {
-  return runEvidenceTask({ kind: "installed", destination, fresh }, log);
+  return runEvidenceTask({ kind: "installed", destination, fresh }, log, signal);
 }
 
 export function fingerprintArchiveAsync(bytes: Uint8Array, appDir: string): Promise<string> {

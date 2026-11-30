@@ -27,9 +27,9 @@ import type {
 import type { CompilerOutput } from "../models/compiler-inputs.ts";
 import { generatedZip, type stageTypesOutput, zipRevision } from "./generated-zip.ts";
 
-export async function prepareGeneration(input: GenerationInput) {
+export async function prepareGeneration(input: GenerationInput, captureDirectory?: string) {
   try {
-    return await prepare(input);
+    return await prepare(input, captureDirectory);
   } catch (error) {
     const message = errorMessage(error);
     const stack = error instanceof Error ? (error.stack ?? "") : "";
@@ -71,9 +71,11 @@ export async function prepareGeneration(input: GenerationInput) {
   }
 }
 
-async function prepare(input: GenerationInput) {
+async function prepare(input: GenerationInput, captureDirectory?: string) {
   const loaded =
-    input.bundler === "rslib" ? await loadStaticProject(input) : await loadProject(input);
+    input.bundler === "rslib"
+      ? await loadStaticProject(input)
+      : await loadProject(input, captureDirectory);
   const { dts, mfRequire } = loadDts(input.appDir);
   if (!dts.isTSProject(loaded.mf.dts, input.appDir)) {
     throw new Error(
@@ -257,7 +259,10 @@ function staticDataReader(file: string) {
   };
 }
 
-async function loadProject({ appDir, configFile, name, envMode }: GenerationInput) {
+async function loadProject(
+  { appDir, configFile, name, envMode }: GenerationInput,
+  captureDirectory?: string,
+) {
   const appRequire = createRequire(path.join(appDir, "package.json"));
   let enhancedEntry: string;
   let cliEntry: string;
@@ -273,12 +278,13 @@ async function loadProject({ appDir, configFile, name, envMode }: GenerationInpu
   const { createJiti } = createRequire(cliEntry)("jiti") as {
     createJiti: (id: string, options: Record<string, unknown>) => (id: string) => unknown;
   };
-  const capturePath = writeCapturePlugin();
+  const dir = captureDirectory ?? mkdtempSync(path.join(tmpdir(), "mf-capture-"));
   const state = globalThis as { __mfCapturedPlugins?: Map<unknown, MfOptions> };
   const previous = state.__mfCapturedPlugins;
   const captured = new Map<unknown, MfOptions>();
   state.__mfCapturedPlugins = captured;
   try {
+    const capturePath = writeCapturePlugin(dir);
     const jiti = createJiti(configFile, {
       interopDefault: true,
       sourceMaps: true,
@@ -315,12 +321,11 @@ async function loadProject({ appDir, configFile, name, envMode }: GenerationInpu
     return { mf, port, outputDir };
   } finally {
     state.__mfCapturedPlugins = previous;
-    rmSync(path.dirname(capturePath), { recursive: true, force: true });
+    if (!captureDirectory) rmSync(dir, { recursive: true, force: true });
   }
 }
 
-function writeCapturePlugin(): string {
-  const dir = mkdtempSync(path.join(tmpdir(), "mf-capture-"));
+function writeCapturePlugin(dir: string): string {
   const capturePath = path.join(dir, "capture-mf-plugin.cjs");
   writeFileSync(
     capturePath,

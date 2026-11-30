@@ -22,55 +22,66 @@ export function fillTemplate(
   );
 }
 
-// Do not release the caller's queue while a timed-out generator can still write.
+// Keep the caller's queue locked until the process tree can no longer write.
 export function runShell(
   command: string,
   cwd: string,
   timeoutMs: number,
   output?: (chunk: Buffer, stream: "stdout" | "stderr") => void,
+  signal?: AbortSignal,
 ): Promise<number> {
   return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
     const child = spawn(command, {
       cwd,
       shell: true,
       stdio: output ? ["ignore", "pipe", "pipe"] : "ignore",
       detached: process.platform !== "win32",
     });
-    let timedOut = false;
+    let stopping = false;
     let capture = output;
     let drainTimer: ReturnType<typeof setTimeout> | undefined;
     const streams = ["stdout", "stderr"] as const;
     for (const stream of streams)
       child[stream]?.on("data", (chunk: Buffer) => capture?.(chunk, stream));
-    const timer = setTimeout(() => {
-      timedOut = true;
-      capture = undefined;
-      void stopProcessTree(child.pid).then(
-        () =>
-          reject(
-            new DiagnosticError(`timeout ${timeoutMs}`, {
-              stage: "shell",
-              reason: "timeout",
-              timeoutMs,
-            }),
-          ),
-        (error: unknown) =>
-          reject(new Error("Could not stop timed-out shell process tree", { cause: error })),
-      );
-    }, timeoutMs);
-    child.once("error", (error) => {
-      clearTimeout(timer);
-      if (!timedOut) reject(error);
-    });
-    const finish = (code: number | null) => {
+    const clean = () => {
       clearTimeout(timer);
       clearTimeout(drainTimer);
+      signal?.removeEventListener("abort", cancel);
       capture = undefined;
-      if (!timedOut) resolve(code ?? 1);
+    };
+    const stop = (reason: unknown) => {
+      if (stopping) return;
+      stopping = true;
+      clean();
+      void stopProcessTree(child.pid).then(
+        () => reject(reason),
+        (error: unknown) =>
+          reject(new Error("Could not stop shell process tree", { cause: error })),
+      );
+    };
+    const cancel = () => stop(signal?.reason);
+    const timer = setTimeout(() => {
+      stop(
+        new DiagnosticError(`timeout ${timeoutMs}`, {
+          stage: "shell",
+          reason: "timeout",
+          timeoutMs,
+        }),
+      );
+    }, timeoutMs);
+    signal?.addEventListener("abort", cancel, { once: true });
+    child.once("error", (error) => {
+      clean();
+      if (!stopping) reject(error);
+    });
+    const finish = (code: number | null) => {
+      clean();
+      if (!stopping) resolve(code ?? 1);
     };
     child.once("close", finish);
     child.once("exit", (code) => {
-      if (!output || timedOut) return;
+      if (!output || stopping) return;
       clearTimeout(timer);
       // Let inherited pipes drain without waiting for background jobs or breaking their writes.
       for (const stream of streams) {

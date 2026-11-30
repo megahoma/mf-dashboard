@@ -51,6 +51,33 @@ test("normal shell exit returns the actual exit code", async () => {
 });
 
 test(
+  "cancelling a shell build stops the running process before returning",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "mf-shell-cancel-"));
+    const controller = new AbortController();
+    t.after(() => {
+      controller.abort();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    writeFileSync(
+      path.join(dir, "child.cjs"),
+      'require("node:fs").writeFileSync("pid", String(process.pid)); setInterval(() => {}, 1000);',
+    );
+    const completion = assert.rejects(
+      runShell(`"${process.execPath}" child.cjs`, dir, 5000, undefined, controller.signal),
+      (error) => error === controller.signal.reason,
+    );
+    const record = path.join(dir, "pid");
+    for (let attempt = 0; attempt < 200 && !existsSync(record); attempt++) await delay(10);
+    const pid = Number(readFileSync(record, "utf8"));
+    controller.abort();
+    await completion;
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  },
+);
+
+test(
   "captured output returns on shell exit without preventing background writes",
   {
     skip: process.platform === "win32",

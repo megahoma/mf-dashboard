@@ -48,5 +48,6 @@
   "command.openManifest": "Открыть манифест",
   "command.showLogs": "MF Dashboard: Показать логи",
   "command.rebuildAppTypes": "Пересобрать @mf-types этого микрофронта",
+  "command.cancelTypesBuild": "Отменить сборку @mf-types",
   "configuration.types.structure": "Показывать микрофронты в панели mf-types деревом зависимостей или плоским списком."
 }

@@ -41,8 +41,8 @@ export function collectProducerEvidence(
   book: ProbeBook,
   confirmations: ConfirmationStore,
   log: LogContext = noLog,
+  sources = sourceIdentity(app.folder, app.tsconfig, app.typesFolder, log),
 ): ProducerSnapshot {
-  const sources = sourceIdentity(app.folder, app.tsconfig, app.typesFolder, log);
   return producerSnapshot(app, apps, book, confirmations, sources);
 }
 

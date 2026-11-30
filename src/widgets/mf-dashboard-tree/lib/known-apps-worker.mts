@@ -18,7 +18,7 @@ export class KnownAppsWorker {
   private pending?: {
     log: LogContext;
     resolve(result: ConfigResult): void;
-    reject(error: Error): void;
+    reject(error: unknown): void;
   };
   private disposed = false;
 
@@ -30,21 +30,33 @@ export class KnownAppsWorker {
     kind: K,
     input: ConfigWorkerTasks[K]["input"],
     log: LogContext,
+    signal?: AbortSignal,
   ): Promise<ConfigWorkerTasks[K]["result"]> {
-    return this.queue(() => this.run(kind, input, log));
+    return this.queue(() => this.run(kind, input, log, signal), signal);
   }
 
   private run<K extends keyof ConfigWorkerTasks>(
     kind: K,
     input: ConfigWorkerTasks[K]["input"],
     log: LogContext,
+    signal?: AbortSignal,
   ): Promise<ConfigWorkerTasks[K]["result"]> {
     if (this.disposed) return Promise.reject(new Error("Known apps worker disposed"));
     return new Promise((resolve, reject) => {
+      signal?.throwIfAborted();
+      const cancel = () => this.stop(signal?.reason);
+      const clean = () => signal?.removeEventListener("abort", cancel);
+      signal?.addEventListener("abort", cancel, { once: true });
       this.pending = {
         log,
-        resolve: (result) => resolve(result as ConfigWorkerTasks[K]["result"]),
-        reject,
+        resolve: (result) => {
+          clean();
+          resolve(result as ConfigWorkerTasks[K]["result"]);
+        },
+        reject: (error) => {
+          clean();
+          reject(error);
+        },
       };
       try {
         const worker = this.worker ?? this.start();
@@ -99,7 +111,7 @@ export class KnownAppsWorker {
   private stop(error: unknown) {
     const worker = this.worker;
     this.worker = undefined;
-    this.pending?.reject(error instanceof Error ? error : new Error(errorMessage(error)));
+    this.pending?.reject(error);
     this.pending = undefined;
     void worker?.terminate();
   }

@@ -15,7 +15,9 @@ export async function installRemoteTypes(
   operations = { manifestZipUrl, refetchInstalled, runShell },
   log: LogContext = noLog,
   apps: readonly LocalApp[] = [consumer],
+  signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted();
   const started = Date.now();
   log.event("debug", "types.install.started", {
     consumer: consumer.name,
@@ -30,8 +32,10 @@ export async function installRemoteTypes(
       remoteName: remote.name,
       alias: remote.alias,
       manifestUrl,
+      ...(signal && { signal }),
     });
   } catch (cause) {
+    if (signal?.aborted && cause === signal.reason) throw cause;
     log.event("error", "types.install.failed", {
       consumer: consumer.name,
       remote: remote.name,
@@ -50,10 +54,11 @@ export async function installRemoteTypes(
       url: zipUrl,
       command: dependencyRefetchCommand(command, consumer, remote, apps),
       beforeReplace: () => dependencyTypesTarget(consumer, remote, apps),
+      ...(signal && { signal }),
       runCommand: async (command, cwd, timeoutMs) => {
         const started = Date.now();
         log.event("debug", "shell.started", { app: consumer.name, kind: "fetch" });
-        const code = await operations.runShell(command, cwd, timeoutMs);
+        const code = await operations.runShell(command, cwd, timeoutMs, undefined, signal);
         log.event("debug", "shell.completed", {
           app: consumer.name,
           kind: "fetch",
@@ -78,6 +83,7 @@ export async function installRemoteTypes(
     });
     return installed;
   } catch (error) {
+    if (signal?.aborted && error === signal.reason) throw error;
     log.event("error", "types.install.failed", {
       consumer: consumer.name,
       remote: remote.name,

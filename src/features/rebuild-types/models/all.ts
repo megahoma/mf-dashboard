@@ -27,6 +27,8 @@ export type RebuildAllContext = {
   progress?(name: string, index: number, total: number): void;
   status?(updates: readonly RebuildAppStatus[]): void;
   log?: LogContext;
+  signal?: AbortSignal;
+  onFinishing?(): void;
 };
 
 type RebuildIssue = {
@@ -46,6 +48,7 @@ export type RebuildAppStatus = {
     | "current"
     | "installed"
     | "skipped"
+    | "cancelled"
     | "failed"
     | "not-applicable";
   reason?: string;

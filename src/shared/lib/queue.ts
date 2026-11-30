@@ -1,6 +1,23 @@
 export function createSerialQueue() {
   let chain: Promise<void> = Promise.resolve();
-  return function run<T>(work: () => Promise<T>): Promise<T> {
+  return function run<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal) {
+      return new Promise<T>((resolve, reject) => {
+        signal.throwIfAborted();
+        const cancel = () => reject(signal.reason);
+        signal.addEventListener("abort", cancel, { once: true });
+        const start = async () => {
+          signal.removeEventListener("abort", cancel);
+          if (signal.aborted) return;
+          try {
+            resolve(await work());
+          } catch (error) {
+            reject(error);
+          }
+        };
+        chain = chain.then(start, start);
+      });
+    }
     const runPromise = chain.then(work, work);
     chain = runPromise.then(
       () => undefined,

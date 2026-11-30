@@ -34,7 +34,9 @@ export async function refetchInstalled(input: {
   timeoutMs?: number;
   runCommand?: (command: string, cwd: string, timeoutMs: number) => Promise<number>;
   beforeReplace?: () => void;
+  signal?: AbortSignal;
 }): Promise<InstallTypesResult> {
+  input.signal?.throwIfAborted();
   const destination = refetchTarget(input.consumerFolder, input.remoteAlias, input.typesFolder);
   const timeoutMs = input.timeoutMs ?? REFETCH_TIMEOUT_MS;
   const command = input.command.trim();
@@ -45,11 +47,13 @@ export async function refetchInstalled(input: {
       appDir: input.consumerFolder,
       timeoutMs,
       beforeReplace: input.beforeReplace,
+      signal: input.signal,
     });
   }
   const run = input.runCommand;
   if (!run) throw new Error("refetch command is not runnable");
   const code = await run(command, input.consumerFolder, timeoutMs);
+  input.signal?.throwIfAborted();
   if (code !== 0)
     throw new DiagnosticError(`refetch command exited ${code}`, {
       stage: "shell",
@@ -61,5 +65,6 @@ export async function refetchInstalled(input: {
     destination,
     appDir: input.consumerFolder,
     timeoutMs,
+    signal: input.signal,
   });
 }

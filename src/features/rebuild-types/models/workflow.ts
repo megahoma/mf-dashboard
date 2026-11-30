@@ -14,4 +14,6 @@ export type RebuildContext = {
   typesDirectoryChanged?(consumer: string, alias?: string): void;
   persist(): void | PromiseLike<void>;
   rebuilt(name: string): void;
+  signal?: AbortSignal;
+  onFinishing?(): void;
 };

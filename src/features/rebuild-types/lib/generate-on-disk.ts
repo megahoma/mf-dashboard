@@ -21,6 +21,7 @@ export async function generateTypesOnDisk(
   measure: MeasureGenerationPhase,
   registry?: string,
   beforePublish?: () => Promise<void>,
+  captureDirectory?: string,
 ): Promise<GenerationResult> {
   const readBuildConfig = () =>
     JSON.stringify([configFileStamp(input.configFile), rebuildConfigFingerprint(input)]);
@@ -31,7 +32,7 @@ export async function generateTypesOnDisk(
   };
   const { mfRequire, remote, compilerCwd, zipPath, port, generate } = await measure(
     "prepareMs",
-    () => prepareGeneration(input),
+    () => prepareGeneration(input, captureDirectory),
   );
   const local = "workspaceFingerprint" in input;
   let staged: ReturnType<typeof stageTypesOutput>;

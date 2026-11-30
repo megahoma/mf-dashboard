@@ -27,14 +27,17 @@ const destinationLock = createKeyedLock();
 
 // Download, check, then swap. The live types directory is not removed before the archive checks out.
 export async function installTypesArchive(input: InstallTypesInput): Promise<InstallTypesResult> {
+  input.signal?.throwIfAborted();
   const target = installTarget(input);
-  return destinationLock(path.resolve(input.destination), async () =>
-    writeTypesArchive(target, await loadZip(input), input.beforeReplace),
-  );
+  return destinationLock(path.resolve(input.destination), async () => {
+    const archive = await loadZip(input);
+    input.signal?.throwIfAborted();
+    return writeTypesArchive(target, archive, input.beforeReplace);
+  });
 }
 
 export async function installLocalTypesArchive(
-  input: Pick<InstallTypesInput, "destination" | "appDir" | "beforeReplace"> & {
+  input: Pick<InstallTypesInput, "destination" | "appDir" | "beforeReplace" | "signal"> & {
     zipPath: string;
     expectedZipHash: string;
     confirmedFilesFingerprint?: string;
@@ -42,7 +45,13 @@ export async function installLocalTypesArchive(
 ): Promise<InstallTypesResult & { changed: boolean }> {
   const target = installTarget(input);
   return destinationLock(path.resolve(input.destination), async () => {
-    const bytes = await readFile(input.zipPath);
+    input.signal?.throwIfAborted();
+    const bytes = await readFile(input.zipPath, { signal: input.signal }).catch(
+      (error: unknown) => {
+        input.signal?.throwIfAborted();
+        throw error;
+      },
+    );
     const zipHash = sha256(bytes);
     if (zipHash !== input.expectedZipHash)
       throw new DiagnosticError("unzip: local ZIP changed during the update", {
@@ -54,6 +63,7 @@ export async function installLocalTypesArchive(
       target.path,
       undefined,
       true,
+      input.signal,
     );
     const hasFiles = fingerprint && fingerprint !== filesFingerprint([]);
     if (hasFiles && fingerprint === input.confirmedFilesFingerprint) {
@@ -65,6 +75,7 @@ export async function installLocalTypesArchive(
       target.verify();
       return { zipHash, filesFingerprint: fingerprint, changed: false };
     }
+    input.signal?.throwIfAborted();
     const installed = writeTypesArchive(target, { archive, zipHash }, input.beforeReplace);
     return { ...installed, changed: true };
   });
@@ -209,7 +220,10 @@ export async function publishedArchiveMatchesLocal(
   return generated.contentHash === archive.contentHash;
 }
 
-type ZipDownload = Pick<InstallTypesInput, "url" | "timeoutMs" | "fetchImpl" | "expectedZipHash">;
+type ZipDownload = Pick<
+  InstallTypesInput,
+  "url" | "timeoutMs" | "fetchImpl" | "expectedZipHash" | "signal"
+>;
 
 async function readComparisonArchive(input: ZipDownload, log: LogContext) {
   const bytes = await loadZipBytes(input);
@@ -222,6 +236,7 @@ async function readComparisonArchive(input: ZipDownload, log: LogContext) {
   const archive = await runEvidenceTask<ComparisonArchive>(
     { kind: "archive-comparison", bytes },
     log,
+    input.signal,
   );
   return { zipHash, archive };
 }
@@ -246,6 +261,7 @@ async function compareArchive(
       ...("archive" in loaded && { archive: loaded.archive }),
     },
     log,
+    input.signal,
   );
   const fingerprint = installed.filesFingerprint;
   if (fingerprint === filesFingerprint([]))
@@ -270,13 +286,16 @@ async function loadZip(
 }
 
 async function loadZipBytes(input: ZipDownload): Promise<Buffer> {
+  input.signal?.throwIfAborted();
   const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const fetchImpl = input.fetchImpl ?? fetch;
-  const signal = AbortSignal.timeout(timeoutMs);
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
   let response: Response;
   try {
     response = await fetchImpl(input.url, { signal });
   } catch (error) {
+    input.signal?.throwIfAborted();
     throw archiveNetworkError(error, signal, timeoutMs);
   }
   if (!response.ok)
@@ -289,6 +308,7 @@ async function loadZipBytes(input: ZipDownload): Promise<Buffer> {
   try {
     buffer = Buffer.from(await readLimitedBody(response));
   } catch (error) {
+    input.signal?.throwIfAborted();
     throw archiveNetworkError(error, signal, timeoutMs);
   }
   if (!hasZipPrefix(buffer)) {

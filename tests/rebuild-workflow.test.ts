@@ -175,6 +175,124 @@ test("single rebuild ignores an unrelated broken project and still rejects a bro
   assert.equal(generated, 1);
 });
 
+for (const cancelDuring of ["planning", "verification"]) {
+  test(`legacy rebuild can be cancelled during its ${cancelDuring} source scan`, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mf-cancel-legacy-sources-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const app = localApp("widget", root);
+    fs.writeFileSync(path.join(root, "index.ts"), "export type Widget = number;");
+    const controller = new AbortController();
+    let generated = false;
+    const log = createLogger({
+      enabled: () => true,
+      write: (_level, line) => {
+        if (
+          line.includes("evidence.task.finished") &&
+          generated === (cancelDuring === "verification")
+        )
+          controller.abort();
+      },
+    }).operation("rebuild");
+    const confirmations = createConfirmationStore();
+    await assert.rejects(
+      rebuildTypes(
+        app.name,
+        {
+          apps: [app],
+          book: createProbeBook(),
+          confirmations,
+          published: new Map(),
+          settings: {
+            "mf-dashboard.scripts.start": "dev",
+            rebuildCommand: "",
+            envMode: "development",
+          },
+          refetchCommand: () => "",
+          signal: controller.signal,
+          log,
+          persist: () => assert.fail("The interrupted build must not persist a generation"),
+          rebuilt: () => assert.fail("The interrupted build must not be marked rebuilt"),
+          onFinishing: () => assert.fail("The interrupted build must not finish successfully"),
+        },
+        {
+          collectProducerEvidence,
+          async generateFederatedTypes() {
+            generated = true;
+            return { zipHash: "new", zipPath: "unused", zipUrl: "unused" };
+          },
+          installRemoteTypes: async () => assert.fail("There are no dependencies to install"),
+          runShell: async () => assert.fail("There is no custom build command"),
+          hashManifestZip: async () => assert.fail("Generation supplies the hash"),
+        },
+      ),
+      (error) => error === controller.signal.reason,
+    );
+    assert.equal(generated, cancelDuring === "verification");
+    assert.equal(confirmations.generation(app.name), null);
+  });
+}
+
+for (const failed of ["process termination", "saving", "both operations"]) {
+  test(`legacy cancellation attempts to persist completed installs and reports failure in ${failed}`, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mf-legacy-cancel-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const remotes = ["catalog", "search"].map((name) => ({
+      name,
+      alias: name,
+      url: `https://${name}.example/mf-manifest.json`,
+    }));
+    const app = localApp("storefront", root, { consumeTypes: true, remotes });
+    fs.writeFileSync(path.join(root, "index.ts"), "export type View = string;");
+    const confirmations = createConfirmationStore();
+    const controller = new AbortController();
+    const stopFailure = new Error("Could not stop refetch process tree");
+    const saveFailure = new Error("Could not save install confirmations");
+    const persisted: ReturnType<typeof confirmations.snapshot>[] = [];
+    await assert.rejects(
+      rebuildTypes(
+        app.name,
+        {
+          apps: [app],
+          book: createProbeBook(),
+          confirmations,
+          published: new Map(),
+          settings: {
+            "mf-dashboard.scripts.start": "dev",
+            rebuildCommand: "",
+            envMode: "development",
+          },
+          refetchCommand: () => "refetch",
+          signal: controller.signal,
+          persist() {
+            persisted.push(confirmations.snapshot());
+            if (failed !== "process termination") throw saveFailure;
+          },
+          rebuilt: () => assert.fail("The cancelled app cannot be marked rebuilt"),
+        },
+        {
+          collectProducerEvidence,
+          async installRemoteTypes(_app, remote) {
+            if (remote.name === "search") {
+              controller.abort();
+              throw failed === "saving" ? controller.signal.reason : stopFailure;
+            }
+            return { filesFingerprint: "catalog-files", zipHash: "catalog-zip" };
+          },
+          generateFederatedTypes: async () => assert.fail("The cancelled app cannot generate"),
+          runShell: async () => assert.fail("The command should be handled by the test refetch"),
+          hashManifestZip: async () => assert.fail("The cancelled app cannot publish"),
+        },
+      ),
+      (error) => error === (failed === "saving" ? saveFailure : stopFailure),
+    );
+    assert.equal(persisted.length, 1);
+    assert.deepEqual(
+      persisted[0].installs.map(({ zipHash }) => zipHash),
+      ["catalog-zip"],
+    );
+  });
+}
+
 test("rebuild installs dependencies before generation and saves the newly built dependency hash", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mf-rebuild-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

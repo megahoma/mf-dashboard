@@ -56,6 +56,8 @@ export async function rebuildAllTypes(
   context: RebuildAllContext,
   io: typeof operations = operations,
 ): Promise<RebuildAllReport> {
+  const { signal } = context;
+  signal?.throwIfAborted();
   const planStarted = Date.now();
   const { order, candidates, cycles, conflicts, apps } = workspaceTypesPlan(
     context.apps,
@@ -129,6 +131,7 @@ export async function rebuildAllTypes(
   const started = new Set<string>();
   let nextIndex = 0;
   async function build(name: string): Promise<void> {
+    signal?.throwIfAborted();
     // An active ancestor has no ZIP yet. Treat that edge as unavailable without waiting on it.
     if (started.has(name)) return;
     started.add(name);
@@ -151,6 +154,7 @@ export async function rebuildAllTypes(
     parallel = false,
     retry?: { index: number; installedAliases: string[] },
   ): Promise<{ index: number; installedAliases: string[] } | void> {
+    signal?.throwIfAborted();
     const { app, generate, links, dependencies } = node;
     const index = retry?.index ?? nextIndex++;
     const total = planned.size;
@@ -237,6 +241,7 @@ export async function rebuildAllTypes(
       const dependencyInputs: [string, string, string][] = [];
       const installedInputs = new Map<string, string>();
       for (const { remote, url, producer, fallback } of links) {
+        signal?.throwIfAborted();
         if (producer === undefined && !generate) continue;
         const link: RemoteLink = remoteLink(app.name, remote);
         const resolveTarget = () => dependencyTypesTarget(app, remote, context.apps);
@@ -255,6 +260,7 @@ export async function rebuildAllTypes(
             destination,
             appDir: app.folder,
             beforeReplace: resolveTarget,
+            signal,
             confirmedFilesFingerprint:
               sameRemote && previous.zipHash === zip.zipHash
                 ? previous.filesFingerprint
@@ -285,9 +291,11 @@ export async function rebuildAllTypes(
         }
         if (url === null) continue;
         const installStarted = Date.now();
-        const evidence = await readInstalledEvidenceAsync(destination, log, true).finally(() => {
-          phases.installRemoteMs += Date.now() - installStarted;
-        });
+        const evidence = await readInstalledEvidenceAsync(destination, log, true, signal).finally(
+          () => {
+            phases.installRemoteMs += Date.now() - installStarted;
+          },
+        );
         let fingerprint = evidence.filesFingerprint;
         // A missing provenance flag is ambiguous for older installs of same-named producers.
         const needsManifest =
@@ -309,13 +317,15 @@ export async function rebuildAllTypes(
               undefined,
               log,
               context.apps,
+              signal,
             )
             .finally(() => {
               phases.installRemoteMs += Date.now() - fetchStarted;
               context.typesDirectoryChanged?.(app.name, remote.alias);
             })
             .catch(async (error: unknown) => {
-              if (fallback === undefined || !manifestUnavailable(error)) throw error;
+              if (signal?.aborted || fallback === undefined || !manifestUnavailable(error))
+                throw error;
               await build(fallback);
               const zip = zips.get(fallback);
               if (!zip) throw error;
@@ -336,6 +346,7 @@ export async function rebuildAllTypes(
         dependencyInputs.push([remote.alias, url.href, fingerprint]);
         installedInputs.set(destination, fingerprint);
       }
+      signal?.throwIfAborted();
       if (!generate) {
         outcome = installedAliases.length ? "installed" : "current";
         status(outcome);
@@ -351,6 +362,7 @@ export async function rebuildAllTypes(
           app.tsconfig,
           app.typesFolder,
           log,
+          signal,
           declaredCacheInputs !== undefined,
         );
       const { sources, inputs } = await measured(
@@ -373,11 +385,12 @@ export async function rebuildAllTypes(
             )
               throw new Error(CHANGED_CONFIG);
             for (const [destination, installedFingerprint] of installedInputs) {
-              const evidence = await readInstalledEvidenceAsync(destination, log, true);
+              const evidence = await readInstalledEvidenceAsync(destination, log, true, signal);
               if (evidence.filesFingerprint !== installedFingerprint)
                 throw new Error("Installed dependency types changed during type generation");
             }
             await verifyConfig(app);
+            signal?.throwIfAborted();
           },
           (durationMs) => (phases.verifyMs += durationMs),
         );
@@ -435,7 +448,8 @@ export async function rebuildAllTypes(
             custom.inputs ?? null,
             async () => {
               const before = zipRevision(customZipPath);
-              await io.runRebuildCommand(app, command, log);
+              await io.runRebuildCommand(app, command, log, undefined, signal);
+              signal?.throwIfAborted();
               return generatedZip(customZipPath, before, app.folder);
             },
             undefined,
@@ -448,6 +462,7 @@ export async function rebuildAllTypes(
             (timings) => {
               generationTimings = timings;
             },
+            signal,
             async () => {
               await verifyGeneration();
               verifiedBeforePublish = true;
@@ -480,7 +495,9 @@ export async function rebuildAllTypes(
             .join(",") || undefined;
       }
       const builtAt = current ? previous?.builtAt : Date.now();
+      signal?.throwIfAborted();
       if (!verifiedBeforePublish) await verifyGeneration();
+      signal?.throwIfAborted();
       zips.set(app.name, zip);
       if (
         !current ||
@@ -519,7 +536,13 @@ export async function rebuildAllTypes(
       outcome = "rebuilt";
       status("rebuilt", { builtAt });
     } catch (error) {
+      if (signal?.aborted && error === signal.reason) {
+        outcome = "cancelled";
+        status("cancelled");
+        throw error;
+      }
       if (
+        !signal?.aborted &&
         parallel &&
         error instanceof DiagnosticError &&
         error.details.reason === "parallel-output"
@@ -538,28 +561,47 @@ export async function rebuildAllTypes(
       outcome = "failed";
       status("failed", issue);
       log.event("error", "types.rebuild.all.failed", { app: app.name, ...safeError(error) });
+      if (signal?.aborted) throw error;
     } finally {
       if (outcome) recordApp();
     }
   }
-  if (concurrency === 1) {
-    for (const { app } of order) await build(app.name);
-  } else {
-    const run = buildQueue(concurrency);
-    const builds = new Map<string, Promise<void>>();
-    for (const node of order) {
-      const dependencies = cycles.has(node.app.name) ? [] : node.dependencies;
-      const ready = Promise.all(dependencies.map((name) => builds.get(name)));
-      const result = ready.then(async () => {
-        const retry = await run(() => buildReady(node, true));
-        if (retry) await run(() => buildReady(node, false, retry), concurrency);
-      });
-      builds.set(node.app.name, result);
+  let interruption: { error: unknown } | undefined;
+  try {
+    if (concurrency === 1) {
+      for (const { app } of order) await build(app.name);
+    } else {
+      const run = buildQueue(concurrency);
+      const builds = new Map<string, Promise<void>>();
+      for (const node of order) {
+        const dependencies = cycles.has(node.app.name) ? [] : node.dependencies;
+        const ready = Promise.all(dependencies.map((name) => builds.get(name)));
+        const result = ready.then(async () => {
+          const retry = await run(() => buildReady(node, true));
+          if (retry) await run(() => buildReady(node, false, retry), concurrency);
+        });
+        builds.set(node.app.name, result);
+      }
+      const results = await Promise.allSettled(builds.values());
+      for (const result of results) {
+        if (result.status === "rejected" && (!signal?.aborted || result.reason !== signal.reason))
+          throw result.reason;
+      }
     }
-    const results = await Promise.allSettled(builds.values());
-    for (const result of results) if (result.status === "rejected") throw result.reason;
+  } catch (error) {
+    if (!signal?.aborted) throw error;
+    if (error !== signal.reason) interruption = { error };
   }
-  if (dirty) await context.persist();
+  context.onFinishing?.();
+  if (dirty) {
+    try {
+      await context.persist();
+    } catch (error) {
+      if (!interruption) throw error;
+      log.event("error", "confirmations.save.failed", safeError(error));
+    }
+  }
+  if (interruption) throw interruption.error;
   return report;
 }
 

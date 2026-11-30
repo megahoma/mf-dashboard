@@ -4,4 +4,5 @@ export type ManifestZipRequest = {
   remoteName: string;
   alias: string;
   manifestUrl: string;
+  signal?: AbortSignal;
 };

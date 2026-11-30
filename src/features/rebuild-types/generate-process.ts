@@ -31,7 +31,7 @@ function confirmPublication(): Promise<void> {
   });
 }
 
-async function generate(input: GenerationRequest) {
+async function generate(input: GenerationRequest & { captureDirectory?: string }) {
   process.setSourceMapsEnabled(true);
   const timings = emptyGenerationPhaseTimings();
   const progress = (activePhase?: keyof typeof timings) => {
@@ -61,7 +61,13 @@ async function generate(input: GenerationRequest) {
     if (input.bundler !== "rslib" && input.env) Object.assign(process.env, input.env);
     reply = {
       kind: "mf-dashboard.generation-reply",
-      result: await generateTypesOnDisk(input, measure, registry, confirmPublication),
+      result: await generateTypesOnDisk(
+        input,
+        measure,
+        registry,
+        confirmPublication,
+        input.captureDirectory,
+      ),
       timings,
     };
   } catch (error) {

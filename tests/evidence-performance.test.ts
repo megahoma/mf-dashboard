@@ -802,3 +802,25 @@ test("disposing a busy evidence worker rejects queued requests and a later reque
   );
   assert.deepEqual((await sourceIdentityAsync(f.root, null, "@mf-types")).names, ["src/a.ts"]);
 });
+
+test("cancelled evidence reads release their callers and preserve unrelated queued reads", async (t) => {
+  const f = fixture(t);
+  f.write("src/a.ts", "export const a = 1;");
+  const controller = new AbortController();
+  const taskEvents: string[] = [];
+  const log = createLogger({
+    enabled: () => true,
+    write: (_level, line) => taskEvents.push(line),
+  }).operation("evidence");
+  const active = sourceIdentityAsync(f.root, null, "@mf-types", log, controller.signal);
+  const pending = readInstalledEvidenceAsync(f.root, log, true, controller.signal);
+  const unrelated = sourceIdentityAsync(f.root, null, "@mf-types");
+  const stopped = Promise.allSettled([active, pending]);
+  controller.abort();
+  assert.deepEqual(await stopped, [
+    { status: "rejected", reason: controller.signal.reason },
+    { status: "rejected", reason: controller.signal.reason },
+  ]);
+  assert.deepEqual((await unrelated).names, ["src/a.ts"]);
+  assert.equal(taskEvents.filter((event) => event.includes("evidence.task.finished")).length, 1);
+});
