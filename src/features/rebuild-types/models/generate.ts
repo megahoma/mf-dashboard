@@ -104,6 +104,8 @@ export type LocalGenerationInput = GenerationInput & {
 export type GenerationPhaseTimings = {
   prepareMs: number;
   inputsMs: number;
+  inputCompilerMs?: number;
+  inputHashMs?: number;
   compileMs: number;
   zipMs: number;
 };

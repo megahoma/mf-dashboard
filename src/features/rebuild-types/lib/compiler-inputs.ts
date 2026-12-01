@@ -13,6 +13,7 @@ import type {
   CompilerOutput,
   CompilerRemoteOptions,
 } from "../models/compiler-inputs.ts";
+import type { MeasureGenerationPhase } from "../models/generate.ts";
 import type { stageTypesOutput } from "./generated-zip.ts";
 
 const run = promisify(execFile);
@@ -317,6 +318,7 @@ export async function listCompilerInputs(
   prepareStage?: (
     readAssets: (options: CompilerRemoteOptions) => { apiTypesPath: string; zipTypesPath: string },
   ) => ReturnType<typeof stageTypesOutput>,
+  measure: MeasureGenerationPhase = (_phase, work) => work(),
 ): Promise<CompilerInputDiscovery> {
   const command = splitCompilerCommand(remote?.compilerInstance ?? "tsc");
   if (!remote || !command?.length) return { reason: "compiler-unverified" };
@@ -390,25 +392,27 @@ export async function listCompilerInputs(
     };
     const readCompiler = (option: "--listFilesOnly" | "--showConfig", project = config) =>
       withCompilerRequest(project, async () => {
-        const { stdout } = await run(
-          patch?.runtime ?? process.execPath,
-          [
-            executable,
-            ...args,
-            option,
-            ...(option === "--listFilesOnly" ? ["--traceResolution"] : []),
-            "--pretty",
-            "false",
-            "--project",
-            file,
-          ],
-          {
-            cwd,
-            encoding: "utf8",
-            timeout: 60_000,
-            maxBuffer: (option === "--listFilesOnly" ? 64 : 16) * 1024 * 1024,
-            ...(patch && { env: { ...process.env, TSP_SKIP_CACHE: "true" } }),
-          },
+        const { stdout } = await measure("inputCompilerMs", () =>
+          run(
+            patch?.runtime ?? process.execPath,
+            [
+              executable,
+              ...args,
+              option,
+              ...(option === "--listFilesOnly" ? ["--traceResolution"] : []),
+              "--pretty",
+              "false",
+              "--project",
+              file,
+            ],
+            {
+              cwd,
+              encoding: "utf8",
+              timeout: 60_000,
+              maxBuffer: (option === "--listFilesOnly" ? 64 : 16) * 1024 * 1024,
+              ...(patch && { env: { ...process.env, TSP_SKIP_CACHE: "true" } }),
+            },
+          ),
         );
         return stdout;
       });
@@ -475,11 +479,13 @@ export async function listCompilerInputs(
     ): Promise<CompilerInputDiscovery> => {
       if (!staged) return { reason, output };
       const fingerprint = () =>
-        compilerInputsFingerprint("", {
-          config: compilerConfig,
-          files: [...new Set([...files, ...runtimeFiles])],
-          packageManifests,
-        });
+        measure("inputHashMs", () =>
+          compilerInputsFingerprint("", {
+            config: compilerConfig,
+            files: [...new Set([...files, ...runtimeFiles])],
+            packageManifests,
+          }),
+        );
       const before = await fingerprint();
       return {
         reason,

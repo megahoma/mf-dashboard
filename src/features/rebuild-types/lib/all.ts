@@ -198,6 +198,8 @@ export async function rebuildAllTypes(
         ? {
             prepareMs: previous.prepareMs + timings.prepareMs,
             inputsMs: previous.inputsMs + timings.inputsMs,
+            inputCompilerMs: (previous.inputCompilerMs ?? 0) + (timings.inputCompilerMs ?? 0),
+            inputHashMs: (previous.inputHashMs ?? 0) + (timings.inputHashMs ?? 0),
             compileMs: previous.compileMs + timings.compileMs,
             zipMs: previous.zipMs + timings.zipMs,
             queueMs: previous.queueMs + timings.queueMs,
@@ -249,6 +251,8 @@ export async function rebuildAllTypes(
         zipMs: generationTimings?.zipMs,
         queueMs: generationTimings?.queueMs,
         processMs: generationTimings?.processMs,
+        inputCompilerMs: generationTimings?.inputCompilerMs,
+        inputHashMs: (generationTimings ?? commandTimings)?.inputHashMs,
       });
     };
     const missing = links.find(({ url, producer }) => url === null && producer === undefined);
@@ -300,6 +304,7 @@ export async function rebuildAllTypes(
         };
         const installLocal = async (name: string, zip: LocalGeneratedZip) => {
           const installStarted = Date.now();
+          const timings = { zipReadMs: 0, installedTreeMs: 0, archiveCompareMs: 0 };
           const installed = await installLocalTypesArchive({
             zipPath: zip.zipPath,
             expectedZipHash: zip.zipHash,
@@ -307,6 +312,7 @@ export async function rebuildAllTypes(
             appDir: app.folder,
             beforeReplace: resolveTarget,
             signal,
+            timings,
             confirmedFilesFingerprint:
               sameRemote && previous.zipHash === zip.zipHash
                 ? previous.filesFingerprint
@@ -314,6 +320,13 @@ export async function rebuildAllTypes(
           }).finally(() => {
             phases.installLocalMs += Date.now() - installStarted;
             context.typesDirectoryChanged?.(app.name, remote.alias);
+          });
+          log.event("info", "types.rebuild.local-dependency.profile", {
+            app: app.name,
+            alias: remote.alias,
+            zipChanged: previous?.zipHash !== zip.zipHash,
+            changed: installed.changed,
+            ...timings,
           });
           dependencyHashes[name] = installed.zipHash;
           // ZIP timestamps can change without changing the installed compiler inputs.
@@ -477,7 +490,7 @@ export async function rebuildAllTypes(
         if (customZipPath !== null) {
           const timings = (commandTimings = emptyGenerationPhaseTimings());
           const measure: MeasureGenerationPhase = (phase, work) =>
-            measured(work, (duration) => (timings[phase] += duration));
+            measured(work, (duration) => (timings[phase] = (timings[phase] ?? 0) + duration));
           const custom = declaredCompilerInputs(
             app.folder,
             [

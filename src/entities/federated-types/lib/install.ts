@@ -41,11 +41,14 @@ export async function installLocalTypesArchive(
     zipPath: string;
     expectedZipHash: string;
     confirmedFilesFingerprint?: string;
+    timings?: { zipReadMs: number; installedTreeMs: number; archiveCompareMs: number };
   },
 ): Promise<InstallTypesResult & { changed: boolean }> {
   const target = installTarget(input);
+  const { timings } = input;
   return destinationLock(path.resolve(input.destination), async () => {
     input.signal?.throwIfAborted();
+    const zipStarted = performance.now();
     const bytes = await readFile(input.zipPath, { signal: input.signal }).catch(
       (error: unknown) => {
         input.signal?.throwIfAborted();
@@ -53,25 +56,31 @@ export async function installLocalTypesArchive(
       },
     );
     const zipHash = sha256(bytes);
+    if (timings) timings.zipReadMs = Math.round(performance.now() - zipStarted);
     if (zipHash !== input.expectedZipHash)
       throw new DiagnosticError("unzip: local ZIP changed during the update", {
         stage: "archive",
         reason: "fingerprint-mismatch",
       });
     target.verify();
+    const treeStarted = performance.now();
     const { filesFingerprint: fingerprint } = await readInstalledEvidenceAsync(
       target.path,
       undefined,
       true,
       input.signal,
     );
+    if (timings) timings.installedTreeMs = Math.round(performance.now() - treeStarted);
     const hasFiles = fingerprint && fingerprint !== filesFingerprint([]);
     if (hasFiles && fingerprint === input.confirmedFilesFingerprint) {
       target.verify();
       return { zipHash, filesFingerprint: fingerprint, changed: false };
     }
+    const compareStarted = performance.now();
     const archive = checkedArchive(bytes, input.appDir);
-    if (hasFiles && fingerprint === (await fingerprintArchive(archive))) {
+    const archiveFingerprint = hasFiles ? await fingerprintArchive(archive) : undefined;
+    if (timings) timings.archiveCompareMs = Math.round(performance.now() - compareStarted);
+    if (hasFiles && fingerprint === archiveFingerprint) {
       target.verify();
       return { zipHash, filesFingerprint: fingerprint, changed: false };
     }

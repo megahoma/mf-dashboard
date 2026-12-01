@@ -2418,7 +2418,9 @@ test("changing ZIP metadata keeps a dependent's cache and updates its archive co
     };
   `,
   );
-  const context = f.context([shared, consumer], { buildConcurrency: 2 });
+  const messages: string[] = [];
+  const log = createLogger({ enabled: () => true, write: (_level, text) => messages.push(text) });
+  const context = f.context([shared, consumer], { buildConcurrency: 2, log });
   let stamp = 0;
   const io = {
     ...unused,
@@ -2453,6 +2455,13 @@ test("changing ZIP metadata keeps a dependent's cache and updates its archive co
   assert.deepEqual(again.current, ["shared", "consumer"]);
   assert.deepEqual(again.installed, []);
   assert.equal(f.confirmations.generation("consumer")?.builtDependencyHashes.shared, after);
+  assert.ok(
+    messages.some((line) =>
+      /types\.rebuild\.local-dependency\.profile .*app=consumer .*zipChanged=true changed=false zipReadMs=\d+ installedTreeMs=\d+ archiveCompareMs=\d+/.test(
+        line,
+      ),
+    ),
+  );
   assert.equal(f.confirmations.generation("consumer")?.builtAt, consumerBuiltAt);
 });
 
@@ -2611,7 +2620,10 @@ fs.writeFileSync("dist/@mf-types.zip", Buffer.concat([fs.readFileSync("../extrac
 `,
   );
   let timings: RebuildAppStatus["timings"];
+  const messages: string[] = [];
+  const log = createLogger({ enabled: () => true, write: (_level, text) => messages.push(text) });
   const context = f.context([app], {
+    log,
     declaredCacheInputs: () => ({ files: ["../extracted.zip"] }),
     status([status]) {
       timings = status.timings;
@@ -2619,6 +2631,8 @@ fs.writeFileSync("dist/@mf-types.zip", Buffer.concat([fs.readFileSync("../extrac
   });
   assert.deepEqual((await rebuildAllTypes(context)).rebuilt, [app.name]);
   assert.ok((timings?.inputsMs ?? 0) > 0);
+  const line = messages.find((line) => line.startsWith("types.rebuild.all.app")) ?? "";
+  assert.match(line, /inputCompilerMs=[1-9]\d* inputHashMs=\d+/);
   assert.deepEqual((await rebuildAllTypes(context)).current, [app.name]);
   assert.equal(timings?.compileMs, 0);
   writePackageKind("module");
@@ -5570,6 +5584,8 @@ test("Rebuild All logs phase timings for each microfrontend", async (t) => {
   const timings = {
     prepareMs: 11,
     inputsMs: 22,
+    inputCompilerMs: 9,
+    inputHashMs: 5,
     compileMs: 33,
     zipMs: 7,
     queueMs: 4,
@@ -5592,6 +5608,7 @@ test("Rebuild All logs phase timings for each microfrontend", async (t) => {
   assert.deepEqual(report.rebuilt, ["catalog"]);
   const line = messages.find((message) => message.startsWith("types.rebuild.all.app")) ?? "";
   assert.match(line, /app=catalog status=rebuilt/);
+  assert.match(line, /inputCompilerMs=9 inputHashMs=5/);
   assert.match(line, /durationMs=\d+/);
   assert.match(
     line,
