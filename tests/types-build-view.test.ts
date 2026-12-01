@@ -40,7 +40,7 @@ test("cached archives and unchanged installed types have distinct labels", async
       apps: [
         { app: "catalog", status: "current" },
         { app: "legacy", status: "cached" },
-        { app: "shared", status: "cached", builtAt },
+        { app: "shared", status: "cached", builtAt, cacheReason: "cache-hit" },
       ],
     },
     (message, value) => message.replace("{0}", String(value)),
@@ -61,13 +61,14 @@ test("cached archives and unchanged installed types have distinct labels", async
   assert.equal(legacy.description, "Reused from cache");
   assert.equal(legacy.tooltip, undefined);
   assert.equal(shared.description, `Reused from cache · ${shortTime}`);
-  assert.equal(shared.tooltip, `Archive built at ${fullDate}`);
+  const cachedTooltip = `Build inputs and the cached ZIP match the previous build.\nArchive built at ${fullDate}`;
+  assert.equal(shared.tooltip, cachedTooltip);
   const sharedRow = view.getChildren()[2];
   now = builtAt + day;
   assert.equal(view.getTreeItem(sharedRow).description, `Reused from cache · ${shortTime}`);
   now += 1;
   assert.equal(view.getTreeItem(sharedRow).description, `Reused from cache · ${shortDateTime}`);
-  assert.equal(view.getTreeItem(sharedRow).tooltip, `Archive built at ${fullDate}`);
+  assert.equal(view.getTreeItem(sharedRow).tooltip, cachedTooltip);
   now = builtAt + 5 * day;
   assert.equal(view.getTreeItem(sharedRow).description, `Reused from cache · ${shortDateTime}`);
   const report = t.mock.method(vscode.workspace, "openTextDocument");
@@ -78,8 +79,12 @@ test("cached archives and unchanged installed types have distinct labels", async
     JSON.stringify(report.mock.calls[0]?.arguments[0]).includes(`Archive built at ${fullDate}`),
   );
   now = builtAt;
-  view.update([{ app: "shared", status: "rebuilt", builtAt }]);
+  view.update([{ app: "shared", status: "rebuilt", builtAt, cacheReason: "inputs-changed" }]);
   assert.equal(view.getTreeItem(sharedRow).description, `Rebuilt · ${shortTime}`);
+  assert.equal(
+    view.getTreeItem(sharedRow).tooltip,
+    `Build inputs changed.\nArchive built at ${fullDate}`,
+  );
 });
 
 test("discovered apps can be rebuilt in either layout before the first workspace build", (t) => {

@@ -31,6 +31,29 @@ const archiveDateTime = new Intl.DateTimeFormat(undefined, {
   hourCycle: "h23",
 });
 
+const cacheExplanations = {
+  "cache-hit": "Build inputs and the cached ZIP match the previous build.",
+  "cache-disabled": "ZIP caching is disabled in settings.",
+  "forced-rebuild": "A rebuild was requested for this application.",
+  "source-changed": "Application sources changed.",
+  "inputs-changed": "Build inputs changed.",
+  "no-confirmation": "There is no verified ZIP from a previous build.",
+  "zip-path-changed": "The ZIP path changed.",
+  "zip-changed": "The contents of the ZIP changed.",
+  "zip-missing-or-invalid": "The ZIP is missing or invalid.",
+  "api-types-changed": "The API declaration changed.",
+  "api-types-missing-or-invalid": "The API declaration is missing or invalid.",
+  "retained-types-changed": "Generated types on disk changed or are missing.",
+  "compiler-unverified": "Could not verify the compiler inputs.",
+  "transformer-unverified": "Could not verify the TypeScript transformer inputs.",
+  "extraction-unverified": "Could not verify all inputs for type extraction.",
+  "retained-compiler-config": "Keeping the temporary compiler config disables ZIP caching.",
+  "after-generate-hook": "A post-generation hook disables ZIP caching.",
+  "custom-inputs-required": "The custom build command requires declared cache inputs.",
+  "declared-inputs-unavailable": "Could not read the declared cache inputs.",
+  "inputs-unavailable": "Could not read all build inputs.",
+} satisfies Record<NonNullable<RebuildAppStatus["cacheReason"]>, string>;
+
 function statusLabel(status: RebuildAppStatus["status"], t: Translate): string {
   switch (status) {
     case "queued":
@@ -323,12 +346,15 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
       item.iconPath = new vscode.ThemeIcon(
         result ? icons[result.status] : (planned?.icon ?? icons["not-applicable"]),
       );
-      item.tooltip = result?.reason;
+      const tooltip = result?.reason ? [result.reason] : [];
+      const cacheExplanation = result?.cacheReason && cacheExplanations[result.cacheReason];
+      if (cacheExplanation) tooltip.push(this.t(cacheExplanation));
       if (builtAt !== undefined) {
         const format = Date.now() - builtAt > ONE_DAY_MS ? archiveShortDateTime : archiveTime;
         item.description = `${description} · ${format.format(builtAt)}`;
-        item.tooltip = this.t("Archive built at {0}", archiveDateTime.format(builtAt));
-      } else if (!result) item.tooltip = this.t(planned?.tooltip ?? "No types to update");
+        tooltip.push(this.t("Archive built at {0}", archiveDateTime.format(builtAt)));
+      } else if (!result) tooltip.push(this.t(planned?.tooltip ?? "No types to update"));
+      item.tooltip = tooltip.join("\n") || undefined;
       item.accessibilityInformation = {
         label: [label, item.description, item.tooltip].filter(Boolean).join(", "),
       };

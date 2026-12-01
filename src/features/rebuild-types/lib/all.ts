@@ -162,7 +162,7 @@ export async function rebuildAllTypes(
     if (!retry) context.progress?.(app.name, index, total);
     const status = (
       state: RebuildAppStatus["status"],
-      details?: Pick<RebuildAppStatus, "reason" | "problems" | "builtAt">,
+      details?: Pick<RebuildAppStatus, "reason" | "problems" | "builtAt" | "cacheReason">,
     ) => {
       if (!context.status) return;
       context.status([
@@ -525,15 +525,16 @@ export async function rebuildAllTypes(
         );
         dirty = true;
       }
+      const archive = { builtAt, ...(cacheReason && { cacheReason }) };
       if (current) {
         report.current.push(app.name);
         outcome = "cached";
-        status("cached", { builtAt });
+        status("cached", archive);
         return;
       }
       report.rebuilt.push(app.name);
       outcome = "rebuilt";
-      status("rebuilt", { builtAt });
+      status("rebuilt", archive);
     } catch (error) {
       if (signal?.aborted && error === signal.reason) {
         outcome = "cancelled";

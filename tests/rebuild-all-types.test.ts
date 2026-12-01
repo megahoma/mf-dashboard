@@ -2263,6 +2263,7 @@ test("disabling the build cache regenerates archives and records them for subseq
   assert.deepEqual((await rebuildAllTypes(context, io)).rebuilt.sort(), generators);
   assert.equal(statuses.get(viewer.name)?.status, "installed");
   assert.equal(statuses.get(first.name)?.builtAt, initialBuild);
+  assert.equal(statuses.get(first.name)?.cacheReason, "no-confirmation");
   const resumed = {
     ...context,
     confirmations: createConfirmationStore(f.confirmations.snapshot()),
@@ -2278,11 +2279,14 @@ test("disabling the build cache regenerates archives and records them for subseq
     ]),
   );
   assert.equal(statuses.get(first.name)?.builtAt, initialBuild);
+  assert.equal(statuses.get(first.name)?.cacheReason, "cache-hit");
   assert.equal(statuses.get(viewer.name)?.builtAt, undefined);
+  assert.equal(statuses.get(viewer.name)?.cacheReason, undefined);
   const uncached = await rebuildAllTypes({ ...resumed, useBuildCache: false }, io);
   assert.deepEqual(uncached.rebuilt.sort(), generators);
   assert.deepEqual(uncached.current, []);
   assert.equal(statuses.get(first.name)?.builtAt, forcedBuild);
+  assert.equal(statuses.get(first.name)?.cacheReason, "cache-disabled");
   assert.deepEqual((await rebuildAllTypes(resumed, io)).current.sort(), generators);
   assert.equal(statuses.get(first.name)?.builtAt, forcedBuild);
 });
