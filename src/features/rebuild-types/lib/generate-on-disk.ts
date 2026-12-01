@@ -58,6 +58,7 @@ export async function generateTypesOnDisk(
               registry,
               publication,
             )),
+        measure,
       ),
     );
     const { verifyResolution, verifyContents } = automatic.inputs ?? automatic.output ?? {};

@@ -56,7 +56,9 @@ export async function rebuildLocalArchive(
   apiPath?: string | null,
 ): Promise<LocalGenerationResult> {
   const fingerprintInputs = (value: CompilerInputs) =>
-    measure("inputsMs", () => compilerInputsFingerprint(input.workspaceFingerprint, value));
+    measure("inputsMs", () =>
+      measure("inputHashMs", () => compilerInputsFingerprint(input.workspaceFingerprint, value)),
+    );
   const observed = inputs ? await fingerprintInputs(inputs).catch(() => null) : null;
   const fingerprint = unavailable ? null : observed;
   const retainedTypesPath = inputs?.retainedTypesPath;

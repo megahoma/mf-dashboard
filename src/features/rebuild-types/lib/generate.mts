@@ -326,12 +326,20 @@ function runGenerationProcess(
     )
     .finally(() => {
       if (!onTimings) return;
-      const { prepareMs, inputsMs, compileMs, zipMs } = progress.timings;
-      const timings = { prepareMs, inputsMs, compileMs, zipMs };
-      if (progress.activePhase) {
-        timings[progress.activePhase] += Math.round(
-          (timedOutAt ?? performance.now()) - progressReceivedAt,
-        );
+      const { prepareMs, inputsMs, compileMs, zipMs, inputCompilerMs, inputHashMs } =
+        progress.timings;
+      const timings: GenerationPhaseTimings = {
+        prepareMs,
+        inputsMs,
+        compileMs,
+        zipMs,
+        ...(isDuration(inputCompilerMs) && { inputCompilerMs }),
+        ...(isDuration(inputHashMs) && { inputHashMs }),
+      };
+      const { activePhase } = progress;
+      if (activePhase) {
+        const elapsed = Math.round((timedOutAt ?? performance.now()) - progressReceivedAt);
+        timings[activePhase] = (timings[activePhase] ?? 0) + elapsed;
       }
       onTimings(timings);
     });

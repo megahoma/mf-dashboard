@@ -71,12 +71,13 @@ async function generate(input: GenerationRequest & { captureDirectory?: string }
   };
   const measure: MeasureGenerationPhase = async (phase, work) => {
     const startedAt = performance.now();
-    progress(phase);
+    const subphase = phase === "inputCompilerMs" || phase === "inputHashMs";
+    if (!subphase) progress(phase);
     try {
       return await work();
     } finally {
-      timings[phase] += Math.round(performance.now() - startedAt);
-      progress();
+      timings[phase] = (timings[phase] ?? 0) + Math.round(performance.now() - startedAt);
+      if (!subphase) progress();
     }
   };
   let reply: GenerationReply;
