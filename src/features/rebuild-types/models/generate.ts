@@ -106,8 +106,10 @@ export type GenerationPhaseTimings = {
   inputsMs: number;
   inputCompilerMs?: number;
   inputHashMs?: number;
+  inputRuntimeMs?: number;
   compileMs: number;
   zipMs: number;
+  stagedCleanupMs?: number;
 };
 
 export function emptyGenerationPhaseTimings(): GenerationPhaseTimings {
@@ -119,7 +121,13 @@ export type MeasureGenerationPhase = <T>(
   work: () => Promise<T>,
 ) => Promise<T>;
 
-export type GenerationTimings = GenerationPhaseTimings & {
+export type GenerationProcessTimings = GenerationPhaseTimings & {
+  workerStartupMs?: number;
+  workerExitMs?: number;
+  outputCleanupMs?: number;
+};
+
+export type GenerationTimings = GenerationProcessTimings & {
   queueMs: number;
   processMs: number;
 };

@@ -5,6 +5,7 @@ import {
   installLocalTypesArchive,
   readInstalledEvidenceAsync,
   sourceIdentityAsync,
+  type LocalTypesInstallTimings,
 } from "../../../entities/federated-types/index.ts";
 import {
   readModeEnv,
@@ -162,6 +163,8 @@ export async function rebuildAllTypes(
       prepareMs: number;
       generateMs: number;
       verifyMs: number;
+      verifyBeforePublishMs: number;
+      verifyAfterGenerationMs: number;
     };
     generationTimings?: GenerationTimings;
   };
@@ -185,6 +188,8 @@ export async function rebuildAllTypes(
       prepareMs: 0,
       generateMs: 0,
       verifyMs: 0,
+      verifyBeforePublishMs: 0,
+      verifyAfterGenerationMs: 0,
     };
     let outcome: RebuildAppStatus["status"] | undefined = "failed";
     let generationTimings = retry?.generationTimings;
@@ -200,8 +205,13 @@ export async function rebuildAllTypes(
             inputsMs: previous.inputsMs + timings.inputsMs,
             inputCompilerMs: (previous.inputCompilerMs ?? 0) + (timings.inputCompilerMs ?? 0),
             inputHashMs: (previous.inputHashMs ?? 0) + (timings.inputHashMs ?? 0),
+            inputRuntimeMs: (previous.inputRuntimeMs ?? 0) + (timings.inputRuntimeMs ?? 0),
             compileMs: previous.compileMs + timings.compileMs,
             zipMs: previous.zipMs + timings.zipMs,
+            stagedCleanupMs: (previous.stagedCleanupMs ?? 0) + (timings.stagedCleanupMs ?? 0),
+            workerStartupMs: (previous.workerStartupMs ?? 0) + (timings.workerStartupMs ?? 0),
+            workerExitMs: (previous.workerExitMs ?? 0) + (timings.workerExitMs ?? 0),
+            outputCleanupMs: (previous.outputCleanupMs ?? 0) + (timings.outputCleanupMs ?? 0),
             queueMs: previous.queueMs + timings.queueMs,
             processMs: previous.processMs + timings.processMs,
           }
@@ -236,6 +246,7 @@ export async function rebuildAllTypes(
       ]);
     };
     const recordApp = () => {
+      const generation = generationTimings ?? commandTimings;
       log.event("info", "types.rebuild.all.app", {
         app: app.name,
         status: outcome,
@@ -245,14 +256,19 @@ export async function rebuildAllTypes(
         total,
         durationMs: buildDuration(),
         ...phases,
-        prepareGenerationMs: generationTimings?.prepareMs,
-        inputsMs: generationTimings?.inputsMs,
-        compileMs: generationTimings?.compileMs,
-        zipMs: generationTimings?.zipMs,
+        prepareGenerationMs: generation?.prepareMs,
+        inputsMs: generation?.inputsMs,
+        compileMs: generation?.compileMs,
+        zipMs: generation?.zipMs,
         queueMs: generationTimings?.queueMs,
         processMs: generationTimings?.processMs,
-        inputCompilerMs: generationTimings?.inputCompilerMs,
-        inputHashMs: (generationTimings ?? commandTimings)?.inputHashMs,
+        inputCompilerMs: generation?.inputCompilerMs,
+        inputHashMs: generation?.inputHashMs,
+        inputRuntimeMs: generation?.inputRuntimeMs,
+        stagedCleanupMs: generation?.stagedCleanupMs,
+        workerStartupMs: generationTimings?.workerStartupMs,
+        workerExitMs: generationTimings?.workerExitMs,
+        outputCleanupMs: generationTimings?.outputCleanupMs,
       });
     };
     const missing = links.find(({ url, producer }) => url === null && producer === undefined);
@@ -303,31 +319,42 @@ export async function rebuildAllTypes(
           installedAliases.push(remote.alias);
         };
         const installLocal = async (name: string, zip: LocalGeneratedZip) => {
-          const installStarted = Date.now();
-          const timings = { zipReadMs: 0, installedTreeMs: 0, archiveCompareMs: 0 };
-          const installed = await installLocalTypesArchive({
-            zipPath: zip.zipPath,
-            expectedZipHash: zip.zipHash,
-            destination,
-            appDir: app.folder,
-            beforeReplace: resolveTarget,
-            signal,
-            timings,
-            confirmedFilesFingerprint:
-              sameRemote && previous.zipHash === zip.zipHash
-                ? previous.filesFingerprint
-                : undefined,
-          }).finally(() => {
-            phases.installLocalMs += Date.now() - installStarted;
+          const installStarted = performance.now();
+          const timings: LocalTypesInstallTimings = {};
+          let installed: Awaited<ReturnType<typeof installLocalTypesArchive>> | undefined;
+          let cancelled = false;
+          try {
+            installed = await installLocalTypesArchive({
+              zipPath: zip.zipPath,
+              expectedZipHash: zip.zipHash,
+              destination,
+              appDir: app.folder,
+              beforeReplace: resolveTarget,
+              signal,
+              timings,
+              confirmedFilesFingerprint:
+                sameRemote && previous.zipHash === zip.zipHash
+                  ? previous.filesFingerprint
+                  : undefined,
+            });
+          } catch (error) {
+            cancelled = signal?.aborted === true && error === signal.reason;
+            throw error;
+          } finally {
+            const durationMs = Math.round(performance.now() - installStarted);
+            phases.installLocalMs += durationMs;
+            log.event("info", "types.rebuild.local-dependency.profile", {
+              app: app.name,
+              alias: remote.alias,
+              zipChanged: installed && previous ? previous.zipHash !== zip.zipHash : undefined,
+              changed: installed?.changed,
+              failed: !cancelled && installed === undefined,
+              cancelled: cancelled || undefined,
+              durationMs,
+              ...timings,
+            });
             context.typesDirectoryChanged?.(app.name, remote.alias);
-          });
-          log.event("info", "types.rebuild.local-dependency.profile", {
-            app: app.name,
-            alias: remote.alias,
-            zipChanged: previous?.zipHash !== zip.zipHash,
-            changed: installed.changed,
-            ...timings,
-          });
+          }
           dependencyHashes[name] = installed.zipHash;
           // ZIP timestamps can change without changing the installed compiler inputs.
           dependencyInputs.push([remote.alias, "", installed.filesFingerprint]);
@@ -433,7 +460,7 @@ export async function rebuildAllTypes(
         },
         (durationMs) => (phases.prepareMs += durationMs),
       );
-      const verifyGeneration = () =>
+      const verifyGeneration = (phase: "verifyBeforePublishMs" | "verifyAfterGenerationMs") =>
         measured(
           async () => {
             const after = await readSources();
@@ -450,7 +477,10 @@ export async function rebuildAllTypes(
             await verifyConfig(app);
             signal?.throwIfAborted();
           },
-          (durationMs) => (phases.verifyMs += durationMs),
+          (durationMs) => {
+            phases.verifyMs += durationMs;
+            phases[phase] += durationMs;
+          },
         );
       const previous = confirmations.generation(app.name);
       const cacheBypass: CacheBypass | undefined =
@@ -524,7 +554,7 @@ export async function rebuildAllTypes(
             undefined,
             recordGenerationTimings,
             signal,
-            verifyGeneration,
+            () => verifyGeneration("verifyBeforePublishMs"),
           );
         }
       } finally {
@@ -554,7 +584,7 @@ export async function rebuildAllTypes(
       }
       const builtAt = current ? previous?.builtAt : Date.now();
       signal?.throwIfAborted();
-      await verifyGeneration();
+      await verifyGeneration("verifyAfterGenerationMs");
       signal?.throwIfAborted();
       zips.set(app.name, zip);
       if (

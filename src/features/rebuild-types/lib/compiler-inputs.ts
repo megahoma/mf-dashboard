@@ -356,7 +356,10 @@ export async function listCompilerInputs(
     const { TEMP_DIR } = sdkRequire("@module-federation/sdk") as { TEMP_DIR: string };
     const cwd = path.resolve(appDir, configuredCwd ?? remote.context ?? appDir);
     const appRequire = createRequire(path.join(cwd, "package.json"));
-    const patch = compiler === "tspc" ? await resolveTsPatch(cwd, appRequire) : undefined;
+    const patch =
+      compiler === "tspc"
+        ? await measure("inputRuntimeMs", () => resolveTsPatch(cwd, appRequire))
+        : undefined;
     if (compiler === "tspc" && !patch) return { reason: "compiler-unverified" };
     const compilerRequire = patch ? createRequire(patch.compiler) : appRequire;
     const compilerPackage = compilerRequire.resolve(
@@ -506,11 +509,8 @@ export async function listCompilerInputs(
         effective = staged
           ? (JSON.parse(await readCompiler("--showConfig", compilerConfig)) as SdkTsConfig)
           : await showConfig();
-        patchInputs = await tsPatchInputs(
-          patch.manifest,
-          patch.compiler,
-          file,
-          effective?.compilerOptions?.plugins,
+        patchInputs = await measure("inputRuntimeMs", () =>
+          tsPatchInputs(patch.manifest, patch.compiler, file, effective?.compilerOptions?.plugins),
         );
       } catch {
         return withoutCache("transformer-unverified");
@@ -518,32 +518,33 @@ export async function listCompilerInputs(
       if (!patchInputs) return withoutCache("transformer-unverified");
       if (staged) {
         const { resolutions, runtimeFilesChanged } = patchInputs;
-        output.verifyContents = async () => {
-          try {
-            // A fresh Node process sees packages added after the first require.resolve.
-            await withCompilerRequest(JSON.stringify(resolutions), () =>
-              run(
-                patch.runtime,
-                [
-                  "-e",
-                  `const { createRequire } = require("node:module");
+        output.verifyContents = () =>
+          measure("inputRuntimeMs", async () => {
+            try {
+              // A fresh Node process sees packages added after the first require.resolve.
+              await withCompilerRequest(JSON.stringify(resolutions), () =>
+                run(
+                  patch.runtime,
+                  [
+                    "-e",
+                    `const { createRequire } = require("node:module");
 const requests = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
 for (const [from, name, entry] of requests) {
   if (createRequire(from).resolve(name) !== entry) process.exit(1);
 }`,
-                  file,
-                ],
-                { cwd, timeout: 10_000 },
-              ),
-            );
-            if (!(await runtimeFilesChanged())) return;
-          } catch (cause) {
-            throw new Error("Compiler runtime resolution changed during type generation", {
-              cause,
-            });
-          }
-          throw new Error("Compiler runtime resolution changed during type generation");
-        };
+                    file,
+                  ],
+                  { cwd, timeout: 10_000 },
+                ),
+              );
+              if (!(await runtimeFilesChanged())) return;
+            } catch (cause) {
+              throw new Error("Compiler runtime resolution changed during type generation", {
+                cause,
+              });
+            }
+            throw new Error("Compiler runtime resolution changed during type generation");
+          });
       }
     }
     if (bypass) return withoutCache(bypass, patchInputs?.files);

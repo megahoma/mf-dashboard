@@ -2442,6 +2442,13 @@ test("changing ZIP metadata keeps a dependent's cache and updates its archive co
       ),
   };
   assert.deepEqual((await rebuildAllTypes(context, io)).rebuilt, ["shared", "consumer"]);
+  const firstInstall =
+    messages.find((line) => line.startsWith("types.rebuild.local-dependency.profile")) ?? "";
+  assert.match(
+    firstInstall,
+    /app=consumer .*changed=true failed=false durationMs=\d+ .*archiveWriteMs=\d+/,
+  );
+  assert.doesNotMatch(firstInstall, /zipChanged=/);
   const consumerBuiltAt = f.confirmations.generation("consumer")?.builtAt;
   assert.equal(typeof consumerBuiltAt, "number");
   const before = f.confirmations.generation("shared")?.zipHash;
@@ -2457,12 +2464,32 @@ test("changing ZIP metadata keeps a dependent's cache and updates its archive co
   assert.equal(f.confirmations.generation("consumer")?.builtDependencyHashes.shared, after);
   assert.ok(
     messages.some((line) =>
-      /types\.rebuild\.local-dependency\.profile .*app=consumer .*zipChanged=true changed=false zipReadMs=\d+ installedTreeMs=\d+ archiveCompareMs=\d+/.test(
+      /types\.rebuild\.local-dependency\.profile .*app=consumer .*zipChanged=true changed=false failed=false durationMs=\d+ zipReadMs=\d+ installedTreeMs=\d+ archiveCheckMs=\d+$/.test(
         line,
       ),
     ),
   );
   assert.equal(f.confirmations.generation("consumer")?.builtAt, consumerBuiltAt);
+});
+
+test("a failed local dependency install logs phases reached before the error", async (t) => {
+  const f = fixture(t);
+  const shared = f.app("shared", 4501);
+  const consumer = f.app("consumer", 4502, { consumeTypes: true, remotes: [remote(shared)] });
+  const messages: string[] = [];
+  const log = createLogger({ enabled: () => true, write: (_level, line) => messages.push(line) });
+  const report = await rebuildAllTypes(f.context([shared, consumer], { log }), {
+    ...unused,
+    generateLocalFederatedTypes: mockGeneration((appDir) => ({
+      ...writeZip(path.join(appDir, "dist", "@mf-types.zip"), "types"),
+      zipHash: "unexpected",
+    })),
+  });
+  assert.equal(report.failed[0]?.app, consumer.name);
+  assert.match(report.failed[0]?.reason ?? "", /local ZIP changed/);
+  const line =
+    messages.find((line) => line.startsWith("types.rebuild.local-dependency.profile")) ?? "";
+  assert.match(line, /app=consumer .*failed=true durationMs=\d+ zipReadMs=\d+$/);
 });
 
 test("declared inputs cache a custom command and invalidate the affected types chain", async (t) => {
@@ -2533,6 +2560,11 @@ fs.writeFileSync("dist/@mf-types.zip", Buffer.concat([Buffer.from([80, 75, 3, 4]
   }
   await expectBuild(apps);
   assert.ok((statuses.get(shared.name)?.timings?.compileMs ?? 0) > 0);
+  const commandProfile =
+    messages.find(
+      (line) => line.startsWith("types.rebuild.all.app") && line.includes("app=cache-shared "),
+    ) ?? "";
+  assert.match(commandProfile, /inputsMs=\d+ compileMs=[1-9]\d* zipMs=\d+ inputHashMs=\d+/);
   context.confirmations = createConfirmationStore(context.confirmations.snapshot());
   await expectBuild([], apps);
   assert.equal(statuses.get(shared.name)?.timings?.compileMs, 0);
@@ -2633,6 +2665,7 @@ fs.writeFileSync("dist/@mf-types.zip", Buffer.concat([fs.readFileSync("../extrac
   assert.ok((timings?.inputsMs ?? 0) > 0);
   const line = messages.find((line) => line.startsWith("types.rebuild.all.app")) ?? "";
   assert.match(line, /inputCompilerMs=[1-9]\d* inputHashMs=\d+/);
+  assert.match(line, /workerStartupMs=[1-9]\d* workerExitMs=\d+ outputCleanupMs=\d+/);
   assert.deepEqual((await rebuildAllTypes(context)).current, [app.name]);
   assert.equal(timings?.compileMs, 0);
   writePackageKind("module");
@@ -5610,6 +5643,7 @@ test("Rebuild All logs phase timings for each microfrontend", async (t) => {
   assert.match(line, /app=catalog status=rebuilt/);
   assert.match(line, /inputCompilerMs=9 inputHashMs=5/);
   assert.match(line, /durationMs=\d+/);
+  assert.match(line, /verifyBeforePublishMs=0 verifyAfterGenerationMs=\d+/);
   assert.match(
     line,
     /installLocalMs=\d+ installRemoteMs=\d+ prepareMs=\d+ generateMs=\d+ verifyMs=\d+/,

@@ -9,7 +9,12 @@ export {
   publishedArchiveMatchesLocal,
 } from "./lib/install.ts";
 export { readTree } from "./lib/types-tree.ts";
-export type { ArchiveComparison, InstallTypesInput, InstallTypesResult } from "./models/install.ts";
+export type {
+  ArchiveComparison,
+  InstallTypesInput,
+  InstallTypesResult,
+  LocalTypesInstallTimings,
+} from "./models/install.ts";
 export { installedFreshness, sourceFreshness } from "./lib/freshness.ts";
 export type { InstallConfirmationView } from "./models/freshness.ts";
 export { sourceContains, sourceIdentity, sourceSnapshot } from "./lib/sources.ts";
