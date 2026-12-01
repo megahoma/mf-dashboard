@@ -2197,28 +2197,71 @@ test("a generator with unverified output retries exclusively", async (t) => {
   const apps = [f.app("a", 4501), f.app("b", 4502), f.app("c", 4503)];
   const attempts: string[] = [];
   const progress: number[] = [];
+  let markRetryQueued!: () => void;
+  const retryQueued = new Promise<void>((resolve) => (markRetryQueued = resolve));
+  let aStatus: RebuildAppStatus | undefined;
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
   let active = 0;
   const context = f.context(apps, {
     buildConcurrency: 2,
     progress: (_, index) => progress.push(index),
+    async fingerprintInputs(app) {
+      if (app.name === "a") now += 10;
+      return app.name;
+    },
+    status(updates) {
+      for (const update of updates) {
+        if (update.app !== "a") continue;
+        if (aStatus?.status === "running" && update.status === "queued") markRetryQueued();
+        aStatus = update;
+      }
+    },
   });
   const result = await rebuildAllTypes(context, {
     ...unused,
-    async generateLocalFederatedTypes(input) {
+    async generateLocalFederatedTypes(input, _, onFailureTimings) {
       const { name, appDir, parallel } = input;
       attempts.push(`${name}:${!!parallel}`);
-      if (name === "a" && parallel)
+      if (name === "a" && parallel) {
+        now += 5_000;
+        onFailureTimings?.({
+          prepareMs: 1_000,
+          inputsMs: 4_000,
+          compileMs: 0,
+          zipMs: 0,
+          queueMs: 0,
+          processMs: 5_000,
+        });
         throw new DiagnosticError("needs exclusive output", {
           stage: "generation",
           reason: "parallel-output",
         });
+      }
       if (!parallel) assert.equal(active, 0);
       active++;
       try {
+        if (name === "b") {
+          await retryQueued;
+          now += 7_000;
+        }
         await delay(10);
-        return await mockGeneration(() => writeZip(path.join(appDir, "dist/@mf-types.zip"), name))(
-          input,
-        );
+        const archive = await mockGeneration(() =>
+          writeZip(path.join(appDir, "dist/@mf-types.zip"), name),
+        )(input);
+        if (name !== "a") return archive;
+        now += 1_000;
+        return {
+          ...archive,
+          timings: {
+            prepareMs: 200,
+            inputsMs: 300,
+            compileMs: 400,
+            zipMs: 100,
+            queueMs: 0,
+            processMs: 1_000,
+          },
+        };
       } finally {
         active--;
       }
@@ -2231,6 +2274,72 @@ test("a generator with unverified output retries exclusively", async (t) => {
     attempts.filter((name) => name.startsWith("a:")),
     ["a:true", "a:false"],
   );
+  assert.equal(aStatus?.status, "rebuilt");
+  assert.deepEqual(aStatus?.timings, {
+    totalMs: 6_030,
+    prepareMs: 1_220,
+    dependencyTypesMs: 0,
+    inputsMs: 4_300,
+    compileMs: 400,
+    zipMs: 100,
+    verifyMs: 10,
+  });
+});
+
+test("cancelling while waiting for an exclusive build keeps the first attempt timings", async (t) => {
+  const f = fixture(t);
+  const retry = f.app("retry", 4501);
+  const independent = f.app("independent", 4502);
+  const controller = new AbortController();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let retryStatus: RebuildAppStatus | undefined;
+  const context = f.context([retry, independent], {
+    buildConcurrency: 2,
+    signal: controller.signal,
+    status(updates) {
+      for (const update of updates) {
+        if (update.app !== retry.name) continue;
+        if (retryStatus?.status === "running" && update.status === "queued") controller.abort();
+        retryStatus = update;
+      }
+    },
+  });
+  const generate = mockGeneration((appDir) =>
+    writeZip(path.join(appDir, "dist/@mf-types.zip"), path.basename(appDir)),
+  );
+  const result = await rebuildAllTypes(context, {
+    ...unused,
+    async generateLocalFederatedTypes(input, _, onFailureTimings) {
+      if (input.name !== retry.name) return generate(input);
+      assert.equal(input.parallel, true);
+      now += 5_000;
+      onFailureTimings?.({
+        prepareMs: 1_000,
+        inputsMs: 4_000,
+        compileMs: 0,
+        zipMs: 0,
+        queueMs: 0,
+        processMs: 5_000,
+      });
+      throw new DiagnosticError("needs exclusive output", {
+        stage: "generation",
+        reason: "parallel-output",
+      });
+    },
+  });
+  assert.deepEqual(result.failed, []);
+  assert.equal(controller.signal.aborted, true);
+  assert.equal(retryStatus?.status, "queued");
+  assert.deepEqual(retryStatus?.timings, {
+    totalMs: 5_000,
+    prepareMs: 1_000,
+    dependencyTypesMs: 0,
+    inputsMs: 4_000,
+    compileMs: 0,
+    zipMs: 0,
+    verifyMs: 0,
+  });
 });
 
 test("disabling the build cache regenerates archives and records them for subsequent reuse", async (t) => {
@@ -2263,6 +2372,7 @@ test("disabling the build cache regenerates archives and records them for subseq
   assert.deepEqual((await rebuildAllTypes(context, io)).rebuilt.sort(), generators);
   assert.equal(statuses.get(viewer.name)?.status, "installed");
   assert.equal(statuses.get(first.name)?.builtAt, initialBuild);
+  assert.equal(statuses.get(first.name)?.cacheReason, "no-confirmation");
   const resumed = {
     ...context,
     confirmations: createConfirmationStore(f.confirmations.snapshot()),
@@ -2278,11 +2388,14 @@ test("disabling the build cache regenerates archives and records them for subseq
     ]),
   );
   assert.equal(statuses.get(first.name)?.builtAt, initialBuild);
+  assert.equal(statuses.get(first.name)?.cacheReason, "cache-hit");
   assert.equal(statuses.get(viewer.name)?.builtAt, undefined);
+  assert.equal(statuses.get(viewer.name)?.cacheReason, undefined);
   const uncached = await rebuildAllTypes({ ...resumed, useBuildCache: false }, io);
   assert.deepEqual(uncached.rebuilt.sort(), generators);
   assert.deepEqual(uncached.current, []);
   assert.equal(statuses.get(first.name)?.builtAt, forcedBuild);
+  assert.equal(statuses.get(first.name)?.cacheReason, "cache-disabled");
   assert.deepEqual((await rebuildAllTypes(resumed, io)).current.sort(), generators);
   assert.equal(statuses.get(first.name)?.builtAt, forcedBuild);
 });
@@ -2388,6 +2501,7 @@ fs.writeFileSync("dist/@mf-types.zip", Buffer.concat([Buffer.from([80, 75, 3, 4]
   }
   const messages: string[] = [];
   const log = createLogger({ enabled: () => true, write: (_level, line) => messages.push(line) });
+  const statuses = new Map<string, RebuildAppStatus>();
   const context = f.context(apps, {
     rebuildCommand: `"${process.execPath}" emit.cjs`,
     zipPathOverride: () => "dist/@mf-types.zip",
@@ -2395,6 +2509,9 @@ fs.writeFileSync("dist/@mf-types.zip", Buffer.concat([Buffer.from([80, 75, 3, 4]
       files: app === shared ? ["emit.cjs", "../compiler-version.txt"] : ["emit.cjs"],
       ...(app === shared && { env: [variable] }),
     }),
+    status(updates) {
+      for (const update of updates) statuses.set(update.app, update);
+    },
     log,
   });
   const io = { ...unused, runRebuildCommand, generateLocalFederatedTypes };
@@ -2406,8 +2523,11 @@ fs.writeFileSync("dist/@mf-types.zip", Buffer.concat([Buffer.from([80, 75, 3, 4]
     assert.deepEqual(report.current.sort(), cached.map(({ name }) => name).sort());
   }
   await expectBuild(apps);
+  assert.ok((statuses.get(shared.name)?.timings?.compileMs ?? 0) > 0);
   context.confirmations = createConfirmationStore(context.confirmations.snapshot());
   await expectBuild([], apps);
+  assert.equal(statuses.get(shared.name)?.timings?.compileMs, 0);
+  assert.equal(typeof statuses.get(shared.name)?.timings?.zipMs, "number");
   assert.ok(messages.some((line) => /app=cache-shared .*cacheReason=cache-hit/.test(line)));
   const builtAt = context.confirmations.generation(shared.name)?.builtAt;
   fs.writeFileSync(tool, "v2");
@@ -2490,11 +2610,17 @@ fs.mkdirSync("dist", { recursive: true });
 fs.writeFileSync("dist/@mf-types.zip", Buffer.concat([fs.readFileSync("../extracted.zip"), fs.readFileSync("node_modules/fixture-contract/index.d.ts")]));
 `,
   );
+  let timings: RebuildAppStatus["timings"];
   const context = f.context([app], {
     declaredCacheInputs: () => ({ files: ["../extracted.zip"] }),
+    status([status]) {
+      timings = status.timings;
+    },
   });
   assert.deepEqual((await rebuildAllTypes(context)).rebuilt, [app.name]);
+  assert.ok((timings?.inputsMs ?? 0) > 0);
   assert.deepEqual((await rebuildAllTypes(context)).current, [app.name]);
+  assert.equal(timings?.compileMs, 0);
   writePackageKind("module");
   assert.deepEqual((await rebuildAllTypes(context)).rebuilt, [app.name]);
   assert.deepEqual((await rebuildAllTypes(context)).current, [app.name]);

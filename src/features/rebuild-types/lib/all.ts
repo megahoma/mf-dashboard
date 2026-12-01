@@ -25,10 +25,13 @@ import {
   type RebuildAppStatus,
 } from "../models/all.ts";
 import type { CacheBypass, CacheReason } from "../models/compiler-inputs.ts";
-import type {
-  GenerationTimings,
-  LocalGeneratedZip,
-  LocalGenerationInput,
+import {
+  emptyGenerationPhaseTimings,
+  type GenerationPhaseTimings,
+  type GenerationTimings,
+  type LocalGeneratedZip,
+  type LocalGenerationInput,
+  type MeasureGenerationPhase,
 } from "../models/generate.ts";
 import { declaredCompilerInputs, rebuildLocalArchive } from "./build-cache.ts";
 import { rebuildCommandLine, runRebuildCommand } from "./command.ts";
@@ -149,34 +152,34 @@ export async function rebuildAllTypes(
     await buildReady(node);
   }
 
+  type BuildRetry = {
+    index: number;
+    installedAliases: string[];
+    durationMs: number;
+    phases: {
+      installLocalMs: number;
+      installRemoteMs: number;
+      prepareMs: number;
+      generateMs: number;
+      verifyMs: number;
+    };
+    generationTimings?: GenerationTimings;
+  };
+
   async function buildReady(
     node: (typeof order)[number],
     parallel = false,
-    retry?: { index: number; installedAliases: string[] },
-  ): Promise<{ index: number; installedAliases: string[] } | void> {
+    retry?: BuildRetry,
+  ): Promise<BuildRetry | void> {
     signal?.throwIfAborted();
     const { app, generate, links, dependencies } = node;
     const index = retry?.index ?? nextIndex++;
     const total = planned.size;
     const installedAliases = retry?.installedAliases ?? [];
     if (!retry) context.progress?.(app.name, index, total);
-    const status = (
-      state: RebuildAppStatus["status"],
-      details?: Pick<RebuildAppStatus, "reason" | "problems" | "builtAt">,
-    ) => {
-      if (!context.status) return;
-      context.status([
-        {
-          ...details,
-          app: app.name,
-          settingsKey: app.settingsKey,
-          status: state,
-          installed: [...installedAliases],
-        },
-      ]);
-    };
     const appStarted = Date.now();
-    const phases = {
+    const buildDuration = () => (retry?.durationMs ?? 0) + (Date.now() - appStarted);
+    const phases = retry?.phases ?? {
       installLocalMs: 0,
       installRemoteMs: 0,
       prepareMs: 0,
@@ -184,9 +187,52 @@ export async function rebuildAllTypes(
       verifyMs: 0,
     };
     let outcome: RebuildAppStatus["status"] | undefined = "failed";
-    let generationTimings: GenerationTimings | undefined;
+    let generationTimings = retry?.generationTimings;
+    let commandTimings: GenerationPhaseTimings | undefined;
     let cacheReason: CacheReason | undefined;
     let changedDependencies: string | undefined;
+    const recordGenerationTimings = (timings?: GenerationTimings) => {
+      if (!timings) return;
+      const previous = generationTimings;
+      generationTimings = previous
+        ? {
+            prepareMs: previous.prepareMs + timings.prepareMs,
+            inputsMs: previous.inputsMs + timings.inputsMs,
+            compileMs: previous.compileMs + timings.compileMs,
+            zipMs: previous.zipMs + timings.zipMs,
+            queueMs: previous.queueMs + timings.queueMs,
+            processMs: previous.processMs + timings.processMs,
+          }
+        : timings;
+    };
+    const status = (
+      state: RebuildAppStatus["status"],
+      details?: Pick<RebuildAppStatus, "reason" | "problems" | "builtAt" | "cacheReason">,
+    ) => {
+      if (!context.status) return;
+      const generation = generationTimings ?? commandTimings;
+      context.status([
+        {
+          ...details,
+          app: app.name,
+          settingsKey: app.settingsKey,
+          status: state,
+          installed: [...installedAliases],
+          ...(state !== "running" &&
+            state !== "skipped" && {
+              timings: {
+                totalMs: buildDuration(),
+                prepareMs: phases.prepareMs + (generation?.prepareMs ?? 0),
+                dependencyTypesMs: phases.installLocalMs + phases.installRemoteMs,
+                inputsMs: generation?.inputsMs,
+                compileMs: generation?.compileMs,
+                zipMs: generation?.zipMs,
+                verifyMs: phases.verifyMs,
+              },
+            }),
+        },
+      ]);
+    };
     const recordApp = () => {
       log.event("info", "types.rebuild.all.app", {
         app: app.name,
@@ -195,7 +241,7 @@ export async function rebuildAllTypes(
         changedDependencies,
         index: index + 1,
         total,
-        durationMs: Date.now() - appStarted,
+        durationMs: buildDuration(),
         ...phases,
         prepareGenerationMs: generationTimings?.prepareMs,
         inputsMs: generationTimings?.inputsMs,
@@ -429,6 +475,9 @@ export async function rebuildAllTypes(
       const generateStarted = Date.now();
       try {
         if (customZipPath !== null) {
+          const timings = (commandTimings = emptyGenerationPhaseTimings());
+          const measure: MeasureGenerationPhase = (phase, work) =>
+            measured(work, (duration) => (timings[phase] += duration));
           const custom = declaredCompilerInputs(
             app.folder,
             [
@@ -447,20 +496,20 @@ export async function rebuildAllTypes(
             custom.inputs ?? null,
             async () => {
               const before = zipRevision(customZipPath);
-              await io.runRebuildCommand(app, command, log, undefined, signal);
+              await measure("compileMs", () =>
+                io.runRebuildCommand(app, command, log, undefined, signal),
+              );
               signal?.throwIfAborted();
-              return generatedZip(customZipPath, before, app.folder);
+              return measure("zipMs", () => generatedZip(customZipPath, before, app.folder));
             },
-            undefined,
+            measure,
             custom.reason,
           );
         } else {
           result = await io.generateLocalFederatedTypes(
             generation,
             undefined,
-            (timings) => {
-              generationTimings = timings;
-            },
+            recordGenerationTimings,
             signal,
             verifyGeneration,
           );
@@ -473,7 +522,7 @@ export async function rebuildAllTypes(
       // Custom ZIPs are also used as local evidence for comparison with a published archive.
       const localFingerprint = result.inputsFingerprint ?? (customZipPath !== null ? inputs : null);
       const zip: LocalGeneratedZip = { zipPath: result.zipPath, zipHash: result.zipHash };
-      generationTimings = timings;
+      recordGenerationTimings(timings);
       cacheReason = result.cacheReason;
       const dependencyTypes = Object.fromEntries(
         dependencyInputs.map(([alias, , hash]) => [alias, hash]),
@@ -525,15 +574,16 @@ export async function rebuildAllTypes(
         );
         dirty = true;
       }
+      const archive = { builtAt, ...(cacheReason && { cacheReason }) };
       if (current) {
         report.current.push(app.name);
         outcome = "cached";
-        status("cached", { builtAt });
+        status("cached", archive);
         return;
       }
       report.rebuilt.push(app.name);
       outcome = "rebuilt";
-      status("rebuilt", { builtAt });
+      status("rebuilt", archive);
     } catch (error) {
       if (signal?.aborted && error === signal.reason) {
         outcome = "cancelled";
@@ -546,10 +596,12 @@ export async function rebuildAllTypes(
         error instanceof DiagnosticError &&
         error.details.reason === "parallel-output"
       ) {
+        const durationMs = buildDuration();
         log.event("debug", "types.rebuild.all.exclusive", { app: app.name });
+        // Keep the first attempt's timings if the build is cancelled while waiting to retry.
         status("queued");
         outcome = undefined;
-        return { index, installedAliases };
+        return { index, installedAliases, durationMs, phases, generationTimings };
       }
       const issue = {
         app: app.name,

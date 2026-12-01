@@ -30,6 +30,68 @@ const archiveDateTime = new Intl.DateTimeFormat(undefined, {
   timeStyle: "medium",
   hourCycle: "h23",
 });
+const secondsFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+const buildTimeLines = [
+  ["prepareMs", "Preparation · {0}"],
+  ["dependencyTypesMs", "Dependency types · {0}"],
+  ["inputsMs", "Build input check · {0}"],
+  ["compileMs", "Type generation · {0}"],
+  ["zipMs", "ZIP processing · {0}"],
+  ["verifyMs", "Result verification · {0}"],
+  ["totalMs", "Total build time · {0}"],
+] as const;
+
+function formatBuildDuration(ms: number, t: Translate): string {
+  if (ms < 1000) return t("{0} ms", ms);
+  if (ms < 60_000) return t("{0} s", secondsFormat.format(ms / 1000));
+  const seconds = Math.round(ms / 1000);
+  return t("{0} min {1} s", Math.floor(seconds / 60), seconds % 60);
+}
+
+const cacheExplanations = {
+  "cache-hit": "Build inputs and the cached ZIP match the previous build.",
+  "cache-disabled": "ZIP caching is disabled in settings.",
+  "forced-rebuild": "A rebuild was requested for this application.",
+  "source-changed": "Application sources changed.",
+  "inputs-changed": "Build inputs changed.",
+  "no-confirmation": "There is no verified ZIP from a previous build.",
+  "zip-path-changed": "The ZIP path changed.",
+  "zip-changed": "The contents of the ZIP changed.",
+  "zip-missing-or-invalid": "The ZIP is missing or invalid.",
+  "api-types-changed": "The API declaration changed.",
+  "api-types-missing-or-invalid": "The API declaration is missing or invalid.",
+  "retained-types-changed": "Generated types on disk changed or are missing.",
+  "compiler-unverified": "Could not verify the compiler inputs.",
+  "transformer-unverified": "Could not verify the TypeScript transformer inputs.",
+  "extraction-unverified": "Could not verify all inputs for type extraction.",
+  "retained-compiler-config": "Keeping the temporary compiler config disables ZIP caching.",
+  "after-generate-hook": "A post-generation hook disables ZIP caching.",
+  "custom-inputs-required": "The custom build command requires declared cache inputs.",
+  "declared-inputs-unavailable": "Could not read the declared cache inputs.",
+  "inputs-unavailable": "Could not read all build inputs.",
+} satisfies Record<NonNullable<RebuildAppStatus["cacheReason"]>, string>;
+
+function buildDetails(result: RebuildAppStatus, t: Translate): string[] {
+  const details = result.reason ? [result.reason] : [];
+  const cacheExplanation = result.cacheReason && cacheExplanations[result.cacheReason];
+  if (cacheExplanation) details.push(t(cacheExplanation));
+  if (result.builtAt !== undefined)
+    details.push(t("Archive built at {0}", archiveDateTime.format(result.builtAt)));
+  const { timings } = result;
+  if (timings) {
+    const lines = buildTimeLines.flatMap(([phase, label]) => {
+      const ms = timings[phase];
+      return ms !== undefined && Number.isFinite(ms) && ms > 0
+        ? [t(label, formatBuildDuration(ms, t))]
+        : [];
+    });
+    if (lines.length) {
+      if (details.length) details.push("");
+      details.push(t("Build timings"), ...lines);
+    }
+  }
+  return details;
+}
 
 function statusLabel(status: RebuildAppStatus["status"], t: Translate): string {
   switch (status) {
@@ -323,12 +385,13 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
       item.iconPath = new vscode.ThemeIcon(
         result ? icons[result.status] : (planned?.icon ?? icons["not-applicable"]),
       );
-      item.tooltip = result?.reason;
       if (builtAt !== undefined) {
         const format = Date.now() - builtAt > ONE_DAY_MS ? archiveShortDateTime : archiveTime;
         item.description = `${description} · ${format.format(builtAt)}`;
-        item.tooltip = this.t("Archive built at {0}", archiveDateTime.format(builtAt));
-      } else if (!result) item.tooltip = this.t(planned?.tooltip ?? "No types to update");
+      }
+      item.tooltip = result
+        ? buildDetails(result, this.t).join("\n") || undefined
+        : this.t(planned?.tooltip ?? "No types to update");
       item.accessibilityInformation = {
         label: [label, item.description, item.tooltip].filter(Boolean).join(", "),
       };
@@ -355,10 +418,11 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
     if (this.error) lines.push(this.t("Could not update @mf-types: {0}", this.error));
     if (this.cancelled) lines.push(this.t("@mf-types build cancelled"));
     for (const app of this.sortedApps()) {
-      lines.push("", `${appLabel(app)} — ${statusLabel(app.status, this.t)}`);
-      if (app.builtAt !== undefined)
-        lines.push(this.t("Archive built at {0}", archiveDateTime.format(app.builtAt)));
-      if (app.reason) lines.push(app.reason);
+      lines.push(
+        "",
+        `${appLabel(app)} — ${statusLabel(app.status, this.t)}`,
+        ...buildDetails(app, this.t),
+      );
       for (const problem of app.problems ?? []) {
         lines.push(
           `${problem.file}:${problem.line}:${problem.column} ${problem.code ?? ""} ${problem.message}`.trim(),

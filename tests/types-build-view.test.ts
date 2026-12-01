@@ -40,10 +40,23 @@ test("cached archives and unchanged installed types have distinct labels", async
       apps: [
         { app: "catalog", status: "current" },
         { app: "legacy", status: "cached" },
-        { app: "shared", status: "cached", builtAt },
+        {
+          app: "shared",
+          status: "cached",
+          builtAt,
+          cacheReason: "cache-hit",
+          timings: {
+            inputsMs: 250,
+            compileMs: 0,
+            zipMs: 10,
+            dependencyTypesMs: 0,
+            verifyMs: 0,
+            totalMs: 1000,
+          },
+        },
       ],
     },
-    (message, value) => message.replace("{0}", String(value)),
+    (message, ...values) => message.replace(/\{(\d+)\}/g, (_match, i) => String(values[i])),
   );
   t.after(() => view.dispose());
   view.setWorkspace(
@@ -61,25 +74,64 @@ test("cached archives and unchanged installed types have distinct labels", async
   assert.equal(legacy.description, "Reused from cache");
   assert.equal(legacy.tooltip, undefined);
   assert.equal(shared.description, `Reused from cache · ${shortTime}`);
-  assert.equal(shared.tooltip, `Archive built at ${fullDate}`);
+  const cachedTooltip = [
+    "Build inputs and the cached ZIP match the previous build.",
+    `Archive built at ${fullDate}`,
+    "",
+    "Build timings",
+    "Build input check · 250 ms",
+    "ZIP processing · 10 ms",
+    `Total build time · ${new Intl.NumberFormat().format(1)} s`,
+  ].join("\n");
+  assert.equal(shared.tooltip, cachedTooltip);
   const sharedRow = view.getChildren()[2];
   now = builtAt + day;
   assert.equal(view.getTreeItem(sharedRow).description, `Reused from cache · ${shortTime}`);
   now += 1;
   assert.equal(view.getTreeItem(sharedRow).description, `Reused from cache · ${shortDateTime}`);
-  assert.equal(view.getTreeItem(sharedRow).tooltip, `Archive built at ${fullDate}`);
+  assert.equal(view.getTreeItem(sharedRow).tooltip, cachedTooltip);
   now = builtAt + 5 * day;
   assert.equal(view.getTreeItem(sharedRow).description, `Reused from cache · ${shortDateTime}`);
   const report = t.mock.method(vscode.workspace, "openTextDocument");
+  const reportHeader = [
+    "@mf-types",
+    "",
+    "catalog — No rebuild needed",
+    "",
+    "legacy — Reused from cache",
+    "",
+  ];
   await view.openReport();
-  assert.match(JSON.stringify(report.mock.calls[0]?.arguments[0]), /catalog — No rebuild needed/);
-  assert.match(JSON.stringify(report.mock.calls[0]?.arguments[0]), /shared — Reused from cache/);
-  assert.ok(
-    JSON.stringify(report.mock.calls[0]?.arguments[0]).includes(`Archive built at ${fullDate}`),
-  );
+  assert.deepEqual(report.mock.calls[0]?.arguments[0], {
+    language: "plaintext",
+    content: [...reportHeader, "shared — Reused from cache", cachedTooltip].join("\n"),
+  });
   now = builtAt;
-  view.update([{ app: "shared", status: "rebuilt", builtAt }]);
+  view.update([
+    {
+      app: "shared",
+      status: "rebuilt",
+      builtAt,
+      cacheReason: "inputs-changed",
+      timings: { compileMs: 61_000, verifyMs: 300, dependencyTypesMs: 0, totalMs: 62_000 },
+    },
+  ]);
   assert.equal(view.getTreeItem(sharedRow).description, `Rebuilt · ${shortTime}`);
+  const rebuiltTooltip = [
+    "Build inputs changed.",
+    `Archive built at ${fullDate}`,
+    "",
+    "Build timings",
+    "Type generation · 1 min 1 s",
+    "Result verification · 300 ms",
+    "Total build time · 1 min 2 s",
+  ].join("\n");
+  assert.equal(view.getTreeItem(sharedRow).tooltip, rebuiltTooltip);
+  await view.openReport();
+  assert.deepEqual(report.mock.calls[1]?.arguments[0], {
+    language: "plaintext",
+    content: [...reportHeader, "shared — Rebuilt", rebuiltTooltip].join("\n"),
+  });
 });
 
 test("discovered apps can be rebuilt in either layout before the first workspace build", (t) => {
