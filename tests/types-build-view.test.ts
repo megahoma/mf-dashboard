@@ -93,12 +93,19 @@ test("cached archives and unchanged installed types have distinct labels", async
   now = builtAt + 5 * day;
   assert.equal(view.getTreeItem(sharedRow).description, `Reused from cache · ${shortDateTime}`);
   const report = t.mock.method(vscode.workspace, "openTextDocument");
+  const reportHeader = [
+    "@mf-types",
+    "",
+    "catalog — No rebuild needed",
+    "",
+    "legacy — Reused from cache",
+    "",
+  ];
   await view.openReport();
-  assert.match(JSON.stringify(report.mock.calls[0]?.arguments[0]), /catalog — No rebuild needed/);
-  assert.match(JSON.stringify(report.mock.calls[0]?.arguments[0]), /shared — Reused from cache/);
-  assert.ok(
-    JSON.stringify(report.mock.calls[0]?.arguments[0]).includes(`Archive built at ${fullDate}`),
-  );
+  assert.deepEqual(report.mock.calls[0]?.arguments[0], {
+    language: "plaintext",
+    content: [...reportHeader, "shared — Reused from cache", cachedTooltip].join("\n"),
+  });
   now = builtAt;
   view.update([
     {
@@ -110,18 +117,21 @@ test("cached archives and unchanged installed types have distinct labels", async
     },
   ]);
   assert.equal(view.getTreeItem(sharedRow).description, `Rebuilt · ${shortTime}`);
-  assert.equal(
-    view.getTreeItem(sharedRow).tooltip,
-    [
-      "Build inputs changed.",
-      `Archive built at ${fullDate}`,
-      "",
-      "Build timings",
-      "Type generation · 1 min 1 s",
-      "Result verification · 300 ms",
-      "Total build time · 1 min 2 s",
-    ].join("\n"),
-  );
+  const rebuiltTooltip = [
+    "Build inputs changed.",
+    `Archive built at ${fullDate}`,
+    "",
+    "Build timings",
+    "Type generation · 1 min 1 s",
+    "Result verification · 300 ms",
+    "Total build time · 1 min 2 s",
+  ].join("\n");
+  assert.equal(view.getTreeItem(sharedRow).tooltip, rebuiltTooltip);
+  await view.openReport();
+  assert.deepEqual(report.mock.calls[1]?.arguments[0], {
+    language: "plaintext",
+    content: [...reportHeader, "shared — Rebuilt", rebuiltTooltip].join("\n"),
+  });
 });
 
 test("discovered apps can be rebuilt in either layout before the first workspace build", (t) => {

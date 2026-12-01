@@ -71,6 +71,28 @@ const cacheExplanations = {
   "inputs-unavailable": "Could not read all build inputs.",
 } satisfies Record<NonNullable<RebuildAppStatus["cacheReason"]>, string>;
 
+function buildDetails(result: RebuildAppStatus, t: Translate): string[] {
+  const details = result.reason ? [result.reason] : [];
+  const cacheExplanation = result.cacheReason && cacheExplanations[result.cacheReason];
+  if (cacheExplanation) details.push(t(cacheExplanation));
+  if (result.builtAt !== undefined)
+    details.push(t("Archive built at {0}", archiveDateTime.format(result.builtAt)));
+  const { timings } = result;
+  if (timings) {
+    const lines = buildTimeLines.flatMap(([phase, label]) => {
+      const ms = timings[phase];
+      return ms !== undefined && Number.isFinite(ms) && ms > 0
+        ? [t(label, formatBuildDuration(ms, t))]
+        : [];
+    });
+    if (lines.length) {
+      if (details.length) details.push("");
+      details.push(t("Build timings"), ...lines);
+    }
+  }
+  return details;
+}
+
 function statusLabel(status: RebuildAppStatus["status"], t: Translate): string {
   switch (status) {
     case "queued":
@@ -363,25 +385,13 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
       item.iconPath = new vscode.ThemeIcon(
         result ? icons[result.status] : (planned?.icon ?? icons["not-applicable"]),
       );
-      const tooltip = result?.reason ? [result.reason] : [];
-      const cacheExplanation = result?.cacheReason && cacheExplanations[result.cacheReason];
-      if (cacheExplanation) tooltip.push(this.t(cacheExplanation));
       if (builtAt !== undefined) {
         const format = Date.now() - builtAt > ONE_DAY_MS ? archiveShortDateTime : archiveTime;
         item.description = `${description} · ${format.format(builtAt)}`;
-        tooltip.push(this.t("Archive built at {0}", archiveDateTime.format(builtAt)));
-      } else if (!result) tooltip.push(this.t(planned?.tooltip ?? "No types to update"));
-      const timings = result?.timings;
-      if (timings) {
-        const lines = buildTimeLines.flatMap(([phase, label]) => {
-          const ms = timings[phase];
-          return ms !== undefined && Number.isFinite(ms) && ms > 0
-            ? [this.t(label, formatBuildDuration(ms, this.t))]
-            : [];
-        });
-        if (lines.length) tooltip.push("", this.t("Build timings"), ...lines);
       }
-      item.tooltip = tooltip.join("\n") || undefined;
+      item.tooltip = result
+        ? buildDetails(result, this.t).join("\n") || undefined
+        : this.t(planned?.tooltip ?? "No types to update");
       item.accessibilityInformation = {
         label: [label, item.description, item.tooltip].filter(Boolean).join(", "),
       };
@@ -408,10 +418,11 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
     if (this.error) lines.push(this.t("Could not update @mf-types: {0}", this.error));
     if (this.cancelled) lines.push(this.t("@mf-types build cancelled"));
     for (const app of this.sortedApps()) {
-      lines.push("", `${appLabel(app)} — ${statusLabel(app.status, this.t)}`);
-      if (app.builtAt !== undefined)
-        lines.push(this.t("Archive built at {0}", archiveDateTime.format(app.builtAt)));
-      if (app.reason) lines.push(app.reason);
+      lines.push(
+        "",
+        `${appLabel(app)} — ${statusLabel(app.status, this.t)}`,
+        ...buildDetails(app, this.t),
+      );
       for (const problem of app.problems ?? []) {
         lines.push(
           `${problem.file}:${problem.line}:${problem.column} ${problem.code ?? ""} ${problem.message}`.trim(),
