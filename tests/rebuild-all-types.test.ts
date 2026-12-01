@@ -2197,28 +2197,71 @@ test("a generator with unverified output retries exclusively", async (t) => {
   const apps = [f.app("a", 4501), f.app("b", 4502), f.app("c", 4503)];
   const attempts: string[] = [];
   const progress: number[] = [];
+  let markRetryQueued!: () => void;
+  const retryQueued = new Promise<void>((resolve) => (markRetryQueued = resolve));
+  let aStatus: RebuildAppStatus | undefined;
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
   let active = 0;
   const context = f.context(apps, {
     buildConcurrency: 2,
     progress: (_, index) => progress.push(index),
+    async fingerprintInputs(app) {
+      if (app.name === "a") now += 10;
+      return app.name;
+    },
+    status(updates) {
+      for (const update of updates) {
+        if (update.app !== "a") continue;
+        if (aStatus?.status === "running" && update.status === "queued") markRetryQueued();
+        aStatus = update;
+      }
+    },
   });
   const result = await rebuildAllTypes(context, {
     ...unused,
-    async generateLocalFederatedTypes(input) {
+    async generateLocalFederatedTypes(input, _, onFailureTimings) {
       const { name, appDir, parallel } = input;
       attempts.push(`${name}:${!!parallel}`);
-      if (name === "a" && parallel)
+      if (name === "a" && parallel) {
+        now += 5_000;
+        onFailureTimings?.({
+          prepareMs: 1_000,
+          inputsMs: 4_000,
+          compileMs: 0,
+          zipMs: 0,
+          queueMs: 0,
+          processMs: 5_000,
+        });
         throw new DiagnosticError("needs exclusive output", {
           stage: "generation",
           reason: "parallel-output",
         });
+      }
       if (!parallel) assert.equal(active, 0);
       active++;
       try {
+        if (name === "b") {
+          await retryQueued;
+          now += 7_000;
+        }
         await delay(10);
-        return await mockGeneration(() => writeZip(path.join(appDir, "dist/@mf-types.zip"), name))(
-          input,
-        );
+        const archive = await mockGeneration(() =>
+          writeZip(path.join(appDir, "dist/@mf-types.zip"), name),
+        )(input);
+        if (name !== "a") return archive;
+        now += 1_000;
+        return {
+          ...archive,
+          timings: {
+            prepareMs: 200,
+            inputsMs: 300,
+            compileMs: 400,
+            zipMs: 100,
+            queueMs: 0,
+            processMs: 1_000,
+          },
+        };
       } finally {
         active--;
       }
@@ -2231,6 +2274,72 @@ test("a generator with unverified output retries exclusively", async (t) => {
     attempts.filter((name) => name.startsWith("a:")),
     ["a:true", "a:false"],
   );
+  assert.equal(aStatus?.status, "rebuilt");
+  assert.deepEqual(aStatus?.timings, {
+    totalMs: 6_030,
+    prepareMs: 1_220,
+    dependencyTypesMs: 0,
+    inputsMs: 4_300,
+    compileMs: 400,
+    zipMs: 100,
+    verifyMs: 10,
+  });
+});
+
+test("cancelling while waiting for an exclusive build keeps the first attempt timings", async (t) => {
+  const f = fixture(t);
+  const retry = f.app("retry", 4501);
+  const independent = f.app("independent", 4502);
+  const controller = new AbortController();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let retryStatus: RebuildAppStatus | undefined;
+  const context = f.context([retry, independent], {
+    buildConcurrency: 2,
+    signal: controller.signal,
+    status(updates) {
+      for (const update of updates) {
+        if (update.app !== retry.name) continue;
+        if (retryStatus?.status === "running" && update.status === "queued") controller.abort();
+        retryStatus = update;
+      }
+    },
+  });
+  const generate = mockGeneration((appDir) =>
+    writeZip(path.join(appDir, "dist/@mf-types.zip"), path.basename(appDir)),
+  );
+  const result = await rebuildAllTypes(context, {
+    ...unused,
+    async generateLocalFederatedTypes(input, _, onFailureTimings) {
+      if (input.name !== retry.name) return generate(input);
+      assert.equal(input.parallel, true);
+      now += 5_000;
+      onFailureTimings?.({
+        prepareMs: 1_000,
+        inputsMs: 4_000,
+        compileMs: 0,
+        zipMs: 0,
+        queueMs: 0,
+        processMs: 5_000,
+      });
+      throw new DiagnosticError("needs exclusive output", {
+        stage: "generation",
+        reason: "parallel-output",
+      });
+    },
+  });
+  assert.deepEqual(result.failed, []);
+  assert.equal(controller.signal.aborted, true);
+  assert.equal(retryStatus?.status, "queued");
+  assert.deepEqual(retryStatus?.timings, {
+    totalMs: 5_000,
+    prepareMs: 1_000,
+    dependencyTypesMs: 0,
+    inputsMs: 4_000,
+    compileMs: 0,
+    zipMs: 0,
+    verifyMs: 0,
+  });
 });
 
 test("disabling the build cache regenerates archives and records them for subsequent reuse", async (t) => {

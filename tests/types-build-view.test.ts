@@ -81,7 +81,7 @@ test("cached archives and unchanged installed types have distinct labels", async
     "Build timings",
     "Build input check · 250 ms",
     "ZIP processing · 10 ms",
-    "Total build time · 1 s",
+    `Total build time · ${new Intl.NumberFormat().format(1)} s`,
   ].join("\n");
   assert.equal(shared.tooltip, cachedTooltip);
   const sharedRow = view.getChildren()[2];
