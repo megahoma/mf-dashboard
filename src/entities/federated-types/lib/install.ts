@@ -15,6 +15,7 @@ import type {
   ComparisonArchive,
   InstallTypesInput,
   InstallTypesResult,
+  LocalTypesInstallTimings,
   ZipArchive,
 } from "../models/install.ts";
 import type { InstalledEvidence } from "../models/observe.ts";
@@ -41,42 +42,60 @@ export async function installLocalTypesArchive(
     zipPath: string;
     expectedZipHash: string;
     confirmedFilesFingerprint?: string;
+    timings?: LocalTypesInstallTimings;
   },
 ): Promise<InstallTypesResult & { changed: boolean }> {
   const target = installTarget(input);
+  const { timings } = input;
+  async function measure<T>(phase: keyof LocalTypesInstallTimings, work: () => T | Promise<T>) {
+    if (!timings) return work();
+    const started = performance.now();
+    try {
+      return await work();
+    } finally {
+      timings[phase] = Math.round(performance.now() - started);
+    }
+  }
   return destinationLock(path.resolve(input.destination), async () => {
     input.signal?.throwIfAborted();
-    const bytes = await readFile(input.zipPath, { signal: input.signal }).catch(
-      (error: unknown) => {
-        input.signal?.throwIfAborted();
-        throw error;
-      },
-    );
-    const zipHash = sha256(bytes);
+    const { bytes, zipHash } = await measure("zipReadMs", async () => {
+      const bytes = await readFile(input.zipPath, { signal: input.signal }).catch(
+        (error: unknown) => {
+          input.signal?.throwIfAborted();
+          throw error;
+        },
+      );
+      return { bytes, zipHash: sha256(bytes) };
+    });
     if (zipHash !== input.expectedZipHash)
       throw new DiagnosticError("unzip: local ZIP changed during the update", {
         stage: "archive",
         reason: "fingerprint-mismatch",
       });
     target.verify();
-    const { filesFingerprint: fingerprint } = await readInstalledEvidenceAsync(
-      target.path,
-      undefined,
-      true,
-      input.signal,
+    const { filesFingerprint: fingerprint } = await measure("installedTreeMs", () =>
+      readInstalledEvidenceAsync(target.path, undefined, true, input.signal),
     );
     const hasFiles = fingerprint && fingerprint !== filesFingerprint([]);
     if (hasFiles && fingerprint === input.confirmedFilesFingerprint) {
       target.verify();
       return { zipHash, filesFingerprint: fingerprint, changed: false };
     }
-    const archive = checkedArchive(bytes, input.appDir);
-    if (hasFiles && fingerprint === (await fingerprintArchive(archive))) {
+    const { archive, archiveFingerprint } = await measure("archiveCheckMs", async () => {
+      const archive = checkedArchive(bytes, input.appDir);
+      return {
+        archive,
+        archiveFingerprint: hasFiles ? await fingerprintArchive(archive) : undefined,
+      };
+    });
+    if (hasFiles && fingerprint === archiveFingerprint) {
       target.verify();
       return { zipHash, filesFingerprint: fingerprint, changed: false };
     }
     input.signal?.throwIfAborted();
-    const installed = writeTypesArchive(target, { archive, zipHash }, input.beforeReplace);
+    const installed = await measure("archiveWriteMs", () =>
+      writeTypesArchive(target, { archive, zipHash }, input.beforeReplace),
+    );
     return { ...installed, changed: true };
   });
 }

@@ -66,8 +66,7 @@ const cacheExplanations = {
   "extraction-unverified": "Could not verify all inputs for type extraction.",
   "retained-compiler-config": "Keeping the temporary compiler config disables ZIP caching.",
   "after-generate-hook": "A post-generation hook disables ZIP caching.",
-  "custom-inputs-required": "The custom build command requires declared cache inputs.",
-  "declared-inputs-unavailable": "Could not read the declared cache inputs.",
+  "custom-command": "Custom build commands always regenerate types.",
   "inputs-unavailable": "Could not read all build inputs.",
 } satisfies Record<NonNullable<RebuildAppStatus["cacheReason"]>, string>;
 

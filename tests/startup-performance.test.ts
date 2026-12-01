@@ -930,7 +930,7 @@ test("refresh keeps the saved graph while an explicit build reports changed conf
   assert.deepEqual(conflicts.map((item) => item.label).sort(), ["alpha", "alpha (beta)"]);
 });
 
-test("the types build command accepts proxied VS Code cache settings", async (t) => {
+test("the types build command always reruns a custom command", async (t) => {
   const { root } = fixture(t);
   const folder = path.join(root, "catalog");
   fs.mkdirSync(folder);
@@ -972,10 +972,6 @@ test("the types build command accepts proxied VS Code cache settings", async (t)
       },
     },
     "mf-dashboard.commands.rebuildTypes": `"${process.execPath}" build.cjs`,
-    "mf-dashboard.types.cacheInputs": new Proxy(
-      { catalog: new Proxy({ files: new Proxy(["build.cjs"], {}) }, {}) },
-      {},
-    ),
   });
   await session.discover();
   const rebuild = stub.registeredCommands.get("mf-dashboard.rebuildAllTypes")!;
@@ -985,9 +981,12 @@ test("the types build command accepts proxied VS Code cache settings", async (t)
     channel.messages.join("\n"),
   );
   assert.deepEqual(fs.readFileSync(path.join(folder, "catalog-types.zip")), bytes);
+  const previous = channel.messages.length;
   await rebuild();
   assert.ok(
-    channel.messages.some((line) => line.includes("status=cached")),
+    channel.messages
+      .slice(previous)
+      .some((line) => /status=rebuilt .*cacheReason=custom-command/.test(line)),
     channel.messages.join("\n"),
   );
 });

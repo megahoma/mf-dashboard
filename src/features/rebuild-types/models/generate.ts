@@ -68,7 +68,6 @@ export type LocalGeneratedZip = {
 };
 
 export type PreparedGeneratedZip = LocalGeneratedZip & {
-  apiHash?: string;
   publish?(verifyInputs: () => Promise<void>): Promise<LocalGeneratedZip>;
 };
 
@@ -92,20 +91,19 @@ export type GenerationInput = {
 export type LocalGenerationInput = GenerationInput & {
   parallel?: boolean;
   workspaceFingerprint: string;
-  confirmed?: LocalGeneratedZip & {
-    inputsFingerprint: string;
-    apiHash?: string;
-    retainedTypesFingerprint?: string;
-  };
+  confirmed?: LocalGeneratedZip & { inputsFingerprint: string };
   cacheBypass?: CacheBypass;
-  declaredCacheInputs?: unknown;
 };
 
 export type GenerationPhaseTimings = {
   prepareMs: number;
   inputsMs: number;
+  inputCompilerMs?: number;
+  inputHashMs?: number;
+  inputRuntimeMs?: number;
   compileMs: number;
   zipMs: number;
+  stagedCleanupMs?: number;
 };
 
 export function emptyGenerationPhaseTimings(): GenerationPhaseTimings {
@@ -117,15 +115,19 @@ export type MeasureGenerationPhase = <T>(
   work: () => Promise<T>,
 ) => Promise<T>;
 
-export type GenerationTimings = GenerationPhaseTimings & {
+export type GenerationProcessTimings = GenerationPhaseTimings & {
+  workerStartupMs?: number;
+  workerExitMs?: number;
+  outputCleanupMs?: number;
+};
+
+export type GenerationTimings = GenerationProcessTimings & {
   queueMs: number;
   processMs: number;
 };
 
 export type LocalGenerationResult = LocalGeneratedZip & {
   inputsFingerprint: string | null;
-  apiHash?: string;
-  retainedTypesFingerprint?: string;
   current: boolean;
   cacheReason?: CacheReason;
   timings?: GenerationTimings;

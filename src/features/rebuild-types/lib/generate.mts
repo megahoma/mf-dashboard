@@ -21,7 +21,7 @@ import {
   type GeneratedZip,
   type GenerationInput,
   type GenerationMessage,
-  type GenerationPhaseTimings,
+  type GenerationProcessTimings,
   type GenerationProgress,
   type GenerationReply,
   type GenerationRequest,
@@ -69,20 +69,10 @@ function isGenerationMessage(value: unknown): value is GenerationMessage {
       (value.problems === undefined || Array.isArray(value.problems))
     );
   if (!isRecord(result) || !isRecord(result.archive)) return false;
-  const {
-    zipPath,
-    zipHash,
-    apiHash,
-    retainedTypesFingerprint,
-    inputsFingerprint,
-    current,
-    cacheReason,
-  } = result.archive;
+  const { zipPath, zipHash, inputsFingerprint, current, cacheReason } = result.archive;
   return (
     typeof zipPath === "string" &&
     typeof zipHash === "string" &&
-    (apiHash === undefined || typeof apiHash === "string") &&
-    (retainedTypesFingerprint === undefined || typeof retainedTypesFingerprint === "string") &&
     (typeof inputsFingerprint === "string" || inputsFingerprint === null) &&
     typeof current === "boolean" &&
     (typeof cacheReason === "string" || cacheReason === undefined) &&
@@ -101,7 +91,7 @@ export function generateLocalFederatedTypes(
   const run = async () => {
     const started = performance.now();
     const queueMs = Math.round(started - queuedAt);
-    let phases = emptyGenerationPhaseTimings();
+    let phases: GenerationProcessTimings = emptyGenerationPhaseTimings();
     const timings = () => ({
       ...phases,
       queueMs,
@@ -127,10 +117,15 @@ export function generateLocalFederatedTypes(
 function runGenerationProcess(
   input: GenerationRequest,
   timeoutMs: number,
-  onTimings?: (timings: GenerationPhaseTimings) => void,
+  onTimings?: (timings: GenerationProcessTimings) => void,
   signal?: AbortSignal,
   beforePublish?: () => Promise<void>,
 ): Promise<GenerationResult> {
+  const startedAt = performance.now();
+  let firstMessageAt: number | undefined;
+  let replyReceivedAt: number | undefined;
+  let workerExitMs: number | undefined;
+  let cleanupStartedAt: number | undefined;
   let progress: GenerationProgress = { timings: emptyGenerationPhaseTimings() };
   let progressReceivedAt = 0;
   let timedOutAt: number | undefined;
@@ -140,6 +135,7 @@ function runGenerationProcess(
   let captureDirectory: string | undefined;
   let keepRecovery = false;
   const cleanOutputs = async () => {
+    cleanupStartedAt = performance.now();
     if (publicationFd !== undefined) closeSync(publicationFd);
     if (!safeToClean) return;
     try {
@@ -260,6 +256,7 @@ function runGenerationProcess(
     child.on("message", (message: unknown) => {
       if ((timedOutAt !== undefined && !deferredStop) || reply || !isGenerationMessage(message))
         return;
+      firstMessageAt ??= performance.now();
       if (message.kind === "mf-dashboard.before-publish") {
         const { requestId } = message;
         if (verificationPending || publicationFinished || requestId !== lastPublicationDecision + 1)
@@ -280,6 +277,7 @@ function runGenerationProcess(
         progressReceivedAt = performance.now();
         progress = message;
       } else {
+        replyReceivedAt = performance.now();
         reply = message;
         if (publicationApproved && !publicationFinished) preventPublication();
         progress = { timings: message.timings };
@@ -290,6 +288,8 @@ function runGenerationProcess(
       if (timedOutAt === undefined || deferredStop) reject(error);
     });
     child.once("close", (code, signal) => {
+      if (replyReceivedAt !== undefined)
+        workerExitMs = Math.round(performance.now() - replyReceivedAt);
       clean();
       if (timedOutAt !== undefined && !deferredStop) return;
       if (reply && "error" in reply) {
@@ -326,12 +326,39 @@ function runGenerationProcess(
     )
     .finally(() => {
       if (!onTimings) return;
-      const { prepareMs, inputsMs, compileMs, zipMs } = progress.timings;
-      const timings = { prepareMs, inputsMs, compileMs, zipMs };
-      if (progress.activePhase) {
-        timings[progress.activePhase] += Math.round(
-          (timedOutAt ?? performance.now()) - progressReceivedAt,
+      const {
+        prepareMs,
+        inputsMs,
+        compileMs,
+        zipMs,
+        inputCompilerMs,
+        inputHashMs,
+        inputRuntimeMs,
+        stagedCleanupMs,
+      } = progress.timings;
+      const timings: GenerationProcessTimings = {
+        prepareMs,
+        inputsMs,
+        compileMs,
+        zipMs,
+        ...(isDuration(inputCompilerMs) && { inputCompilerMs }),
+        ...(isDuration(inputHashMs) && { inputHashMs }),
+        ...(isDuration(inputRuntimeMs) && { inputRuntimeMs }),
+        ...(isDuration(stagedCleanupMs) && { stagedCleanupMs }),
+        workerStartupMs:
+          firstMessageAt === undefined ? undefined : Math.round(firstMessageAt - startedAt),
+        workerExitMs,
+        outputCleanupMs:
+          cleanupStartedAt === undefined
+            ? undefined
+            : Math.round(performance.now() - cleanupStartedAt),
+      };
+      const { activePhase } = progress;
+      if (activePhase) {
+        const elapsed = Math.round(
+          (timedOutAt ?? cleanupStartedAt ?? performance.now()) - progressReceivedAt,
         );
+        timings[activePhase] = (timings[activePhase] ?? 0) + elapsed;
       }
       onTimings(timings);
     });

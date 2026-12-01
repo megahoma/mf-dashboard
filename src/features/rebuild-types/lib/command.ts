@@ -5,7 +5,7 @@ import { LocatedError } from "../../../shared/models/source-problem.ts";
 import { REBUILD_TIMEOUT_MS } from "../config/command.ts";
 import { compilerProblems, COMPILER_OUTPUT_LIMIT } from "./compiler-problems.mts";
 
-export function rebuildCommandLine(app: LocalApp, template: string): string {
+function rebuildCommandLine(app: LocalApp, template: string): string {
   return fillTemplate(template, {
     folder: app.folder,
     name: app.name,

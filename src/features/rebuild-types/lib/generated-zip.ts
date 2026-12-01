@@ -85,7 +85,7 @@ function tryBackupLink(file: string, backup: string): boolean {
   }
 }
 
-export function apiTypesRevision(file: string): string | null | undefined {
+function apiTypesRevision(file: string): string | null | undefined {
   const stat = apiFileStat(file);
   return stat ? fileRevision(stat) : stat;
 }
@@ -186,9 +186,9 @@ function linkedApiSnapshot(
   }
 }
 
-export async function readApiTypesHash(file: string, before?: string | null) {
+async function readApiTypesHash(file: string) {
   const revision = apiTypesRevision(file);
-  if (!revision || revision === before) return;
+  if (!revision) return;
   const bytes = await readFile(file).catch(() => undefined);
   if (bytes && apiTypesRevision(file) === revision) return sha256(bytes);
 }
@@ -380,7 +380,7 @@ export function stageTypesOutput(
             throw cause;
           }
         }
-        return { zipPath, zipHash, apiHash, publish };
+        return { zipPath, zipHash, publish };
         async function publish(verifyInputs: () => Promise<void>): Promise<LocalGeneratedZip> {
           await publication?.request();
           const checkApi = () => measure("zipMs", async () => verifyOriginalApi());

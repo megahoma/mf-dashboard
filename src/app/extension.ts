@@ -66,6 +66,7 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   log.event("info", "extension.activated", {
     version: context.extension.packageJSON.version as string,
+    build: "mf-types-legacy-cache",
     mode: context.extensionMode,
     workspaces: vscode.workspace.workspaceFolders?.length ?? 0,
   });

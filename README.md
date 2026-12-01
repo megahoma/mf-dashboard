@@ -48,20 +48,9 @@ Set `mf-dashboard.types.buildConcurrency` above `1` to build independent microfr
 
 Set `mf-dashboard.types.useBuildCache` to `false` to regenerate types for every selected app that exposes them. Turning the setting back on reuses up-to-date ZIPs, including those produced while it was off. Rebuilding an individual app explicitly regenerates its ZIP and can reuse its dependencies.
 
-For custom commands, compilers or transformers, declare the extra inputs under `mf-dashboard.types.cacheInputs`. Use the app key from `mf-dashboard.apps`. Compile-time transformers disable ZIP caching with `tsc`. With `tspc`, ZIP caching requires a transformer configuration the extension can verify.
+The **MF Dashboard** output channel logs per-app timings under `types.rebuild.all.app`. Compiler discovery, input hashing and transformer checks are included in `inputsMs`. The process time includes worker startup and exit, cleanup and verification before publication. For elapsed app time, count that verification once, within generation. The `types.rebuild.local-dependency.profile` event shows how much of a dependency's elapsed time went to reading the ZIP, checking the installed tree, checking the archive and writing types.
 
-```json
-{
-  "mf-dashboard.types.cacheInputs": {
-    "catalog": {
-      "files": ["scripts/emit-types.cjs", "../package-lock.json", "../vendor/remote-types.zip"],
-      "env": ["TYPES_PROFILE"]
-    }
-  }
-}
-```
-
-List individual files using paths relative to the app directory or absolute paths. Include any compiler, transformer, script, and local archive files that can affect the ZIP. Enable this only for builds with known inputs and no required side effects beyond producing the ZIP. Leave it unset for builds that retrieve changing, undeclared network data. The `types.rebuild.all.app` log includes `cacheReason` and lists dependency aliases in `changedDependencies` when their installed types changed.
+ZIP reuse is available for the built-in generator with plain `tsc`. It checks the compiler inputs and the ZIP using the same cache key as version `0.2.0`. Custom build commands and `tspc` run on every build. The SDK can still use its own incremental compilation.
 
 ## Detection
 
@@ -133,7 +122,6 @@ All settings use the `mf-dashboard.*` namespace.
 | `mf-dashboard.probeIntervalMs`        | `5000`        | Delay between background checks in milliseconds (minimum `1000`). Set to `0` to check statuses only with **Refresh** or **Check @mf-types**.                                                                                 |
 | `mf-dashboard.types.buildConcurrency` | `1`           | Maximum simultaneous @mf-types builds per window.                                                                                                                                                                            |
 | `mf-dashboard.types.useBuildCache`    | `true`        | Reuse up-to-date ZIPs when building @mf-types.                                                                                                                                                                               |
-| `mf-dashboard.types.cacheInputs`      | `{}`          | Explicit extra cache input files and environment variables by app key.                                                                                                                                                       |
 | `mf-dashboard.types.autoCheck`        | `false`       | Set to `true` to check types automatically. By default, ports and manifests update in the background and types are checked on **Refresh** or **Check @mf-types**.                                                            |
 | `mf-dashboard.typesSettleMs`          | `15000`       | Grace period in milliseconds after a source edit before stale types are reported. Set `0` to report immediately.                                                                                                             |
 | `mf-dashboard.terminal.reveal`        | `true`        | Show the terminal when starting an app. With `false`, the script still runs.                                                                                                                                                 |

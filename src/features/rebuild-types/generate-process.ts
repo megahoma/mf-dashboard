@@ -59,6 +59,7 @@ function finishPublication(error?: string, keepRecovery?: boolean): Promise<void
 async function generate(input: GenerationRequest & { captureDirectory?: string }) {
   process.setSourceMapsEnabled(true);
   const timings = emptyGenerationPhaseTimings();
+  const progressPhases = Object.keys(timings);
   const progress = (activePhase?: keyof typeof timings) => {
     process.send!(
       {
@@ -71,12 +72,13 @@ async function generate(input: GenerationRequest & { captureDirectory?: string }
   };
   const measure: MeasureGenerationPhase = async (phase, work) => {
     const startedAt = performance.now();
-    progress(phase);
+    const reportsProgress = progressPhases.includes(phase);
+    if (reportsProgress) progress(phase);
     try {
       return await work();
     } finally {
-      timings[phase] += Math.round(performance.now() - startedAt);
-      progress();
+      timings[phase] = (timings[phase] ?? 0) + Math.round(performance.now() - startedAt);
+      if (reportsProgress) progress();
     }
   };
   let reply: GenerationReply;

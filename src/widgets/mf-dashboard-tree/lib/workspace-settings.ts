@@ -3,7 +3,6 @@ import * as vscode from "vscode";
 import { extraManifestSettingsFile } from "../../../entities/status/index.ts";
 import { readConfiguredApps, WORKSPACE_DEFAULTS } from "../../../features/init-settings/index.ts";
 import { logDuration } from "../../../shared/lib/logging.ts";
-import { isRecord } from "../../../shared/lib/record.ts";
 import { dashboardConfiguration } from "../../../shared/lib/workspace.ts";
 import type { LogContext } from "../../../shared/models/logging.ts";
 import type { AppSetting, WorkspaceRoot, WorkspaceSettings } from "../models/session-types.ts";
@@ -60,12 +59,6 @@ export function readWorkspaceSettings(): WorkspaceSettings {
       config.get<string>("commands.refetchTypes") ??
       WORKSPACE_DEFAULTS["mf-dashboard.commands.refetchTypes"],
   };
-}
-
-export function readTypesCacheInputs(): Readonly<Record<string, unknown>> | undefined {
-  const value = dashboardConfiguration().get<unknown>("types.cacheInputs");
-  if (isRecord(value) && Object.keys(value).length)
-    return JSON.parse(JSON.stringify(value)) as Readonly<Record<string, unknown>>;
 }
 
 function finiteNumber(value: unknown, fallback: number): number {

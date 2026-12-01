@@ -36,6 +36,13 @@ export type InstallTypesResult = {
   filesFingerprint: string;
 };
 
+export type LocalTypesInstallTimings = {
+  zipReadMs?: number;
+  installedTreeMs?: number;
+  archiveCheckMs?: number;
+  archiveWriteMs?: number;
+};
+
 export type ComparisonArchive = {
   fileCount: number;
   contentHash: string;

@@ -1,5 +1,4 @@
 import { lstatSync } from "node:fs";
-import path from "node:path";
 import { resolveTypesPath } from "../../../entities/federated-types/index.ts";
 import { assertTreeInside } from "../../../entities/federated-types/lib/types-tree.ts";
 import { configFileStamp } from "../../../shared/lib/config-files-stamp.ts";
@@ -11,8 +10,9 @@ import type {
   MeasureGenerationPhase,
   PublicationGate,
 } from "../models/generate.ts";
-import { declaredCompilerInputs, rebuildLocalArchive } from "./build-cache.ts";
-import { listCompilerInputs } from "./compiler-inputs.ts";
+import type { CompilerOutput } from "../models/compiler-inputs.ts";
+import { listCacheInputs, rebuildLocalArchive } from "./build-cache.ts";
+import { prepareCompilerOutput } from "./compiler-inputs.ts";
 import { stageTypesOutput } from "./generated-zip.ts";
 import { rebuildConfigFingerprint } from "./inputs-fingerprint.ts";
 import { prepareGeneration } from "./load-project.ts";
@@ -37,15 +37,19 @@ export async function generateTypesOnDisk(
   );
   const local = "workspaceFingerprint" in input;
   let staged: ReturnType<typeof stageTypesOutput>;
-  try {
-    const automatic = await measure("inputsMs", () =>
-      listCompilerInputs(
+  let output: CompilerOutput | undefined;
+  const verifyCompilerInputs = async () => {
+    if (output?.verifyResolution) await measure("inputsMs", output.verifyResolution);
+    if (output?.verifyContents) await measure("inputsMs", output.verifyContents);
+  };
+  const generateWithChecks = async () => {
+    output = await measure("inputsMs", () =>
+      prepareCompilerOutput(
         mfRequire,
         remote,
         input.appDir,
         compilerCwd,
-        local && input.declaredCacheInputs !== undefined,
-        !local,
+        local,
         (readAssets) =>
           (staged =
             remote &&
@@ -58,99 +62,62 @@ export async function generateTypesOnDisk(
               registry,
               publication,
             )),
+        measure,
       ),
     );
-    const { verifyResolution, verifyContents } = automatic.inputs ?? automatic.output ?? {};
-    if (staged && !verifyResolution)
+    if (staged && !output?.verifyResolution)
       throw new Error("Could not verify compiler inputs for type publication");
-    const verifyCompilerInputs = async () => {
-      if (verifyResolution) await measure("inputsMs", verifyResolution);
-      if (verifyContents) await measure("inputsMs", verifyContents);
-    };
-    if (!local) {
-      const generated = await generate(measure, automatic.output, staged);
-      const { publish } = generated;
-      const zip = publish ? await publish(verifyCompilerInputs) : generated;
-      return {
-        archive: {
-          ...zip,
-          inputsFingerprint: null,
-          current: false,
-        },
-        port,
-      };
-    }
-    const { inputs, reason } = declaredCompilerInputs(
-      input.appDir,
-      [
-        remote?.compilerInstance ?? "tsc",
-        path.resolve(input.appDir, compilerCwd ?? remote?.context ?? input.appDir),
-        process.execPath,
-        process.version,
-      ],
-      input.declaredCacheInputs,
-      automatic,
-    );
-    let apiPath: string | null | undefined;
-    if (inputs && remote?.generateAPITypes) {
-      apiPath = null;
+    if (local && input.parallel) {
       try {
-        const { retrieveTypesAssetsInfo } = mfRequire("@module-federation/dts-plugin/core") as {
-          retrieveTypesAssetsInfo(options: typeof remote): {
-            zipTypesPath: string;
-            apiTypesPath: string;
-          };
-        };
-        const assets = retrieveTypesAssetsInfo(remote);
-        if (
-          assets.zipTypesPath === zipPath &&
-          assets.apiTypesPath === zipPath.replace(/\.zip$/, ".d.ts")
-        )
-          apiPath = assets.apiTypesPath;
-      } catch {
-        // Without SDK-verified output paths, the API declaration cannot be used as cache evidence.
+        if (remote?.afterGenerate) throw new Error("afterGenerate needs exclusive access");
+        if (!output?.writePaths) throw new Error("Compiler write paths unavailable");
+        const { paths, declarationTrees } = await output.writePaths();
+        for (const file of [zipPath, ...paths]) {
+          const resolved = resolveTypesPath(input.appDir, file);
+          const stat = lstatSync(resolved, { throwIfNoEntry: false });
+          if (stat?.isFile() && stat.nlink > 1) throw new Error("Shared output file");
+        }
+        const roots = [
+          ...new Set(declarationTrees.map((dir) => resolveTypesPath(input.appDir, dir))),
+        ];
+        for (const root of roots) {
+          if (roots.some((parent) => parent !== root && pathIsInside(parent, root))) continue;
+          if (lstatSync(root, { throwIfNoEntry: false }))
+            assertTreeInside(root, { rejectHardLinks: true });
+        }
+      } catch (cause) {
+        throw new DiagnosticError(
+          "Type generation needs exclusive access",
+          { stage: "generation", reason: "parallel-output" },
+          { cause },
+        );
       }
     }
+    return generate(measure, output, staged);
+  };
+  try {
+    if (!local) {
+      const generated = await generateWithChecks();
+      const zip = generated.publish ? await generated.publish(verifyCompilerInputs) : generated;
+      return { archive: { ...zip, inputsFingerprint: null, current: false }, port };
+    }
+    const inputs = await measure("inputsMs", () =>
+      listCacheInputs(mfRequire, remote, input.appDir, compilerCwd, measure),
+    );
+    const reason =
+      remote?.extractRemoteTypes || remote?.extractThirdParty ? "extraction-unverified" : undefined;
     const archive = await rebuildLocalArchive(
       input,
       zipPath,
-      inputs ?? (staged ? automatic.inputs : undefined) ?? null,
-      async () => {
-        if (input.parallel) {
-          try {
-            if (remote?.afterGenerate) throw new Error("afterGenerate needs exclusive access");
-            if (!inputs?.writePaths) throw new Error("Compiler write paths unavailable");
-            const { paths, declarationTrees } = await inputs.writePaths();
-            for (const file of [zipPath, ...paths]) {
-              const resolved = resolveTypesPath(input.appDir, file);
-              const stat = lstatSync(resolved, { throwIfNoEntry: false });
-              if (stat?.isFile() && stat.nlink > 1) throw new Error("Shared output file");
-            }
-            const roots = [
-              ...new Set(declarationTrees.map((dir) => resolveTypesPath(input.appDir, dir))),
-            ];
-            for (const root of roots) {
-              if (roots.some((parent) => parent !== root && pathIsInside(parent, root))) continue;
-              if (lstatSync(root, { throwIfNoEntry: false }))
-                assertTreeInside(root, { rejectHardLinks: true });
-            }
-          } catch (cause) {
-            throw new DiagnosticError(
-              "Type generation needs exclusive access",
-              { stage: "generation", reason: "parallel-output" },
-              { cause },
-            );
-          }
-        }
-        return generate(measure, inputs ?? automatic.inputs ?? automatic.output, staged);
-      },
+      inputs,
+      generateWithChecks,
       measure,
       reason,
       verifyCompilerInputs,
-      apiPath,
     );
     return { archive, port };
   } finally {
-    staged?.dispose();
+    const stage = staged;
+    if (stage) await measure("stagedCleanupMs", async () => stage.dispose());
   }
 }

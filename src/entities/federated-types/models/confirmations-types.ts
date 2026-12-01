@@ -18,8 +18,6 @@ export type GenerationConfirmation = {
   local?: {
     zipPath: string;
     inputsFingerprint: string;
-    apiHash?: string;
-    retainedTypesFingerprint?: string;
     dependencyTypes?: Record<string, string>;
   };
   builtAt?: number;
