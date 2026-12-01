@@ -152,6 +152,7 @@ export async function generateTypesOnDisk(
     );
     return { archive, port };
   } finally {
-    staged?.dispose();
+    const stage = staged;
+    if (stage) await measure("stagedCleanupMs", async () => stage.dispose());
   }
 }

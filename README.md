@@ -48,6 +48,8 @@ Set `mf-dashboard.types.buildConcurrency` above `1` to build independent microfr
 
 Set `mf-dashboard.types.useBuildCache` to `false` to regenerate types for every selected app that exposes them. Turning the setting back on reuses up-to-date ZIPs, including those produced while it was off. Rebuilding an individual app explicitly regenerates its ZIP and can reuse its dependencies.
 
+The **MF Dashboard** output channel logs per-app timings under `types.rebuild.all.app`. Compiler discovery, input hashing and transformer checks are included in `inputsMs`. The process time includes worker startup and exit, cleanup and verification before publication. For elapsed app time, count that verification once, within generation. The `types.rebuild.local-dependency.profile` event shows how much of a dependency's elapsed time went to reading the ZIP, checking the installed tree, checking the archive and writing types.
+
 For custom commands, compilers or transformers, declare the extra inputs under `mf-dashboard.types.cacheInputs`. Use the app key from `mf-dashboard.apps`. Compile-time transformers disable ZIP caching with `tsc`. With `tspc`, ZIP caching requires a transformer configuration the extension can verify.
 
 ```json
