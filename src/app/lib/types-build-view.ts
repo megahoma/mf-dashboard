@@ -30,6 +30,23 @@ const archiveDateTime = new Intl.DateTimeFormat(undefined, {
   timeStyle: "medium",
   hourCycle: "h23",
 });
+const secondsFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+const buildTimeLines = [
+  ["prepareMs", "Preparation · {0}"],
+  ["dependencyTypesMs", "Dependency types · {0}"],
+  ["inputsMs", "Build input check · {0}"],
+  ["compileMs", "Type generation · {0}"],
+  ["zipMs", "ZIP processing · {0}"],
+  ["verifyMs", "Result verification · {0}"],
+  ["totalMs", "Total build time · {0}"],
+] as const;
+
+function formatBuildDuration(ms: number, t: Translate): string {
+  if (ms < 1000) return t("{0} ms", ms);
+  if (ms < 60_000) return t("{0} s", secondsFormat.format(ms / 1000));
+  const seconds = Math.round(ms / 1000);
+  return t("{0} min {1} s", Math.floor(seconds / 60), seconds % 60);
+}
 
 const cacheExplanations = {
   "cache-hit": "Build inputs and the cached ZIP match the previous build.",
@@ -354,6 +371,16 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
         item.description = `${description} · ${format.format(builtAt)}`;
         tooltip.push(this.t("Archive built at {0}", archiveDateTime.format(builtAt)));
       } else if (!result) tooltip.push(this.t(planned?.tooltip ?? "No types to update"));
+      const timings = result?.timings;
+      if (timings) {
+        const lines = buildTimeLines.flatMap(([phase, label]) => {
+          const ms = timings[phase];
+          return ms !== undefined && Number.isFinite(ms) && ms > 0
+            ? [this.t(label, formatBuildDuration(ms, this.t))]
+            : [];
+        });
+        if (lines.length) tooltip.push("", this.t("Build timings"), ...lines);
+      }
       item.tooltip = tooltip.join("\n") || undefined;
       item.accessibilityInformation = {
         label: [label, item.description, item.tooltip].filter(Boolean).join(", "),

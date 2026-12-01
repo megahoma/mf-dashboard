@@ -3,6 +3,7 @@ import type { LocalApp } from "../../../entities/microfrontend/index.ts";
 import type { LogContext } from "../../../shared/models/logging.ts";
 import type { SourceProblem } from "../../../shared/models/source-problem.ts";
 import type { CacheReason } from "./compiler-inputs.ts";
+import type { GenerationPhaseTimings } from "./generate.ts";
 
 export type RebuildAllContext = {
   apps: readonly LocalApp[];
@@ -38,6 +39,12 @@ type RebuildIssue = {
   problems?: readonly SourceProblem[];
 };
 
+export type RebuildAppTimings = Partial<GenerationPhaseTimings> & {
+  totalMs: number;
+  dependencyTypesMs: number;
+  verifyMs: number;
+};
+
 export type RebuildAppStatus = {
   app: string;
   settingsKey?: string;
@@ -57,6 +64,7 @@ export type RebuildAppStatus = {
   installed?: readonly string[];
   builtAt?: number;
   cacheReason?: CacheReason;
+  timings?: RebuildAppTimings;
 };
 
 export type RebuildAllReport = {

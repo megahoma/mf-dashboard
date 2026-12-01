@@ -40,10 +40,23 @@ test("cached archives and unchanged installed types have distinct labels", async
       apps: [
         { app: "catalog", status: "current" },
         { app: "legacy", status: "cached" },
-        { app: "shared", status: "cached", builtAt, cacheReason: "cache-hit" },
+        {
+          app: "shared",
+          status: "cached",
+          builtAt,
+          cacheReason: "cache-hit",
+          timings: {
+            inputsMs: 250,
+            compileMs: 0,
+            zipMs: 10,
+            dependencyTypesMs: 0,
+            verifyMs: 0,
+            totalMs: 1000,
+          },
+        },
       ],
     },
-    (message, value) => message.replace("{0}", String(value)),
+    (message, ...values) => message.replace(/\{(\d+)\}/g, (_match, i) => String(values[i])),
   );
   t.after(() => view.dispose());
   view.setWorkspace(
@@ -61,7 +74,15 @@ test("cached archives and unchanged installed types have distinct labels", async
   assert.equal(legacy.description, "Reused from cache");
   assert.equal(legacy.tooltip, undefined);
   assert.equal(shared.description, `Reused from cache · ${shortTime}`);
-  const cachedTooltip = `Build inputs and the cached ZIP match the previous build.\nArchive built at ${fullDate}`;
+  const cachedTooltip = [
+    "Build inputs and the cached ZIP match the previous build.",
+    `Archive built at ${fullDate}`,
+    "",
+    "Build timings",
+    "Build input check · 250 ms",
+    "ZIP processing · 10 ms",
+    "Total build time · 1 s",
+  ].join("\n");
   assert.equal(shared.tooltip, cachedTooltip);
   const sharedRow = view.getChildren()[2];
   now = builtAt + day;
@@ -79,11 +100,27 @@ test("cached archives and unchanged installed types have distinct labels", async
     JSON.stringify(report.mock.calls[0]?.arguments[0]).includes(`Archive built at ${fullDate}`),
   );
   now = builtAt;
-  view.update([{ app: "shared", status: "rebuilt", builtAt, cacheReason: "inputs-changed" }]);
+  view.update([
+    {
+      app: "shared",
+      status: "rebuilt",
+      builtAt,
+      cacheReason: "inputs-changed",
+      timings: { compileMs: 61_000, verifyMs: 300, dependencyTypesMs: 0, totalMs: 62_000 },
+    },
+  ]);
   assert.equal(view.getTreeItem(sharedRow).description, `Rebuilt · ${shortTime}`);
   assert.equal(
     view.getTreeItem(sharedRow).tooltip,
-    `Build inputs changed.\nArchive built at ${fullDate}`,
+    [
+      "Build inputs changed.",
+      `Archive built at ${fullDate}`,
+      "",
+      "Build timings",
+      "Type generation · 1 min 1 s",
+      "Result verification · 300 ms",
+      "Total build time · 1 min 2 s",
+    ].join("\n"),
   );
 });
 

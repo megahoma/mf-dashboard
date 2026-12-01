@@ -25,10 +25,13 @@ import {
   type RebuildAppStatus,
 } from "../models/all.ts";
 import type { CacheBypass, CacheReason } from "../models/compiler-inputs.ts";
-import type {
-  GenerationTimings,
-  LocalGeneratedZip,
-  LocalGenerationInput,
+import {
+  emptyGenerationPhaseTimings,
+  type GenerationPhaseTimings,
+  type GenerationTimings,
+  type LocalGeneratedZip,
+  type LocalGenerationInput,
+  type MeasureGenerationPhase,
 } from "../models/generate.ts";
 import { declaredCompilerInputs, rebuildLocalArchive } from "./build-cache.ts";
 import { rebuildCommandLine, runRebuildCommand } from "./command.ts";
@@ -160,21 +163,6 @@ export async function rebuildAllTypes(
     const total = planned.size;
     const installedAliases = retry?.installedAliases ?? [];
     if (!retry) context.progress?.(app.name, index, total);
-    const status = (
-      state: RebuildAppStatus["status"],
-      details?: Pick<RebuildAppStatus, "reason" | "problems" | "builtAt" | "cacheReason">,
-    ) => {
-      if (!context.status) return;
-      context.status([
-        {
-          ...details,
-          app: app.name,
-          settingsKey: app.settingsKey,
-          status: state,
-          installed: [...installedAliases],
-        },
-      ]);
-    };
     const appStarted = Date.now();
     const phases = {
       installLocalMs: 0,
@@ -185,8 +173,38 @@ export async function rebuildAllTypes(
     };
     let outcome: RebuildAppStatus["status"] | undefined = "failed";
     let generationTimings: GenerationTimings | undefined;
+    let commandTimings: GenerationPhaseTimings | undefined;
     let cacheReason: CacheReason | undefined;
     let changedDependencies: string | undefined;
+    const status = (
+      state: RebuildAppStatus["status"],
+      details?: Pick<RebuildAppStatus, "reason" | "problems" | "builtAt" | "cacheReason">,
+    ) => {
+      if (!context.status) return;
+      const generation = generationTimings ?? commandTimings;
+      context.status([
+        {
+          ...details,
+          app: app.name,
+          settingsKey: app.settingsKey,
+          status: state,
+          installed: [...installedAliases],
+          ...(state !== "queued" &&
+            state !== "running" &&
+            state !== "skipped" && {
+              timings: {
+                totalMs: Date.now() - appStarted,
+                prepareMs: phases.prepareMs + (generation?.prepareMs ?? 0),
+                dependencyTypesMs: phases.installLocalMs + phases.installRemoteMs,
+                inputsMs: generation?.inputsMs,
+                compileMs: generation?.compileMs,
+                zipMs: generation?.zipMs,
+                verifyMs: phases.verifyMs,
+              },
+            }),
+        },
+      ]);
+    };
     const recordApp = () => {
       log.event("info", "types.rebuild.all.app", {
         app: app.name,
@@ -429,6 +447,9 @@ export async function rebuildAllTypes(
       const generateStarted = Date.now();
       try {
         if (customZipPath !== null) {
+          const timings = (commandTimings = emptyGenerationPhaseTimings());
+          const measure: MeasureGenerationPhase = (phase, work) =>
+            measured(work, (duration) => (timings[phase] += duration));
           const custom = declaredCompilerInputs(
             app.folder,
             [
@@ -447,11 +468,13 @@ export async function rebuildAllTypes(
             custom.inputs ?? null,
             async () => {
               const before = zipRevision(customZipPath);
-              await io.runRebuildCommand(app, command, log, undefined, signal);
+              await measure("compileMs", () =>
+                io.runRebuildCommand(app, command, log, undefined, signal),
+              );
               signal?.throwIfAborted();
-              return generatedZip(customZipPath, before, app.folder);
+              return measure("zipMs", () => generatedZip(customZipPath, before, app.folder));
             },
-            undefined,
+            measure,
             custom.reason,
           );
         } else {

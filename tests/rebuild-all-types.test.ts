@@ -2392,6 +2392,7 @@ fs.writeFileSync("dist/@mf-types.zip", Buffer.concat([Buffer.from([80, 75, 3, 4]
   }
   const messages: string[] = [];
   const log = createLogger({ enabled: () => true, write: (_level, line) => messages.push(line) });
+  const statuses = new Map<string, RebuildAppStatus>();
   const context = f.context(apps, {
     rebuildCommand: `"${process.execPath}" emit.cjs`,
     zipPathOverride: () => "dist/@mf-types.zip",
@@ -2399,6 +2400,9 @@ fs.writeFileSync("dist/@mf-types.zip", Buffer.concat([Buffer.from([80, 75, 3, 4]
       files: app === shared ? ["emit.cjs", "../compiler-version.txt"] : ["emit.cjs"],
       ...(app === shared && { env: [variable] }),
     }),
+    status(updates) {
+      for (const update of updates) statuses.set(update.app, update);
+    },
     log,
   });
   const io = { ...unused, runRebuildCommand, generateLocalFederatedTypes };
@@ -2410,8 +2414,11 @@ fs.writeFileSync("dist/@mf-types.zip", Buffer.concat([Buffer.from([80, 75, 3, 4]
     assert.deepEqual(report.current.sort(), cached.map(({ name }) => name).sort());
   }
   await expectBuild(apps);
+  assert.ok((statuses.get(shared.name)?.timings?.compileMs ?? 0) > 0);
   context.confirmations = createConfirmationStore(context.confirmations.snapshot());
   await expectBuild([], apps);
+  assert.equal(statuses.get(shared.name)?.timings?.compileMs, 0);
+  assert.equal(typeof statuses.get(shared.name)?.timings?.zipMs, "number");
   assert.ok(messages.some((line) => /app=cache-shared .*cacheReason=cache-hit/.test(line)));
   const builtAt = context.confirmations.generation(shared.name)?.builtAt;
   fs.writeFileSync(tool, "v2");
@@ -2494,11 +2501,17 @@ fs.mkdirSync("dist", { recursive: true });
 fs.writeFileSync("dist/@mf-types.zip", Buffer.concat([fs.readFileSync("../extracted.zip"), fs.readFileSync("node_modules/fixture-contract/index.d.ts")]));
 `,
   );
+  let timings: RebuildAppStatus["timings"];
   const context = f.context([app], {
     declaredCacheInputs: () => ({ files: ["../extracted.zip"] }),
+    status([status]) {
+      timings = status.timings;
+    },
   });
   assert.deepEqual((await rebuildAllTypes(context)).rebuilt, [app.name]);
+  assert.ok((timings?.inputsMs ?? 0) > 0);
   assert.deepEqual((await rebuildAllTypes(context)).current, [app.name]);
+  assert.equal(timings?.compileMs, 0);
   writePackageKind("module");
   assert.deepEqual((await rebuildAllTypes(context)).rebuilt, [app.name]);
   assert.deepEqual((await rebuildAllTypes(context)).current, [app.name]);
