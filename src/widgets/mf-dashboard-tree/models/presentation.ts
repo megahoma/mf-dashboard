@@ -18,6 +18,7 @@ export type DashboardNode = {
     label: string;
   };
   contextValue: string;
+  hasChildren?: boolean;
   children: DashboardNode[];
   linkId: string | null;
 };

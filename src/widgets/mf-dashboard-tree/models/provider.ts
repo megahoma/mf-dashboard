@@ -312,6 +312,7 @@ export class MfDashboardProvider
     if (!this.session.probeRunning) {
       this.publishProblems();
       const next = new Map<string, string>();
+      const visited = new Set<string>();
       const visit = (rows: DashboardNode[]) => {
         for (const row of rows) {
           const status = row.contextValue.split(" ")[0];
@@ -327,6 +328,8 @@ export class MfDashboardProvider
             });
           }
           next.set(key, status);
+          if (visited.has(row.name)) continue;
+          visited.add(row.name);
           visit(row.children);
         }
       };
@@ -1027,9 +1030,10 @@ export class MfDashboardProvider
 
   getTreeItem(element: DashboardNode): vscode.TreeItem {
     const row = element;
+    const hasChildren = row.hasChildren ?? row.children.length > 0;
     const item = new vscode.TreeItem(
       row.name,
-      row.children.length === 0
+      !hasChildren
         ? vscode.TreeItemCollapsibleState.None
         : row.linkId === null
           ? vscode.TreeItemCollapsibleState.Expanded
@@ -1055,31 +1059,44 @@ export class MfDashboardProvider
     return element.children;
   }
 
-  findRow(id: string): DashboardNode | undefined {
-    return this.findViewRow((row) => row.id === id);
+  findRow(id: string, parent = false): DashboardNode | undefined {
+    if (this.discovering) return;
+    const roots = this.viewNodes();
+    if (!id.startsWith("[")) return parent ? undefined : roots.find((row) => row.id === id);
+    let path: unknown;
+    try {
+      path = JSON.parse(id);
+    } catch {
+      return;
+    }
+    if (!Array.isArray(path) || path.length < 2) return;
+    let row = roots.find((root) => root.id === path[0]);
+    let ancestor: DashboardNode | undefined;
+    for (const linkId of path.slice(1)) {
+      ancestor = row;
+      row = ancestor?.children.find((child) => child.linkId === linkId);
+      if (!row) return;
+    }
+    if (row?.id === id) return parent ? ancestor : row;
   }
 
   findAppRow(name: string): DashboardNode | undefined {
-    if (!this.session.loaded.some((app) => app.name === name)) return;
-    return this.findViewRow(
-      (row) => row.name === name && (row.linkId !== null || row.id === `app:${name}`),
-    );
+    if (this.discovering || !this.session.loaded.some((app) => app.name === name)) return;
+    const pending = [...this.viewNodes()].reverse();
+    const visited = new Set<string>();
+    while (pending.length > 0) {
+      const row = pending.pop()!;
+      if (row.name === name && (row.linkId !== null || row.id === `app:${name}`)) return row;
+      if (visited.has(row.name)) continue;
+      visited.add(row.name);
+      const children = row.children;
+      for (let index = children.length - 1; index >= 0; index--) pending.push(children[index]);
+    }
   }
 
   getParent(node: DashboardNode): DashboardNode | undefined {
     if (!node.linkId) return;
-    return this.findViewRow((row) => row.children.some((child) => child.id === node.id));
-  }
-
-  private findViewRow(matches: (row: DashboardNode) => boolean): DashboardNode | undefined {
-    if (this.discovering) return;
-    const pending = [...this.viewNodes()].reverse();
-    while (pending.length > 0) {
-      const row = pending.pop()!;
-      if (matches(row)) return row;
-      for (let index = row.children.length - 1; index >= 0; index--)
-        pending.push(row.children[index]);
-    }
+    return this.findRow(node.id, true);
   }
 
   typeDetails(

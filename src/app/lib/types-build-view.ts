@@ -10,7 +10,7 @@ export type TypesBuildSnapshot = {
 };
 
 type AppTarget = Pick<RebuildAppStatus, "app" | "settingsKey">;
-type AppRow = AppTarget & { id?: string; children?: AppRow[]; expandByDefault?: boolean };
+type AppRow = AppTarget & { id?: string; children?: () => AppRow[]; expandByDefault?: boolean };
 type Row = AppRow | { label: string; text?: string; problem?: SourceProblem };
 type Translate = (message: string, ...args: (string | number)[]) => string;
 
@@ -161,7 +161,7 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
   private roots: AppRow[] = [];
   private workspaceApps = new Map<string, LocalApp>();
   private tasksByApp = new Map<string, keyof typeof buildTasks>();
-  private readonly rowsByApp = new Map<string, AppRow[]>();
+  private rowsByApp = new Map<string, AppRow[]>();
   private running = false;
   private cancelled = false;
   private error: string | undefined;
@@ -224,34 +224,45 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
       names.add(name);
     }
     const byName = appsByName(loaded.filter((app) => !duplicates.has(app.name)));
-    this.rowsByApp.clear();
-    const expanded = new Set<string>();
-    const build = (app: LocalApp, parent?: string, alias?: string): AppRow => {
+    const rowsByApp = (this.rowsByApp = new Map<string, AppRow[]>());
+    const build = (
+      app: LocalApp,
+      path: readonly string[],
+      ancestors: readonly string[],
+    ): AppRow => {
       const key = app.settingsKey ?? app.name;
-      const children: AppRow[] = [];
-      if (structure === "tree" && !expanded.has(key)) {
-        expanded.add(key);
-        for (const remote of app.remotes) {
-          const child = byName.get(remote.name);
-          if (child) children.push(build(child, key, remote.alias));
-        }
-      }
-      const row = {
+      const dependencies =
+        structure === "tree" && !ancestors.includes(app.name)
+          ? app.remotes.flatMap(({ alias, name }) => {
+              const child = byName.get(name);
+              return child ? [{ alias, child }] : [];
+            })
+          : [];
+      const root = ancestors.length === 0;
+      const row: AppRow = {
         app: app.name,
         settingsKey: app.settingsKey,
-        children,
-        expandByDefault: parent === undefined && children.length > 0,
-        id:
-          parent === undefined
-            ? `types:${key}`
-            : `types-link:${JSON.stringify([parent, alias, key])}`,
+        expandByDefault: root && dependencies.length > 0,
+        id: root ? `types:${key}` : `types-link:${JSON.stringify(path)}`,
       };
-      const rows = this.rowsByApp.get(key) ?? [];
+      if (dependencies.length) {
+        let children: AppRow[] | undefined;
+        row.children = () => {
+          if (children) return children;
+          const nextAncestors = [...ancestors, app.name];
+          return (children = dependencies.map(({ alias, child }) =>
+            build(child, [...path, alias, child.settingsKey ?? child.name], nextAncestors),
+          ));
+        };
+      }
+      const rows = rowsByApp.get(key) ?? [];
       rows.push(row);
-      this.rowsByApp.set(key, rows);
+      rowsByApp.set(key, rows);
       return row;
     };
-    this.roots = rootApps(loaded, byName, structure).map((app) => build(app));
+    this.roots = rootApps(loaded, byName, structure).map((app) =>
+      build(app, [app.settingsKey ?? app.name], []),
+    );
     this.change.fire();
   }
 
@@ -294,18 +305,18 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
       const key = update.settingsKey ?? update.app;
       const previous = this.apps.get(key);
       if (update.problems?.length || previous?.problems?.length) changed = true;
-      const occurrences = this.rowsByApp.get(key);
+      const app = this.workspaceApps.get(key);
       if (
-        occurrences &&
-        this.matchesResult(occurrences[0].app, update) &&
-        (!previous || this.matchesResult(occurrences[0].app, previous))
+        app &&
+        this.matchesResult(app.name, update) &&
+        (!previous || this.matchesResult(app.name, previous))
       )
-        rows.push(...occurrences);
+        rows.push(...(this.rowsByApp.get(key) ?? []));
       else rootsChanged = true;
       this.apps.set(key, update);
     }
     if (changed) this.publishProblems();
-    this.change.fire(rootsChanged ? undefined : rows);
+    if (rootsChanged || rows.length) this.change.fire(rootsChanged ? undefined : rows);
   }
 
   finish(error?: string, cancelled = false): TypesBuildSnapshot {
@@ -355,7 +366,7 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
       ...(result?.installed ?? []).map((alias) => ({
         label: this.t("Installed @mf-types for {0}", alias),
       })),
-      ...(row.children ?? []),
+      ...(row.children?.() ?? []),
     ];
   }
 
@@ -370,10 +381,7 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
         label,
         row.expandByDefault
           ? vscode.TreeItemCollapsibleState.Expanded
-          : row.children?.length ||
-              result?.reason ||
-              result?.problems?.length ||
-              result?.installed?.length
+          : row.children || result?.reason || result?.problems?.length || result?.installed?.length
             ? vscode.TreeItemCollapsibleState.Collapsed
             : vscode.TreeItemCollapsibleState.None,
       );

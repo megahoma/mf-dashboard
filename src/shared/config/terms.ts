@@ -81,7 +81,7 @@ export const terms = {
   urlCopied: "URL copied",
   portInUrl: "URL port",
   link: "connection",
-  treeReference: "Reference: dependencies are shown at the first occurrence of this app.",
+  treeReference: "Dependency cycle: this app already appears in this branch.",
   externalManifest: "external manifest",
   types: "types",
   zip: "zip",
