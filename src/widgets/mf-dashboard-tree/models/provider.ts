@@ -7,6 +7,7 @@ import {
   disposeEvidenceWorker,
   resolveTypesPath,
   sourceIdentityForFileAsync,
+  type ConfirmationSnapshot,
   type ConfirmationStore,
   type InstalledEvidence,
   type LinkTypeObservation,
@@ -107,7 +108,9 @@ export class MfDashboardProvider
   private readonly knownAppsWorker = new KnownAppsWorker();
   private readonly termsOf: () => DashboardTerms;
   private readonly confirmations: ConfirmationStore;
-  private readonly persistConfirmations: () => void | PromiseLike<void>;
+  private readonly persistConfirmations: (
+    snapshot?: ConfirmationSnapshot,
+  ) => void | PromiseLike<void>;
   private readonly observation: DashboardTypeObservation;
   private readonly saveChecks = new Map<string, Promise<void>>();
   private readonly sourceSaves = new Map<LocalApp, Map<string, Promise<void>>>();
@@ -147,7 +150,7 @@ export class MfDashboardProvider
   constructor(
     termsOf: () => DashboardTerms,
     confirmations: ConfirmationStore = createConfirmationStore(),
-    persistConfirmations: () => void | PromiseLike<void> = () => {},
+    persistConfirmations: (snapshot?: ConfirmationSnapshot) => void | PromiseLike<void> = () => {},
     log: LogContext = noLog,
     graphOptions?: { structure(): DashboardStructure },
   ) {
@@ -402,6 +405,14 @@ export class MfDashboardProvider
         logDuration(log, "action.finished", started, { queueMs, totalMs: Date.now() - queued });
       }
     }, signal);
+  }
+
+  resetTypesBuildCache(): Promise<number> {
+    return this.enqueue("reset-types-build-cache", async (log) => {
+      const entries = await this.confirmations.resetBuildCache(this.persistConfirmations);
+      log.event("info", "types.rebuild.cache-reset", { entries });
+      return entries;
+    });
   }
 
   checkTypes(node?: DashboardNode): Promise<void> {

@@ -2301,7 +2301,7 @@ test("cancelling while waiting for an exclusive build keeps the first attempt ti
   });
 });
 
-test("disabling the build cache regenerates archives and records them for subsequent reuse", async (t) => {
+test("resetting or disabling the build cache regenerates archives for subsequent reuse", async (t) => {
   const initialBuild = Date.UTC(2025, 0, 5, 10, 0);
   const forcedBuild = Date.UTC(2025, 0, 6, 11, 0);
   let now = initialBuild;
@@ -2358,6 +2358,24 @@ test("disabling the build cache regenerates archives and records them for subseq
   assert.equal(statuses.get(first.name)?.cacheReason, "cache-hit");
   assert.equal(statuses.get(viewer.name)?.builtAt, undefined);
   assert.equal(statuses.get(viewer.name)?.cacheReason, undefined);
+  const beforeReset = resumed.confirmations.snapshot();
+  const zipPath = resumed.confirmations.generation(first.name)?.zipPath;
+  assert.ok(zipPath);
+  const zipBytes = fs.readFileSync(zipPath);
+  let saved: Parameters<typeof createConfirmationStore>[0];
+  assert.equal(
+    await resumed.confirmations.resetBuildCache((snapshot) => {
+      saved = snapshot;
+    }),
+    2,
+  );
+  assert.deepEqual(saved?.installs, beforeReset.installs);
+  assert.deepEqual(fs.readFileSync(zipPath), zipBytes);
+  const reset = { ...resumed, confirmations: createConfirmationStore(saved) };
+  assert.deepEqual((await rebuildAllTypes(reset, io)).rebuilt.sort(), generators);
+  assert.equal(statuses.get(first.name)?.cacheReason, "no-confirmation");
+  assert.deepEqual((await rebuildAllTypes(reset, io)).current.sort(), generators);
+  assert.equal(statuses.get(first.name)?.cacheReason, "cache-hit");
   const uncached = await rebuildAllTypes({ ...resumed, useBuildCache: false }, io);
   assert.deepEqual(uncached.rebuilt.sort(), generators);
   assert.deepEqual(uncached.current, []);
