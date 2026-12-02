@@ -69,7 +69,8 @@ function canSkip(
   byName: ReadonlyMap<string, ChainNode>,
   actions: ReadonlyMap<string, PlannedStep["action"]>,
 ): boolean {
-  if (!node.zipReachable || node.sourceFreshness !== "fresh") return false;
+  if (!node.zipReachable || node.sourceFreshness !== "fresh" || node.tsconfigConfirmed === false)
+    return false;
   for (const depName of node.dependencies) {
     if (actions.get(depName) !== "skip") return false;
     const dep = byName.get(depName);
@@ -81,10 +82,17 @@ function canSkip(
 function dependencyUnchanged(node: ChainNode, dep: ChainNode): boolean {
   const hashes = node.builtDependencyHashes;
   if (hashes && dep.zipHash && Object.prototype.hasOwnProperty.call(hashes, dep.name)) {
-    return hashes[dep.name] === dep.zipHash;
+    return matchesDependencyZip(dep, hashes[dep.name]);
   }
   if (node.zipMtime == null || dep.zipMtime == null) return false;
   return dep.zipMtime <= node.zipMtime;
+}
+
+export function matchesDependencyZip(dependency: ChainNode, hash: string): boolean {
+  return (
+    dependency.zipHash === hash ||
+    (dependency.equivalentZipHash !== undefined && dependency.equivalentZipHash === hash)
+  );
 }
 
 function sortedDeps(node: ChainNode): string[] {

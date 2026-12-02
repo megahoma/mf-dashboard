@@ -316,15 +316,17 @@ export async function publishedArchiveMatchesLocal(
   local: { zipPath: string; zipHash: string },
   published: { url: string; expectedZipHash: string },
   log: LogContext,
+  signal?: AbortSignal,
 ): Promise<boolean> {
-  const bytes = await readFile(local.zipPath);
+  const bytes = await readFile(local.zipPath, { signal });
   if (sha256(bytes) !== local.zipHash) throw new Error("Local ZIP changed since generation");
   const generated = await runEvidenceTask<ComparisonArchive>(
     { kind: "archive-comparison", bytes },
     log,
+    signal,
   );
   const { archive } = await readComparisonArchive(
-    { ...published, timeoutMs: HTTP_CHECK_TIMEOUT_MS },
+    { ...published, timeoutMs: HTTP_CHECK_TIMEOUT_MS, signal },
     log,
   );
   return generated.contentHash === archive.contentHash;

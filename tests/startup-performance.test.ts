@@ -436,7 +436,11 @@ for (const stopWhen of ["during", "after"]) {
     const { book } = session;
     const oldHash = sha256(fs.readFileSync(path.join(root, "shared", "types.zip")));
     for (const app of session.loaded) {
-      const { fingerprint } = await sourceIdentityAsync(app.folder, app.tsconfig, app.typesFolder);
+      const { fingerprint, tsconfigFingerprint } = await sourceIdentityAsync(
+        app.folder,
+        app.tsconfig,
+        app.typesFolder,
+      );
       const zipHash = sha256(fs.readFileSync(path.join(app.folder, "types.zip")));
       const zipUrl = `http://127.0.0.1:${app.port}/types.zip`;
       const probe = {
@@ -456,6 +460,9 @@ for (const stopWhen of ["during", "after"]) {
         fingerprint,
         zipHash,
         app.name === "storefront" ? { shared: oldHash } : {},
+        undefined,
+        undefined,
+        { tsconfigFingerprint },
       );
     }
     const sharedId = appProbeId("shared");
@@ -469,7 +476,7 @@ for (const stopWhen of ["during", "after"]) {
       url: remote.url,
     };
     putLinkResult(book, { ...sharedProbe, link });
-    dashboard["publishedZipHashes"].set("shared", oldHash);
+    dashboard["publishedZipHashes"].set("shared", { zipHash: oldHash, previousProbe: sharedProbe });
 
     const readBuildOrder = () =>
       fs.existsSync(buildLog) ? fs.readFileSync(buildLog, "utf8").trim() : "";
@@ -477,7 +484,7 @@ for (const stopWhen of ["during", "after"]) {
       stub.registeredCommands.get(`mf-dashboard.${command}`)!(...args);
     const storefrontRow = dashboard.getChildren().find(({ name }) => name === "storefront");
     assert.ok(storefrontRow);
-    // With the old generation confirmations and probes, the legacy command skips both apps.
+    // Both apps have matching confirmations before the ZIP changes.
     await run("rebuildTypes", storefrontRow);
     assert.equal(readBuildOrder(), "");
 

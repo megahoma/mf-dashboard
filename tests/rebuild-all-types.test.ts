@@ -2332,12 +2332,20 @@ test("disabling the build cache regenerates archives and records them for subseq
   assert.equal(statuses.get(viewer.name)?.status, "installed");
   assert.equal(statuses.get(first.name)?.builtAt, initialBuild);
   assert.equal(statuses.get(first.name)?.cacheReason, "no-confirmation");
+  const legacy = f.confirmations.snapshot();
+  const tsconfigFingerprint = f.confirmations.generation(first.name)?.tsconfigFingerprint;
+  assert.equal(typeof tsconfigFingerprint, "string");
+  for (const record of legacy.generations) delete record.tsconfigFingerprint;
   const resumed = {
     ...context,
-    confirmations: createConfirmationStore(f.confirmations.snapshot()),
+    confirmations: createConfirmationStore(legacy),
   };
   now = forcedBuild;
   assert.deepEqual((await rebuildAllTypes(resumed, io)).current.sort(), generators);
+  assert.equal(
+    resumed.confirmations.generation(first.name)?.tsconfigFingerprint,
+    tsconfigFingerprint,
+  );
   assert.deepEqual(
     new Map([...statuses].map(([app, { status }]) => [app, status])),
     new Map([

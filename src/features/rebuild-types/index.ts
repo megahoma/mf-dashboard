@@ -13,6 +13,7 @@ export {
   createPublishedZipComparison,
 } from "./lib/evidence.ts";
 export { rebuildTypes } from "./lib/workflow.ts";
+export type { PublishedZip } from "./models/workflow.ts";
 export type { RebuildAllReport, RebuildAppStatus } from "./models/all.ts";
 export { createRebuildAllReport } from "./models/all.ts";
 export type { ProducerSnapshot } from "./models/evidence.ts";

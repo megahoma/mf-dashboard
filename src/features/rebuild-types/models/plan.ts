@@ -7,7 +7,9 @@ export type ChainNode = {
   sourceSavedAt: number | null;
   zipReachable: boolean;
   sourceFreshness: "fresh" | "stale" | "unknown";
+  tsconfigConfirmed?: boolean;
   zipHash?: string | null;
+  equivalentZipHash?: string;
   builtDependencyHashes?: Record<string, string>;
 };
 
