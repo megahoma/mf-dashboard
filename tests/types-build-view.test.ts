@@ -218,6 +218,59 @@ test("the types tree follows the workspace hierarchy even when a consumer uses a
   assert.equal(view.targetFor(catalog)?.app, "catalog");
 });
 
+test("the types tree expands the same dependencies in every branch", (t) => {
+  const view = new TypesBuildView();
+  t.after(() => view.dispose());
+  const app = (name: string, ...dependencies: string[]) =>
+    localApp(name, `/${name}`, {
+      consumeTypes: true,
+      remotes: dependencies.map((name) => ({ name, alias: name, url: null })),
+    });
+  view.setWorkspace(
+    [
+      app("entry", "left", "right"),
+      app("left", "bridge"),
+      app("bridge", "shared"),
+      app("right", "shared"),
+      app("shared", "leaf"),
+      app("leaf"),
+    ],
+    "tree",
+  );
+  const [entry] = view.getChildren();
+  const [left, right] = view.getChildren(entry);
+  const [bridge] = view.getChildren(left);
+  const [first] = view.getChildren(bridge);
+  const [second] = view.getChildren(right);
+  const occurrences = [first, second];
+  for (const row of occurrences) {
+    assert.equal(view.getTreeItem(row).label, "shared");
+    assert.equal(view.getTreeItem(row).collapsibleState, vscode.TreeItemCollapsibleState.Collapsed);
+    assert.deepEqual(view.targetFor(row), { app: "shared", settingsKey: undefined });
+  }
+  const events: unknown[] = [];
+  view.onDidChangeTreeData((event) => events.push(event));
+  view.update([{ app: "leaf", status: "running" }]);
+  assert.deepEqual(events, []);
+  const leaves = occurrences.map((row) => view.getChildren(row)[0]);
+  assert.deepEqual(
+    leaves.map((row) => view.getTreeItem(row).label),
+    ["leaf", "leaf"],
+  );
+  assert.deepEqual(
+    leaves.map((row) => view.getTreeItem(row).description),
+    ["Updating", "Updating"],
+  );
+  assert.notEqual(view.getTreeItem(leaves[0]).id, view.getTreeItem(leaves[1]).id);
+  assert.equal(view.getChildren(first)[0], leaves[0]);
+  view.update([{ app: "leaf", status: "cached" }]);
+  assert.deepEqual(events, [leaves]);
+  assert.deepEqual(
+    leaves.map((row) => view.getTreeItem(row).description),
+    ["Reused from cache", "Reused from cache"],
+  );
+});
+
 test("the types tree keeps its rows across identical probes and updates only the app occurrences", (t) => {
   const view = new TypesBuildView();
   const events: unknown[] = [];

@@ -42,13 +42,12 @@ function hostLabel(url: string): string {
 
 export function dashboardNodes(view: DashboardView): DashboardNode[] {
   const byName = appsByName(view.loaded);
-  const expanded = new Set<string>();
   const apps = rootApps(view.loaded, byName, view.structure);
   if (view.structure === "flat" && view.flatSort === "port") {
     const unknownPort = Number.MAX_SAFE_INTEGER;
     apps.sort((left, right) => (left.port ?? unknownPort) - (right.port ?? unknownPort));
   }
-  const roots = apps.map((item) => appNode(view, item, byName, expanded));
+  const roots = apps.map((item) => appNode(view, item, byName));
   for (const url of view.extraUrls) roots.push(extraNode(view, url));
   return roots;
 }
@@ -88,13 +87,7 @@ export function dashboardProblemDrafts(
   return drafts;
 }
 
-function appNode(
-  view: DashboardView,
-  app: LocalApp,
-  byName: Map<string, LocalApp>,
-  expanded: Set<string>,
-): DashboardNode {
-  expanded.add(app.name);
+function appNode(view: DashboardView, app: LocalApp, byName: Map<string, LocalApp>): DashboardNode {
   const probe = view.book.apps.get(appProbeId(app.name));
   const row = model(
     view,
@@ -116,21 +109,24 @@ function appNode(
     app.name,
     probe,
   );
+  const id = `app:${app.name}`;
+  const hasChildren = view.structure === "tree" && app.remotes.length > 0;
+  let children: DashboardNode[] | undefined;
   return {
-    id: `app:${app.name}`,
+    id,
     name: app.name,
     ...row,
     contextValue: withActionTokens(
       row.contextValue,
-      view.actionFor({ id: `app:${app.name}`, name: app.name, linkId: null }, true)?.tokens ?? [],
+      view.actionFor({ id, name: app.name, linkId: null }, true)?.tokens ?? [],
     ),
     linkId: null,
-    children:
-      view.structure === "flat"
-        ? []
-        : app.remotes.map((remote) =>
-            linkNode(view, app, remote, byName, expanded, [`app:${app.name}`]),
-          ),
+    hasChildren,
+    get children() {
+      return (children ??= hasChildren
+        ? app.remotes.map((remote) => linkNode(view, app, remote, byName, [app.name], [id]))
+        : []);
+    },
   };
 }
 
@@ -199,7 +195,7 @@ function linkNode(
   parent: LocalApp,
   remote: LocalApp["remotes"][number],
   byName: Map<string, LocalApp>,
-  expanded: Set<string>,
+  ancestors: readonly string[],
   parentPath: readonly string[],
 ): DashboardNode {
   const link = remoteLink(parent.name, remote);
@@ -215,16 +211,10 @@ function linkNode(
   }
   const nodePath = [...parentPath, linkId];
   const id = JSON.stringify(nodePath);
-  const nested: DashboardNode[] = [];
-  if (producer !== undefined) {
-    if (expanded.has(producer.name)) {
-      row.tooltip += `\n${view.terms.treeReference}`;
-    } else {
-      expanded.add(producer.name);
-      for (const child of producer.remotes)
-        nested.push(linkNode(view, producer, child, byName, expanded, nodePath));
-    }
-  }
+  const closesCycle = producer !== undefined && ancestors.includes(producer.name);
+  if (closesCycle) row.tooltip += `\n${view.terms.treeReference}`;
+  const hasChildren = producer !== undefined && !closesCycle && producer.remotes.length > 0;
+  let children: DashboardNode[] | undefined;
   return {
     id,
     name: remote.name,
@@ -234,7 +224,15 @@ function linkNode(
       view.actionFor({ id, name: remote.name, linkId }, true)?.tokens ?? [],
     ),
     linkId,
-    children: nested,
+    hasChildren,
+    get children() {
+      if (children) return children;
+      if (!hasChildren) return (children = []);
+      const nextAncestors = [...ancestors, producer.name];
+      return (children = producer.remotes.map((child) =>
+        linkNode(view, producer, child, byName, nextAncestors, nodePath),
+      ));
+    },
   };
 }
 

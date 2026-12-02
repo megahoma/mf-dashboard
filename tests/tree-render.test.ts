@@ -83,6 +83,53 @@ test("a local intermediate app with an unknown port retains its dependency subtr
   );
 });
 
+test("status refresh logs each link once and can reveal a repeated dependency by its path", (t) => {
+  const events: { level: string; text: string }[] = [];
+  const provider = providerFor(events);
+  t.after(() => provider.dispose());
+  const app = (name: string, ...dependencies: string[]) =>
+    localApp(name, `/${name}`, {
+      consumeTypes: true,
+      remotes: dependencies.map((name) => ({ name, alias: name, url: null })),
+    });
+  const layers = 16;
+  const apps = [app("entry", "layer-0-a", "layer-0-b")];
+  for (let layer = 0; layer < layers; layer++) {
+    const dependencies =
+      layer === layers - 1 ? [] : [`layer-${layer + 1}-a`, `layer-${layer + 1}-b`];
+    for (const side of ["a", "b"]) apps.push(app(`layer-${layer}-${side}`, ...dependencies));
+  }
+  provider.session.loaded = apps;
+  let evaluations = 0;
+  provider.session.typesForLink = () => {
+    evaluations++;
+    return "unknown";
+  };
+  provider.relabel(terms);
+  const edges = apps.reduce((sum, app) => sum + app.remotes.length, 0);
+  assert.equal(evaluations, edges * 2);
+  assert.equal(events.filter(({ text }) => text.includes("status.changed")).length, edges + 1);
+
+  const [entry] = provider.getChildren();
+  const [left, right] = provider.getChildren(entry);
+  const [leftShared] = provider.getChildren(left);
+  const [rightShared] = provider.getChildren(right);
+  assert.equal(leftShared.name, rightShared.name);
+  for (const row of [leftShared, rightShared]) {
+    assert.equal(
+      provider.getTreeItem(row).collapsibleState,
+      vscode.TreeItemCollapsibleState.Collapsed,
+    );
+  }
+  const before = evaluations;
+  const [dependency] = provider.getChildren(rightShared);
+  assert.equal(provider.findRow(dependency.id), dependency);
+  assert.equal(provider.getParent(dependency), rightShared);
+  const missing = JSON.stringify([...JSON.parse(dependency.id), "missing"]);
+  assert.equal(provider.findRow(missing), undefined);
+  assert.ok(evaluations - before <= 4);
+});
+
 test("details follow the selected row and link to its direct consumers", async (t) => {
   const provider = providerFor();
   t.after(() => provider.dispose());
@@ -96,10 +143,11 @@ test("details follow the selected row and link to its direct consumers", async (
     linkId: null,
     children: [],
   };
+  const linkId = "portal\0gallery\0gallery";
   const link: DashboardNode = {
     ...app,
-    id: "gallery-link",
-    linkId: "portal\0gallery\0gallery",
+    id: JSON.stringify(["app:portal", linkId]),
+    linkId,
     contextValue: "listen config producer manifest types",
     manifest: {
       url: "https://example.test/mf-manifest.json?x=1&y=2",
@@ -144,7 +192,7 @@ test("details follow the selected row and link to its direct consumers", async (
       return { status: "unchecked", archiveMatch: "unknown", sourceFreshness: "unknown" };
     return typeDetails;
   });
-  let rows = [{ ...app, children: [link] }];
+  let rows = [app, { ...portal, children: [link] }];
   t.mock.method(provider.session, "nodes", () => rows);
   const selection = new vscode.EventEmitter<TreeViewSelectionChangeEvent<DashboardNode>>();
   const visibility = new vscode.EventEmitter<void>();
@@ -215,7 +263,7 @@ test("details follow the selected row and link to its direct consumers", async (
   assert.match(view.webview.html, /<dt>Status<\/dt><dd>listening<\/dd>/);
   assert.doesNotMatch(view.webview.html, /title="Open manifest"/);
   assert.match(view.webview.html, /<dt>exposes<\/dt><dd>&lt;img src=x&gt;&amp;<\/dd>/);
-  assert.doesNotMatch(view.webview.html, /Reference:|<p class="notes">network error/);
+  assert.doesNotMatch(view.webview.html, /Dependency cycle:|<p class="notes">network error/);
   assert.doesNotMatch(view.webview.html, /<dt>Port<\/dt>|<img/);
   const actionLinks = [
     ...view.webview.html.matchAll(
@@ -247,8 +295,9 @@ test("details follow the selected row and link to its direct consumers", async (
     [[link.manifest?.url]],
   );
   rows = [
+    app,
     {
-      ...app,
+      ...portal,
       children: [
         { ...link, manifest: { url: link.manifest!.url, status: "answers", label: terms.answers } },
       ],
@@ -291,7 +340,10 @@ test("details follow the selected row and link to its direct consumers", async (
     sourceFreshness: "unknown",
     startToCheck: true,
   };
-  rows = [{ ...app, children: [{ ...link, kind: "silent", tooltip: "network error\nstopped" }] }];
+  rows = [
+    app,
+    { ...portal, children: [{ ...link, kind: "silent", tooltip: "network error\nstopped" }] },
+  ];
   provider.relabel();
   assert.match(view.webview.html, /Start this microfrontend to check @mf-types\./);
   assert.match(view.webview.html, /<dt>Status<\/dt><dd>stopped<\/dd>/);
@@ -310,7 +362,7 @@ test("details follow the selected row and link to its direct consumers", async (
   // A collapsed tree can drop its cached elements without changing the selection.
   tree.selection = [];
   typeDetails = { ...typeDetails, status: "changed", archiveMatch: "unknown" };
-  rows = [{ ...app, children: [{ ...link, kind: "silent", tooltip: terms.typesChanged }] }];
+  rows = [app, { ...portal, children: [{ ...link, kind: "silent", tooltip: terms.typesChanged }] }];
   provider.relabel();
   assert.doesNotMatch(view.webview.html, /<p class="notes">/);
   const changedTypes =

@@ -54,7 +54,7 @@ function rows(nodes: DashboardNode[]): DashboardNode[] {
   return result;
 }
 
-test("diamonds keep every edge and reference rows retain consumer actions and type status", () => {
+test("diamonds expand both branches and retain consumer actions and type status", () => {
   const session = sessionFor([
     app("entry", ["left", "right"]),
     app("left", ["shared"]),
@@ -76,30 +76,31 @@ test("diamonds keep every edge and reference rows retain consumer actions and ty
     });
   const first = session.nodes();
   const all = rows(first);
-  assert.equal(all.length, 6, "one root and five edges");
+  assert.equal(all.length, 7);
   assert.equal(new Set(all.map((node) => node.id)).size, all.length);
   assert.deepEqual(
     rows(session.nodes()).map((node) => node.id),
     all.map((node) => node.id),
   );
-  const shared = all.filter((node) => node.name === "shared");
-  assert.deepEqual(shared.map((node) => node.children.length).sort(), [0, 1]);
-  const reference = shared.find((node) => node.children.length === 0)!;
-  assert.match(reference.tooltip, /Reference:/);
-  session.relabel({ ...terms, treeReference: "Зависимости показаны выше." });
-  const translatedReference = rows(session.nodes()).find((node) => node.id === reference.id)!;
-  assert.match(translatedReference.tooltip, /Зависимости показаны выше/);
-  assert.doesNotMatch(translatedReference.tooltip, /Reference:/);
-  assert.equal(reference.kind, "listen");
-  assert.match(reference.contextValue, /^unfetched\b/);
-  assert.match(reference.contextValue, /producer/);
-  assert.equal(session.actionFor(reference)?.configFile, "/workspace/right/rsbuild.config.ts");
+  const [left, right] = first[0].children;
+  const leftShared = left.children[0];
+  const rightShared = right.children[0];
+  assert.deepEqual(
+    [leftShared, rightShared].map((node) => node.children[0].name),
+    ["leaf", "leaf"],
+  );
+  assert.notEqual(leftShared.children[0].id, rightShared.children[0].id);
+  assert.doesNotMatch(rightShared.tooltip, /Dependency cycle:/);
+  assert.equal(rightShared.kind, "listen");
+  assert.match(rightShared.contextValue, /^unfetched\b/);
+  assert.match(rightShared.contextValue, /producer/);
+  assert.equal(session.actionFor(rightShared)?.configFile, "/workspace/right/rsbuild.config.ts");
   assert.equal(
-    session.actionFor(reference)?.producerConfigFile,
+    session.actionFor(rightShared)?.producerConfigFile,
     "/workspace/shared/rsbuild.config.ts",
   );
   assert.equal(
-    session.actionFor(reference)?.manifestUrl,
+    session.actionFor(rightShared)?.manifestUrl,
     "http://localhost:4100/shared/mf-manifest.json",
   );
 });
@@ -118,12 +119,20 @@ test("cycles, disconnected roots and aliases remain visible with unique row IDs"
     ["standalone", "entry", "island"],
   );
   const all = rows(roots);
-  assert.equal(all.length, 8);
+  assert.equal(all.length, 9);
   assert.equal(new Set(all.map((node) => node.id)).size, all.length);
   assert.equal(all.filter((node) => node.name === "shared").length, 2);
   assert.equal(
     new Set(all.filter((node) => node.name === "shared").map((node) => node.linkId)).size,
     2,
+  );
+  const cycleEnds = all.filter((node) => node.tooltip.includes(terms.treeReference));
+  assert.equal(cycleEnds.length, 3);
+  assert.ok(cycleEnds.every((node) => node.children.length === 0));
+  session.relabel({ ...terms, treeReference: "Циклическая зависимость" });
+  assert.equal(
+    rows(session.nodes()).filter((node) => node.tooltip.includes("Циклическая зависимость")).length,
+    3,
   );
   assert.deepEqual(
     new Set(all.map((node) => node.name)),
@@ -135,7 +144,7 @@ test("cycles, disconnected roots and aliases remain visible with unique row IDs"
 });
 
 for (const layers of [12, 100]) {
-  test(`a ${layers}-layer shared DAG emits one row per edge`, () => {
+  test(`a ${layers}-layer shared DAG evaluates only the expanded branches`, () => {
     const apps = [app("entry", ["layer-0-a", "layer-0-b"])];
     for (let layer = 0; layer < layers; layer++) {
       const children = layer === layers - 1 ? [] : [`layer-${layer + 1}-a`, `layer-${layer + 1}-b`];
@@ -147,11 +156,19 @@ for (const layers of [12, 100]) {
       statuses++;
       return "unknown";
     };
-    const all = rows(session.nodes());
-    const edges = apps.reduce((sum, item) => sum + item.remotes.length, 0);
-    assert.equal(all.length, edges + 1);
-    assert.equal(statuses, edges);
-    assert.equal(new Set(all.map((node) => node.id)).size, all.length);
-    assert.deepEqual(new Set(all.map((node) => node.name)), new Set(apps.map((item) => item.name)));
+    const [root] = session.nodes();
+    assert.equal(statuses, 0);
+    let [left, right] = root.children;
+    for (let layer = 1; layer < layers; layer++) {
+      const leftChildren = left.children;
+      const rightChildren = right.children;
+      assert.equal(leftChildren.length, 2);
+      assert.equal(rightChildren.length, 2);
+      assert.equal(left.children, leftChildren);
+      [left, right] = [leftChildren[0], rightChildren[0]];
+      assert.equal(left.name, right.name);
+      assert.notEqual(left.id, right.id);
+    }
+    assert.equal(statuses, 2 + 4 * (layers - 1));
   });
 }

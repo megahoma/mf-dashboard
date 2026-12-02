@@ -136,7 +136,7 @@
   "types": "типы",
   "zip": "zip",
   "not in workspace": "нет в воркспейсе",
-  "Reference: dependencies are shown at the first occurrence of this app.": "Ссылка: зависимости показаны при первом появлении этого приложения.",
+  "Dependency cycle: this app already appears in this branch.": "Циклическая зависимость: этот микрофронт уже встречается в этой ветке.",
   "Finding microfrontends…": "Ищем микрофронты…",
   "Status not checked": "Статус не проверен",
   "Auto-refresh is off. Use Refresh (↻) to check statuses.": "Автообновление выключено. Нажмите «Обновить» (↻), чтобы проверить статусы.",
