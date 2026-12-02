@@ -22,6 +22,16 @@ export function assertTreeInside(root: string, { rejectHardLinks = false } = {})
 
 export function readTree(dir: string): { name: string; bytes: Uint8Array }[] {
   const files: { name: string; bytes: Uint8Array }[] = [];
+  walkTreeFiles(dir, (name, full) => {
+    files.push({ name, bytes: new Uint8Array(fs.readFileSync(full)) });
+  });
+  return files;
+}
+
+export function walkTreeFiles(
+  dir: string,
+  visit: (name: string, full: string, stat: fs.Stats) => void,
+): void {
   if (fs.existsSync(dir) && fs.lstatSync(dir).isSymbolicLink())
     throw new Error("unzip: symlink types directory");
   const walk = (current: string, prefix: string) => {
@@ -32,10 +42,8 @@ export function readTree(dir: string): { name: string; bytes: Uint8Array }[] {
       const stat = fs.lstatSync(full);
       if (stat.isSymbolicLink()) throw new Error(`unzip: symlink ${relative}`);
       if (stat.isDirectory()) walk(full, relative);
-      else if (stat.isFile())
-        files.push({ name: relative, bytes: new Uint8Array(fs.readFileSync(full)) });
+      else if (stat.isFile()) visit(relative, full, stat);
     }
   };
   walk(dir, "");
-  return files;
 }

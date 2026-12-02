@@ -14,11 +14,12 @@ import {
 import { resolveTypesPath, typesPathEscape, verifyOwnedTypesDirectory } from "./lib/destination.ts";
 import { readInstalledEvidence } from "./lib/observe.ts";
 import { sourceContains, sourceIdentity } from "./lib/sources.ts";
-import type { EvidenceReply, EvidenceTask } from "./models/evidence-worker-client.ts";
+import type { EvidenceReply, EvidenceRequest } from "./models/evidence-worker-client.ts";
 
-parentPort!.on("message", async (task: EvidenceTask) => {
+parentPort!.on("message", async (task: EvidenceRequest) => {
   const reply: EvidenceReply = { events: [] };
   const log: LogContext = {
+    enabled: (level) => level !== "debug" || task.debug === true,
     operation() {
       return log;
     },

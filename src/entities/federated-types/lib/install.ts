@@ -127,7 +127,7 @@ export async function installLocalTypesArchive(
       });
     target.verify();
     const { filesFingerprint: fingerprint } = await measure("installedTreeMs", () =>
-      readInstalledEvidenceAsync(target.path, undefined, true, input.signal),
+      readInstalledEvidenceAsync(target.path, input.log, true, input.signal),
     );
     input.signal?.throwIfAborted();
     const hasFiles = fingerprint && fingerprint !== filesFingerprint([]);

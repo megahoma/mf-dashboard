@@ -30,6 +30,8 @@ export type EvidenceTask =
     }
   | { kind: "archive-comparison"; bytes: Uint8Array };
 
+export type EvidenceRequest = EvidenceTask & { debug?: boolean };
+
 export type EvidenceReply = {
   value?: unknown;
   events: { level: LogLevel; event: string; fields?: LogFields }[];

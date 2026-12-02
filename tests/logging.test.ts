@@ -45,21 +45,22 @@ test("disabled logs do not evaluate fields, and throwing sinks cannot break work
   disabled.event("trace", "ignored", () => {
     assert.fail("expensive formatting");
   });
-  for (const sink of [
-    {
-      enabled: () => {
-        throw new Error("broken");
-      },
-      write() {},
+  const brokenLevel = createLogger({
+    enabled: () => {
+      throw new Error("broken");
     },
-    {
-      enabled: () => true,
-      write: () => {
-        throw new Error("broken");
-      },
+    write() {},
+  }).operation("test");
+  const brokenWrite = createLogger({
+    enabled: () => true,
+    write: () => {
+      throw new Error("broken");
     },
-  ])
-    assert.doesNotThrow(() => createLogger(sink).operation("test").event("info", "completed"));
+  }).operation("test");
+  assert.equal(brokenLevel.enabled?.("debug"), false);
+  assert.equal(brokenWrite.enabled?.("debug"), true);
+  for (const log of [brokenLevel, brokenWrite])
+    assert.doesNotThrow(() => log.event("info", "completed"));
 });
 
 test("slow timings surface at Info and retain URL redaction", (t) => {

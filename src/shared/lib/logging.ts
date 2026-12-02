@@ -68,14 +68,21 @@ export function safeError(error: unknown): LogFields {
 
 export function createLogger(sink: LogSink): LogContext {
   let next = 0;
+  const enabled = (level: LogLevel): boolean => {
+    try {
+      return sink.enabled(level);
+    } catch {
+      return false;
+    }
+  };
   const context = (operation?: number, source?: string): LogContext => ({
-    enabled: (level) => sink.enabled(level),
+    enabled,
     operation(nextSource) {
       return context(++next, nextSource);
     },
     event(level, event, fields = {}) {
       try {
-        if (!sink.enabled(level)) return;
+        if (!enabled(level)) return;
         const values = resolveLogFields(fields);
         const parts = Object.entries({ operation, source, ...values })
           .filter(([, value]) => value !== undefined)

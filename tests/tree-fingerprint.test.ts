@@ -6,6 +6,7 @@ import test from "node:test";
 import { treeFingerprint } from "../src/entities/federated-types/lib/tree-fingerprint.ts";
 import { readTree } from "../src/entities/federated-types/lib/types-tree.ts";
 import { filesFingerprint } from "../src/shared/lib/fingerprint.ts";
+import { createLogger } from "../src/shared/lib/logging.ts";
 
 function typesDir(t: test.TestContext): { root: string; file: string } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mf-tree-fingerprint-"));
@@ -26,6 +27,45 @@ test("unchanged file stamps skip byte reads, including directory mtime changes",
   const read = t.mock.method(fs, "readFileSync");
   assert.equal(treeFingerprint(root), first);
   assert.equal(read.mock.callCount(), 0);
+});
+
+test("full checks walk each directory once and log traversal and read time separately", (t) => {
+  const { root, file } = typesDir(t);
+  const nested = path.join(root, "nested");
+  fs.mkdirSync(nested);
+  const second = path.join(nested, "extra.d.ts");
+  fs.writeFileSync(second, "export type Extra = string;");
+  const expectedFiles = readTree(root);
+  const expected = filesFingerprint(expectedFiles);
+  assert.equal(treeFingerprint(root), expected);
+
+  const events: string[] = [];
+  const log = createLogger({
+    enabled: (level) => level === "debug",
+    write: (_level, message) => events.push(message),
+  });
+  const scan = t.mock.method(fs, "readdirSync");
+  const read = t.mock.method(fs, "readFileSync");
+  for (const fresh of [true, false]) {
+    let inspected: typeof expectedFiles | undefined;
+    const inspect = fresh ? undefined : (files: typeof expectedFiles) => (inspected = files);
+    assert.equal(treeFingerprint(root, log, fresh, inspect), expected);
+    if (!fresh) assert.deepEqual(inspected, expectedFiles);
+    assert.deepEqual(
+      scan.mock.calls.map(({ arguments: [current] }) => current),
+      [root, nested],
+    );
+    assert.deepEqual(read.mock.calls.map(({ arguments: [current] }) => current).sort(), [
+      file,
+      second,
+    ]);
+    assert.match(
+      events.at(-1)!,
+      /fingerprint\.types\.miss .*scans=1 reads=2 scanMs=\d+ readMs=\d+/,
+    );
+    scan.mock.resetCalls();
+    read.mock.resetCalls();
+  }
 });
 
 test("same-size edits preserving mtime invalidate through ctime or inode", (t) => {
@@ -71,6 +111,7 @@ test("entry symlinks are rejected after a cache hit was primed", (t) => {
   treeFingerprint(root);
   fs.symlinkSync(file, path.join(root, "link.d.ts"));
   assert.throws(() => treeFingerprint(root), /unzip: symlink link\.d\.ts/);
+  assert.throws(() => treeFingerprint(root, undefined, true), /unzip: symlink link\.d\.ts/);
 });
 
 test("a root replaced with a symlink is rejected even when file stamps match", (t) => {

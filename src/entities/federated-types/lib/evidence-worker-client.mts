@@ -5,7 +5,12 @@ import { logDuration } from "../../../shared/lib/logging.ts";
 import { DiagnosticError } from "../../../shared/models/diagnostic-error.ts";
 import { LocatedError } from "../../../shared/models/source-problem.ts";
 import type { LogContext } from "../../../shared/models/logging.ts";
-import type { EvidenceReply, EvidenceTask, Pending } from "../models/evidence-worker-client.ts";
+import type {
+  EvidenceReply,
+  EvidenceRequest,
+  EvidenceTask,
+  Pending,
+} from "../models/evidence-worker-client.ts";
 import type { InstalledEvidence } from "../models/observe.ts";
 import type { SourceIdentity } from "../models/sources.ts";
 import type { OwnedTypesDirectory } from "./destination.ts";
@@ -80,7 +85,10 @@ function drain(): void {
   active = pending.shift()!;
   active.startedAt = Date.now();
   worker.ref();
-  worker.postMessage(active.task);
+  worker.postMessage({
+    ...active.task,
+    debug: active.log.enabled?.("debug") !== false,
+  } satisfies EvidenceRequest);
 }
 
 export function runEvidenceTask<T>(
