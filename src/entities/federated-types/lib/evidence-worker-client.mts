@@ -8,12 +8,30 @@ import type { LogContext } from "../../../shared/models/logging.ts";
 import type { EvidenceReply, EvidenceTask, Pending } from "../models/evidence-worker-client.ts";
 import type { InstalledEvidence } from "../models/observe.ts";
 import type { SourceIdentity } from "../models/sources.ts";
+import type { OwnedTypesDirectory } from "./destination.ts";
 
 let worker: Worker | undefined;
 
 let active: Pending | undefined;
 
 const pending: Pending[] = [];
+
+function workerLocation(): string | URL {
+  // The extension bundle and its worker are siblings. Tests run the TS entry directly.
+  return typeof __dirname === "string"
+    ? path.join(__dirname, "evidence-worker.js")
+    : new URL("../evidence-worker.ts", import.meta.url);
+}
+
+function evidenceError({ message, details, problems, code }: NonNullable<EvidenceReply["error"]>) {
+  const error = problems?.length
+    ? new LocatedError(message, problems)
+    : details
+      ? new DiagnosticError(message, details)
+      : new Error(message);
+  if (code) Object.assign(error, { code });
+  return error;
+}
 
 function fail(error: Error): void {
   const failed = worker;
@@ -27,12 +45,7 @@ function fail(error: Error): void {
 function drain(): void {
   if (active || !pending.length) return;
   if (!worker) {
-    // The extension bundle and its worker are siblings; source tests run the TS entry directly.
-    const location =
-      typeof __dirname === "string"
-        ? path.join(__dirname, "evidence-worker.js")
-        : new URL("../evidence-worker.ts", import.meta.url);
-    const current = new Worker(location);
+    const current = new Worker(workerLocation());
     worker = current;
     current.on("message", (reply: EvidenceReply) => {
       if (worker !== current || !active) return;
@@ -52,16 +65,8 @@ function drain(): void {
         queueMs: item.startedAt - item.queuedAt,
         failed: reply.error != null,
       });
-      if (reply.error) {
-        const { message, details, problems } = reply.error;
-        const error = problems?.length
-          ? new LocatedError(message, problems)
-          : details
-            ? new DiagnosticError(message, details)
-            : new Error(message);
-        if (reply.error.code) Object.assign(error, { code: reply.error.code });
-        item.reject(error);
-      } else item.resolve(reply.value);
+      if (reply.error) item.reject(evidenceError(reply.error));
+      else item.resolve(reply.value);
       current.unref();
       drain();
     });
@@ -160,4 +165,39 @@ export function readInstalledEvidenceAsync(
 
 export function fingerprintArchiveAsync(bytes: Uint8Array, appDir: string): Promise<string> {
   return runEvidenceTask({ kind: "archive", bytes, appDir });
+}
+
+export async function stageArchiveAsync(
+  bytes: Uint8Array,
+  appDir: string,
+  staging: OwnedTypesDirectory,
+  signal?: AbortSignal,
+  bounded?: true,
+): Promise<string> {
+  signal?.throwIfAborted();
+  // Wait for this worker to stop before the caller removes its staging directory.
+  const current = new Worker(workerLocation());
+  let cancel: (() => void) | undefined;
+  try {
+    return await new Promise<string>((resolve, reject) => {
+      cancel = () => reject(signal?.reason);
+      signal?.addEventListener("abort", cancel, { once: true });
+      current.once("error", reject);
+      current.once("exit", (code) => reject(new Error(`Archive worker exited (${code})`)));
+      current.once("message", (reply: EvidenceReply) => {
+        if (reply.error) reject(evidenceError(reply.error));
+        else resolve(reply.value as string);
+      });
+      current.postMessage({
+        kind: "archive",
+        bytes,
+        appDir,
+        staging,
+        bounded,
+      } satisfies EvidenceTask);
+    });
+  } finally {
+    if (cancel) signal?.removeEventListener("abort", cancel);
+    await current.terminate();
+  }
 }

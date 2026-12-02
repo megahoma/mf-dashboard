@@ -78,6 +78,19 @@ type TypesDirectory = {
 
 type TypesDirectoryChange = { consumer: string; alias?: string };
 
+function cancelledTypeChanges(
+  changes: readonly TypesDirectoryChange[],
+  unchanged?: ReadonlySet<string>,
+) {
+  const producers = new Set<string>();
+  const installs = new Set<string>();
+  for (const { consumer, alias } of changes) {
+    if (alias !== undefined) installs.add(`${consumer}\0${alias}`);
+    else if (!unchanged?.has(consumer)) producers.add(consumer);
+  }
+  return { producers, installs };
+}
+
 export class MfDashboardProvider
   implements vscode.TreeDataProvider<DashboardNode>, vscode.Disposable
 {
@@ -105,7 +118,6 @@ export class MfDashboardProvider
   private readonly publishedZipHashes = new Map<string, string>();
   private explicitTypeCheck = false;
   private requestedTypeLinks: ReadonlySet<string> | undefined;
-  private requestedTypeNode: DashboardNode | undefined;
   private view: DashboardNode[] | null = null;
   private typesWatcher?: vscode.FileSystemWatcher;
   private typesWatchPattern?: string;
@@ -186,13 +198,9 @@ export class MfDashboardProvider
           this.knownAppsWorker.load({ roots, settings, discovery }, log),
         probe: async (target, input) => {
           const checkTypes = this.canCheckTypes();
-          if (this.requestedTypeNode)
-            this.requestedTypeLinks =
-              this.typeLinksForNode(this.requestedTypeNode, input.apps) ?? new Set();
           await probeWorkspace(target, {
             ...input,
             checkTypes,
-            typeLinks: this.requestedTypeLinks,
           });
           const verifyStarted = Date.now();
           const installed = new Map<string, InstalledEvidence>();
@@ -395,7 +403,15 @@ export class MfDashboardProvider
   checkTypes(node?: DashboardNode): Promise<void> {
     return this.enqueue("types", async (log) => {
       if (node && !this.typeLinksForNode(node)) return;
-      await this.withTypeCheck(() => this.session.refresh("types", log), node);
+      await this.withTypeCheck(
+        () =>
+          this.session.refresh("types", log, {
+            selectTypeLinks: node
+              ? (apps) => (this.requestedTypeLinks = this.typeLinksForNode(node, apps) ?? new Set())
+              : undefined,
+          }),
+        node,
+      );
     });
   }
 
@@ -419,7 +435,6 @@ export class MfDashboardProvider
 
   private async withTypeCheck(operation: () => Promise<void>, node?: DashboardNode): Promise<void> {
     this.explicitTypeCheck = true;
-    this.requestedTypeNode = node;
     this.requestedTypeLinks = node ? (this.typeLinksForNode(node) ?? new Set()) : undefined;
     try {
       await operation();
@@ -427,7 +442,6 @@ export class MfDashboardProvider
     } finally {
       this.explicitTypeCheck = false;
       this.requestedTypeLinks = undefined;
-      this.requestedTypeNode = undefined;
     }
   }
 
@@ -802,43 +816,30 @@ export class MfDashboardProvider
               directoriesChanged = this.refreshChangedTypesDirectories(directoryChanges);
             });
 
+          const cancelled = signal?.aborted
+            ? cancelledTypeChanges(directoryChanges, new Set(report.current))
+            : cancelledTypeChanges([]);
           const changedProducers = new Set([
             ...report.rebuilt,
             ...report.failed.map(({ app }) => app),
+            ...cancelled.producers,
           ]);
-          const changedInstalls = new Set(
-            report.installed.map(({ consumer, alias }) => `${consumer}\0${alias}`),
-          );
-          const cancelledRunProducers = new Set<string>();
-          if (signal?.aborted) {
-            const unchanged = new Set(report.current);
-            for (const { consumer, alias } of directoryChanges) {
-              if (alias === undefined) {
-                if (!unchanged.has(consumer)) {
-                  changedProducers.add(consumer);
-                  cancelledRunProducers.add(consumer);
-                }
-              } else {
-                changedInstalls.add(`${consumer}\0${alias}`);
-              }
-            }
-          }
+          const changedInstalls = new Set([
+            ...report.installed.map(({ consumer, alias }) => `${consumer}\0${alias}`),
+            ...cancelled.installs,
+          ]);
           for (const name of changedProducers) this.publishedZipHashes.delete(name);
-          this.invalidateChangedZipProbes(cancelledRunProducers);
+          this.invalidateChangedZipProbes(cancelled.producers);
           if (changedProducers.size || changedInstalls.size) {
             reason = "refresh-failed";
             const refreshStarted = Date.now();
             try {
               const links = linksOf(this.session.loaded);
-              this.observation.invalidateLinks(
-                links
-                  .filter(
-                    (link) =>
-                      changedProducers.has(link.remoteName) ||
-                      cancelledRunProducers.has(link.consumer) ||
-                      changedInstalls.has(`${link.consumer}\0${link.alias}`),
-                  )
-                  .map(linkProbeId),
+              this.invalidateRebuildLinks(
+                links,
+                changedProducers,
+                cancelled.producers,
+                changedInstalls,
               );
               this.clearTypeCache();
               if (!signal?.aborted)
@@ -960,39 +961,45 @@ export class MfDashboardProvider
       directoriesChanged = false;
       return;
     } finally {
-      const cancelledRunProducers = new Set<string>();
-      const interruptedInstalls = new Set<string>();
+      const cancelled = cancelledTypeChanges(signal?.aborted ? directoryChanges : []);
       if (signal?.aborted) {
-        for (const { consumer, alias } of directoryChanges) {
-          if (alias === undefined) {
-            cancelledRunProducers.add(consumer);
-          } else {
-            interruptedInstalls.add(`${consumer}\0${alias}`);
-          }
-        }
-        for (const name of cancelledRunProducers)
+        for (const name of cancelled.producers)
           if (!rebuilt.has(name)) this.publishedZipHashes.delete(name);
-        this.invalidateChangedZipProbes(cancelledRunProducers);
+        this.invalidateChangedZipProbes(cancelled.producers);
         if (directoryChanges.length) {
           this.clearTypeCache();
           directoriesChanged = true;
         }
       }
       if (signal?.aborted || (rebuilt.size && readWorkspaceSettings().probeIntervalMs === 0)) {
-        const affected = linksOf(this.session.loaded).filter(
-          (link) =>
-            rebuilt.has(link.consumer) ||
-            rebuilt.has(link.remoteName) ||
-            cancelledRunProducers.has(link.consumer) ||
-            cancelledRunProducers.has(link.remoteName) ||
-            interruptedInstalls.has(`${link.consumer}\0${link.alias}`),
+        const apps = new Set([...rebuilt, ...cancelled.producers]);
+        const affected = this.invalidateRebuildLinks(
+          linksOf(this.session.loaded),
+          apps,
+          apps,
+          cancelled.installs,
         );
-        this.observation.invalidateLinks(affected.map(linkProbeId));
-        directoriesChanged ||= affected.length > 0;
+        directoriesChanged ||= affected;
       }
       if (directoriesChanged) this.notify();
     }
     if (!signal?.aborted) await this.reload("rebuild", log);
+  }
+
+  private invalidateRebuildLinks(
+    links: readonly RemoteLink[],
+    producers: ReadonlySet<string>,
+    consumers: ReadonlySet<string>,
+    installs: ReadonlySet<string>,
+  ): boolean {
+    const affected = links.filter(
+      (link) =>
+        producers.has(link.remoteName) ||
+        consumers.has(link.consumer) ||
+        installs.has(`${link.consumer}\0${link.alias}`),
+    );
+    this.observation.invalidateLinks(affected.map(linkProbeId));
+    return affected.length > 0;
   }
 
   private invalidateChangedZipProbes(producers: ReadonlySet<string>): void {

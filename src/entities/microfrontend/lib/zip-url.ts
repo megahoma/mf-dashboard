@@ -1,6 +1,6 @@
 import { errorMessage } from "../../../shared/lib/errors.ts";
 import { sha256 } from "../../../shared/lib/fingerprint.ts";
-import { decodeJsonBody, readLimitedBody } from "../../../shared/lib/http-body.ts";
+import { decodeJsonBody, discardHttpBody, readLimitedBody } from "../../../shared/lib/http-body.ts";
 import { hasZipPrefix } from "../../../shared/lib/zip.ts";
 import { DiagnosticError } from "../../../shared/models/diagnostic-error.ts";
 import { TIMEOUT_MS } from "../config/zip-url.ts";
@@ -63,11 +63,13 @@ async function requestBody(
   const signal = cancellation ? AbortSignal.any([cancellation, timeout]) : timeout;
   try {
     const response = await fetch(url, { signal });
-    if (!response.ok)
+    if (!response.ok) {
+      discardHttpBody(response);
       throw new DiagnosticError(
         `${stage === "manifest" ? "manifest" : "manifest zip url"} is not reachable (${response.status})`,
         { stage, reason: "http-status", status: response.status },
       );
+    }
     return await readLimitedBody(response);
   } catch (error) {
     cancellation?.throwIfAborted();

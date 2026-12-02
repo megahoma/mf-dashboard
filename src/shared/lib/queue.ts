@@ -32,13 +32,11 @@ export function createKeyedLock() {
   return function run<T>(key: string, work: () => Promise<T>): Promise<T> {
     const previous = chains.get(key) ?? Promise.resolve();
     const runPromise = previous.then(work, work);
-    chains.set(
-      key,
-      runPromise.then(
-        () => undefined,
-        () => undefined,
-      ),
-    );
+    const release = () => {
+      if (chains.get(key) === tail) chains.delete(key);
+    };
+    const tail = runPromise.then(release, release);
+    chains.set(key, tail);
     return runPromise;
   };
 }

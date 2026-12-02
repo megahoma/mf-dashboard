@@ -28,7 +28,10 @@ import {
   listCacheInputs,
   rebuildLocalArchive,
 } from "../src/features/rebuild-types/lib/build-cache.ts";
-import { prepareCompilerOutput } from "../src/features/rebuild-types/lib/compiler-inputs.ts";
+import {
+  compilerInputsFingerprint,
+  prepareCompilerOutput,
+} from "../src/features/rebuild-types/lib/compiler-inputs.ts";
 import { stageTypesOutput } from "../src/features/rebuild-types/lib/generated-zip.ts";
 import { inputsFingerprint } from "../src/features/rebuild-types/lib/inputs-fingerprint.ts";
 import { rebuildTypes } from "../src/features/rebuild-types/lib/workflow.ts";
@@ -110,6 +113,12 @@ module.exports = class {
 function writeZip(zipPath: string, content: string) {
   const bytes = Buffer.concat([Buffer.from([0x50, 0x4b, 3, 4]), Buffer.from(content)]);
   fs.mkdirSync(path.dirname(zipPath), { recursive: true });
+  fs.writeFileSync(zipPath, bytes);
+  return { zipPath, zipHash: createHash("sha256").update(bytes).digest("hex") };
+}
+
+function writeRemoteZip(zipPath: string, text: string) {
+  const bytes = zipFixture([{ file: "index.d.ts", text }]);
   fs.writeFileSync(zipPath, bytes);
   return { zipPath, zipHash: createHash("sha256").update(bytes).digest("hex") };
 }
@@ -1717,7 +1726,11 @@ fs.writeFileSync("dist/@mf-types.zip", Buffer.from([80, 75, 3, 4, 1]));
   }
   assert.equal(fs.existsSync(marker), false);
   assert.equal(context.confirmations.generation(app.name)?.local, undefined);
-  assert.ok(messages.some((line) => /cacheReason=compiler-unverified/.test(line)));
+  assert.ok(
+    messages.some((line) =>
+      /cacheReason=compiler-unverified cacheDetail=unsupported-compiler/.test(line),
+    ),
+  );
 });
 
 test(
@@ -1928,7 +1941,7 @@ test("parallel generation checks SDK output paths and requires exclusive access 
 module.exports = { plugins: [pluginModuleFederation({
   name: ${JSON.stringify(name)}, exposes: { "./index": "./index.ts" },
   dts: { generateTypes: {
-    compilerInstance: "tsc --pretty false",
+    compilerInstance: process.env.FIXTURE_BUILD_HOOK ? "tsc" : "tsc --pretty false",
     generateAPITypes: !process.env.FIXTURE_BUILD_HOOK,
     afterGenerate: process.env.FIXTURE_BUILD_HOOK ? () => require("node:fs").appendFileSync("hook-runs", "run\\n") : undefined
   } }
@@ -1998,9 +2011,24 @@ exports.retrieveTypesAssetsInfo = options => ({
   );
   const withHook = { ...input, parallel: false, env: { FIXTURE_BUILD_HOOK: "1" } };
   const hooked = await generateLocalFederatedTypes(withHook);
-  assert.equal(hooked.cacheReason, "compiler-unverified");
+  assert.equal(hooked.cacheReason, "after-generate-hook");
   assert.equal(hooked.inputsFingerprint, null);
-  assert.equal((await generateLocalFederatedTypes(withHook)).cacheReason, "compiler-unverified");
+  const { inputs: legacyInputs } = await listCacheInputs(
+    createRequire(configFile),
+    { ...remote, generateAPITypes: false },
+    folder,
+    undefined,
+    (_phase, work) => work(),
+  );
+  assert.ok(legacyInputs);
+  const confirmed = {
+    zipPath: hooked.zipPath,
+    zipHash: hooked.zipHash,
+    inputsFingerprint: await compilerInputsFingerprint(input.workspaceFingerprint, legacyInputs),
+  };
+  const repeated = await generateLocalFederatedTypes({ ...withHook, confirmed });
+  assert.equal(repeated.cacheReason, "after-generate-hook");
+  assert.equal(repeated.current, false);
   assert.equal(fs.readFileSync(path.join(folder, "hook-runs"), "utf8"), "run\nrun\n");
 
   const api = path.join(folder, "dist/@mf-types.d.ts");
@@ -2077,7 +2105,7 @@ if (process.argv.includes("--showConfig")) {
   const withArguments = await inspectOutput(remoteWithArguments);
   assert.ok(withArguments?.writePaths);
   await assert.rejects(withArguments.writePaths(), /unavailable with transformers/);
-  assert.equal(
+  assert.deepEqual(
     await listCacheInputs(
       createRequire(configFile),
       remoteWithArguments,
@@ -2085,7 +2113,7 @@ if (process.argv.includes("--showConfig")) {
       undefined,
       (_phase, work) => work(),
     ),
-    null,
+    { inputs: null, reason: "compiler-unverified", detail: "unsupported-compiler" },
   );
   fs.writeFileSync(
     pluginConfig,
@@ -2401,6 +2429,196 @@ test("changing ZIP metadata keeps a dependent's cache and updates its archive co
     ),
   );
   assert.equal(f.confirmations.generation("consumer")?.builtAt, consumerBuiltAt);
+});
+
+test("cancelling while a local ZIP is extracted keeps installed types and removes staging", async (t) => {
+  const f = fixture(t);
+  const app = f.app("consumer", 4502);
+  const decoder = path.join(path.dirname(app.folder), "node_modules/adm-zip/index.js");
+  const marker = path.join(app.folder, "staging-path");
+  fs.writeFileSync(
+    decoder,
+    fs.readFileSync(decoder, "utf8").replace(
+      "extractAllTo(dir) {",
+      `extractAllTo(dir) {
+        fs.writeFileSync(${JSON.stringify(marker)}, dir);
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000);`,
+    ),
+  );
+  const installed = typeFile(app, "library");
+  fs.mkdirSync(path.dirname(installed), { recursive: true });
+  fs.writeFileSync(installed, "keep");
+  const archive = writeZip(path.join(app.folder, "fixture.zip"), "keep");
+  const controller = new AbortController();
+  const cancelled = new Error("cancelled by test");
+  const pending = installLocalTypesArchive({
+    ...archive,
+    expectedZipHash: archive.zipHash,
+    appDir: app.folder,
+    destination: path.dirname(installed),
+    signal: controller.signal,
+  });
+  const outcome = pending.catch((error: unknown) => error);
+  try {
+    for (let attempt = 0; attempt < 300 && !fs.existsSync(marker); attempt++) await delay(10);
+    assert.ok(fs.existsSync(marker), "the decoder should start before cancellation");
+    const staging = fs.readFileSync(marker, "utf8");
+    controller.abort(cancelled);
+    assert.equal(await outcome, cancelled);
+    assert.equal(fs.existsSync(staging), false);
+    assert.equal(fs.readFileSync(installed, "utf8"), "keep");
+  } finally {
+    controller.abort(cancelled);
+    await outcome;
+  }
+});
+
+test("a local ZIP is extracted once and backup cleanup errors keep the successful install", async (t) => {
+  const f = fixture(t);
+  const app = f.app("consumer", 4502);
+  const decoder = path.join(path.dirname(app.folder), "node_modules/adm-zip/index.js");
+  const marker = path.join(app.folder, "extractions");
+  fs.writeFileSync(
+    decoder,
+    fs
+      .readFileSync(decoder, "utf8")
+      .replace(
+        "extractAllTo(dir) {",
+        `extractAllTo(dir) { fs.appendFileSync(${JSON.stringify(marker)}, "x");`,
+      ),
+  );
+  const installed = typeFile(app, "library");
+  fs.mkdirSync(path.dirname(installed), { recursive: true });
+  fs.writeFileSync(installed, "previous");
+  const archive = writeZip(path.join(app.folder, "fixture.zip"), "new");
+  const remove = fs.promises.rm;
+  const cleanup = t.mock.method(
+    fs.promises,
+    "rm",
+    (folder: fs.PathLike, options?: fs.RmOptions) => {
+      if (path.basename(String(folder)).startsWith("library.backup-"))
+        throw Object.assign(new Error("backup is busy"), { code: "EBUSY" });
+      return remove(folder, options);
+    },
+  );
+  syncBuiltinESMExports();
+  t.after(() => {
+    cleanup.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const messages: string[] = [];
+  const result = await installLocalTypesArchive({
+    ...archive,
+    expectedZipHash: archive.zipHash,
+    appDir: app.folder,
+    destination: path.dirname(installed),
+    log: createLogger({ enabled: () => true, write: (_level, line) => messages.push(line) }),
+  });
+  assert.equal(result.changed, true);
+  assert.equal(result.filesFingerprint, treeFingerprint(path.dirname(installed)));
+  assert.equal(fs.readFileSync(installed, "utf8"), "new");
+  assert.equal(fs.readFileSync(marker, "utf8"), "x");
+  assert.ok(
+    messages.some((line) => /types\.install\.cleanup\.failed .*library\.backup-/.test(line)),
+  );
+});
+
+test("the first local ZIP install extracts beside its destination", async (t) => {
+  const f = fixture(t);
+  const app = f.app("consumer", 4502);
+  const installed = typeFile(app, "library");
+  const destination = path.dirname(installed);
+  const decoder = path.join(path.dirname(app.folder), "node_modules/adm-zip/index.js");
+  const marker = path.join(app.folder, "staging-path");
+  fs.writeFileSync(
+    decoder,
+    fs
+      .readFileSync(decoder, "utf8")
+      .replace(
+        "extractAllTo(dir) {",
+        `extractAllTo(dir) { fs.writeFileSync(${JSON.stringify(marker)}, dir);`,
+      ),
+  );
+  const archive = writeZip(path.join(app.folder, "fixture.zip"), "new");
+  const result = await installLocalTypesArchive({
+    ...archive,
+    expectedZipHash: archive.zipHash,
+    appDir: app.folder,
+    destination,
+  });
+  const staging = fs.readFileSync(marker, "utf8");
+  assert.equal(path.dirname(staging), fs.realpathSync.native(path.dirname(destination)));
+  assert.equal(fs.existsSync(staging), false);
+  assert.equal(result.filesFingerprint, treeFingerprint(destination));
+  assert.equal(fs.readFileSync(installed, "utf8"), "new");
+});
+
+test("a read-only destination can confirm a matching local ZIP", async (t) => {
+  const f = fixture(t);
+  const app = f.app("consumer", 4502);
+  const installed = typeFile(app, "library");
+  const destination = path.dirname(installed);
+  fs.mkdirSync(destination, { recursive: true });
+  fs.writeFileSync(installed, "keep");
+  const denied = Object.assign(new Error("types parent is read-only"), { code: "EROFS" });
+  const mkdtempSync = fs.mkdtempSync;
+  t.mock.method(fs, "mkdtempSync", (prefix: string) => {
+    if (path.basename(prefix) === ".install-") throw denied;
+    return mkdtempSync(prefix);
+  });
+  const zipPath = path.join(app.folder, "fixture.zip");
+  const install = (text: string) => {
+    const bytes = zipFixture([{ file: "index.d.ts", text }]);
+    fs.writeFileSync(zipPath, bytes);
+    return installLocalTypesArchive({
+      appDir: app.folder,
+      destination,
+      zipPath,
+      expectedZipHash: createHash("sha256").update(bytes).digest("hex"),
+    });
+  };
+  const matched = await install("keep");
+  assert.equal(matched.changed, false);
+  assert.equal(matched.filesFingerprint, treeFingerprint(destination));
+  await assert.rejects(install("different"), (error) => error === denied);
+  assert.equal(fs.readFileSync(installed, "utf8"), "keep");
+});
+
+test("the local ZIP worker rejects replaced staging before extraction", async (t) => {
+  const f = fixture(t);
+  const app = f.app("consumer", 4502);
+  const installed = typeFile(app, "library");
+  const destination = path.dirname(installed);
+  const parent = path.dirname(destination);
+  fs.mkdirSync(destination, { recursive: true });
+  fs.writeFileSync(installed, "keep");
+  const decoder = path.join(path.dirname(app.folder), "node_modules/adm-zip/index.js");
+  fs.writeFileSync(
+    decoder,
+    fs.readFileSync(decoder, "utf8").replace(
+      "getEntries() {",
+      `getEntries() {
+        const parent = ${JSON.stringify(parent)};
+        const staging = path.join(parent, fs.readdirSync(parent).find(name => name.startsWith(".install-")));
+        fs.renameSync(staging, path.join(parent, "original-staging"));
+        fs.mkdirSync(staging);
+        fs.writeFileSync(path.join(staging, "unrelated.d.ts"), "keep");`,
+    ),
+  );
+  const archive = writeZip(path.join(app.folder, "fixture.zip"), "new");
+  await assert.rejects(
+    installLocalTypesArchive({
+      ...archive,
+      expectedZipHash: archive.zipHash,
+      appDir: app.folder,
+      destination,
+    }),
+    (error) => safeError(error).reason === "path-escape",
+  );
+  const staging = fs.readdirSync(parent).find((name) => name.startsWith(".install-"));
+  assert.ok(staging);
+  assert.deepEqual(fs.readdirSync(path.join(parent, staging)), ["unrelated.d.ts"]);
+  assert.equal(fs.readFileSync(installed, "utf8"), "keep");
 });
 
 test("a failed local dependency install logs phases reached before the error", async (t) => {
@@ -3735,7 +3953,7 @@ test("a single rebuild with available or already installed staging types leaves 
     consumeTypes: true,
     remotes: [{ ...remote(catalog), url: stagingUrl }],
   });
-  const stagingZip = writeZip(path.join(catalog.folder, "staging.zip"), "staging");
+  const stagingZip = writeRemoteZip(path.join(catalog.folder, "staging.zip"), "staging");
   serveZip(t, stagingUrl, stagingZip.zipPath);
   const statusNames = new Set<string>();
   const context = f.context([catalog, shell], {
@@ -3781,7 +3999,7 @@ for (const [mode, unavailable] of [
     alpha.remotes.push(staged(beta));
     beta.remotes.push(staged(alpha));
     const [producer, consumer] = unavailable === alpha.name ? [alpha, beta] : [beta, alpha];
-    const archive = writeZip(path.join(consumer.folder, "staging.zip"), "staging");
+    const archive = writeRemoteZip(path.join(consumer.folder, "staging.zip"), "staging");
     const fetch = t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
       if (String(input) === staged(producer).url) return new Response(null, { status: 503 });
       if (String(input) === staged(consumer).url)
@@ -3814,7 +4032,7 @@ test("a possible local fallback does not create a cycle when the external manife
   const catalog = f.app("catalog", 4502, { consumeTypes: true, remotes: [remote(shell)] });
   const stagingUrl = `https://staging.example/${catalog.name}/mf-manifest.json`;
   shell.remotes.push({ ...remote(catalog), url: stagingUrl });
-  const stagingZip = writeZip(path.join(catalog.folder, "staging.zip"), "staging");
+  const stagingZip = writeRemoteZip(path.join(catalog.folder, "staging.zip"), "staging");
   serveZip(t, stagingUrl, stagingZip.zipPath);
   const report = await rebuildAllTypes(f.context([shell, catalog]), {
     ...unused,
@@ -3886,7 +4104,7 @@ test("bulk rebuild fetches scoped remote types into the nested directory before 
     remotes: [{ alias, name: "fixture-library", url: manifestUrl }],
   });
   const content = 'export declare const version: "fixture";';
-  const archive = writeZip(path.join(consumer.folder, "fixture.zip"), content);
+  const archive = writeRemoteZip(path.join(consumer.folder, "fixture.zip"), content);
   const requests: string[] = [];
   t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
     requests.push(String(input));
@@ -4017,7 +4235,7 @@ test(
     fs.writeFileSync(unrelated, "keep");
     fs.symlinkSync("group/nested", path.join(app.folder, "jump"), "dir");
     fs.symlinkSync("jump/../types", path.join(app.folder, app.typesFolder), "dir");
-    const archive = writeZip(path.join(app.folder, "fixture.zip"), "new");
+    const archive = writeRemoteZip(path.join(app.folder, "fixture.zip"), "new");
     serveZip(t, dependency.url, archive.zipPath);
 
     await installRemoteTypes(app, dependency, dependency.url, "");
@@ -4055,7 +4273,10 @@ for (const source of ["HTTP", "local"] as const) {
     fs.mkdirSync(path.dirname(intermediate));
     fs.writeFileSync(existing, "previous");
     fs.symlinkSync(root, link, "junction");
-    const archive = writeZip(path.join(producer.folder, "fixture.zip"), "new");
+    const archive = (source === "HTTP" ? writeRemoteZip : writeZip)(
+      path.join(producer.folder, "fixture.zip"),
+      "new",
+    );
     const relink = () => {
       fs.unlinkSync(link);
       fs.symlinkSync(root, intermediate, "junction");
@@ -4107,7 +4328,7 @@ test("archive installation normalizes a destination ending in a dot component", 
   const sibling = typeFile(app, "sibling");
   fs.mkdirSync(path.dirname(sibling), { recursive: true });
   fs.writeFileSync(sibling, "keep");
-  const archive = writeZip(path.join(app.folder, "fixture.zip"), "new");
+  const archive = writeRemoteZip(path.join(app.folder, "fixture.zip"), "new");
 
   await installTypesArchive({
     appDir: app.folder,
@@ -4305,7 +4526,7 @@ test(
     fs.symlinkSync("backing", destination, "dir");
     for (const { alias } of related)
       execFileSync("ln", ["-P", destination, path.join(types, alias)]);
-    const archive = writeZip(path.join(producer.folder, "fixture.zip"), "new");
+    const archive = writeRemoteZip(path.join(producer.folder, "fixture.zip"), "new");
     serveZip(t, dependency.url, archive.zipPath);
 
     await installRemoteTypes(app, dependency, dependency.url, "");

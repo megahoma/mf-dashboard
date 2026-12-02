@@ -25,7 +25,7 @@ import {
   type RebuildAllReport,
   type RebuildAppStatus,
 } from "../models/all.ts";
-import type { CacheBypass, CacheReason } from "../models/compiler-inputs.ts";
+import type { CacheBypass, CacheInputFailure, CacheReason } from "../models/compiler-inputs.ts";
 import {
   emptyGenerationPhaseTimings,
   type GenerationPhaseTimings,
@@ -195,6 +195,7 @@ export async function rebuildAllTypes(
     let generationTimings = retry?.generationTimings;
     let commandTimings: GenerationPhaseTimings | undefined;
     let cacheReason: CacheReason | undefined;
+    let cacheDetail: CacheInputFailure | undefined;
     let changedDependencies: string | undefined;
     const recordGenerationTimings = (timings?: GenerationTimings) => {
       if (!timings) return;
@@ -251,6 +252,7 @@ export async function rebuildAllTypes(
         app: app.name,
         status: outcome,
         cacheReason,
+        cacheDetail,
         changedDependencies,
         index: index + 1,
         total,
@@ -331,6 +333,7 @@ export async function rebuildAllTypes(
               appDir: app.folder,
               beforeReplace: resolveTarget,
               signal,
+              log,
               timings,
               confirmedFilesFingerprint:
                 sameRemote && previous.zipHash === zip.zipHash
@@ -543,6 +546,7 @@ export async function rebuildAllTypes(
       const zip: LocalGeneratedZip = { zipPath: result.zipPath, zipHash: result.zipHash };
       recordGenerationTimings(timings);
       cacheReason = result.cacheReason;
+      cacheDetail = result.cacheDetail;
       const dependencyTypes = Object.fromEntries(
         dependencyInputs.map(([alias, , hash]) => [alias, hash]),
       );

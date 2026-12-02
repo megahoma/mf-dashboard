@@ -6,6 +6,7 @@ import {
 import type { LocalApp } from "../../../entities/microfrontend/index.ts";
 import { fillTemplate } from "../../../shared/lib/shell.ts";
 import { DiagnosticError } from "../../../shared/models/diagnostic-error.ts";
+import type { LogContext } from "../../../shared/models/logging.ts";
 import { REFETCH_TIMEOUT_MS } from "../config/refetch.ts";
 import type { Remote, TypesConsumer } from "../models/refetch.ts";
 import { dependencyTypesTarget, refetchTarget } from "./targets.ts";
@@ -35,6 +36,7 @@ export async function refetchInstalled(input: {
   runCommand?: (command: string, cwd: string, timeoutMs: number) => Promise<number>;
   beforeReplace?: () => void;
   signal?: AbortSignal;
+  log?: LogContext;
 }): Promise<InstallTypesResult> {
   input.signal?.throwIfAborted();
   const destination = refetchTarget(input.consumerFolder, input.remoteAlias, input.typesFolder);
@@ -48,6 +50,7 @@ export async function refetchInstalled(input: {
       timeoutMs,
       beforeReplace: input.beforeReplace,
       signal: input.signal,
+      log: input.log,
     });
   }
   const run = input.runCommand;

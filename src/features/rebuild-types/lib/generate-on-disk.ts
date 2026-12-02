@@ -101,11 +101,9 @@ export async function generateTypesOnDisk(
       const zip = generated.publish ? await generated.publish(verifyCompilerInputs) : generated;
       return { archive: { ...zip, inputsFingerprint: null, current: false }, port };
     }
-    const inputs = await measure("inputsMs", () =>
+    const { inputs, reason, detail } = await measure("inputsMs", () =>
       listCacheInputs(mfRequire, remote, input.appDir, compilerCwd, measure),
     );
-    const reason =
-      remote?.extractRemoteTypes || remote?.extractThirdParty ? "extraction-unverified" : undefined;
     const archive = await rebuildLocalArchive(
       input,
       zipPath,
@@ -115,6 +113,7 @@ export async function generateTypesOnDisk(
       reason,
       verifyCompilerInputs,
     );
+    if (archive.cacheReason === "compiler-unverified" && detail) archive.cacheDetail = detail;
     return { archive, port };
   } finally {
     const stage = staged;

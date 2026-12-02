@@ -386,10 +386,15 @@ export function activate(context: vscode.ExtensionContext): void {
   syncLayout();
   syncTypesBuildProgress();
   const graphWatcher = vscode.workspace.createFileSystemWatcher(`**/${GRAPH_FILE}`);
+  let graphRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   const reloadGraph = () => {
-    void provider
-      .refresh("graph")
-      .catch((error: unknown) => log.event("error", "graph.refresh.failed", safeError(error)));
+    clearTimeout(graphRefreshTimer);
+    graphRefreshTimer = setTimeout(() => {
+      graphRefreshTimer = undefined;
+      void provider
+        .refresh("graph")
+        .catch((error: unknown) => log.event("error", "graph.refresh.failed", safeError(error)));
+    }, 50);
   };
   context.subscriptions.push(
     provider,
@@ -415,6 +420,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     { dispose: () => finishTypesLoading?.() },
     { dispose: () => typesBuildController?.abort() },
+    { dispose: () => clearTimeout(graphRefreshTimer) },
     graphWatcher,
     graphWatcher.onDidCreate(reloadGraph),
     graphWatcher.onDidChange(reloadGraph),

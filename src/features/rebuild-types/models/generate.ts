@@ -2,7 +2,12 @@ import type { ConfigDirectory, LocalApp } from "../../../entities/microfrontend/
 import type { DiagnosticDetails } from "../../../shared/models/diagnostic-error-types.ts";
 import type { SourceProblem } from "../../../shared/models/source-problem.ts";
 import { cliDefaults } from "../config/generate.ts";
-import type { CacheBypass, CacheReason, CompilerRemoteOptions } from "./compiler-inputs.ts";
+import type {
+  CacheBypass,
+  CacheInputFailure,
+  CacheReason,
+  CompilerRemoteOptions,
+} from "./compiler-inputs.ts";
 
 export const GENERATION_REGISTRY_ENV = "MF_DASHBOARD_GENERATION_REGISTRY";
 
@@ -130,6 +135,7 @@ export type LocalGenerationResult = LocalGeneratedZip & {
   inputsFingerprint: string | null;
   current: boolean;
   cacheReason?: CacheReason;
+  cacheDetail?: CacheInputFailure;
   timings?: GenerationTimings;
 };
 

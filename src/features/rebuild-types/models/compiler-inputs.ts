@@ -33,6 +33,18 @@ export type CacheUnavailable =
   | "after-generate-hook"
   | "custom-command";
 
+export type CacheInputFailure =
+  | "remote-options-missing"
+  | "unsupported-compiler"
+  | "custom-implementation"
+  | "sdk-unavailable"
+  | "compiler-unavailable"
+  | "temporary-config-failed"
+  | "compiler-timeout"
+  | "compiler-output-limit"
+  | "compiler-failed"
+  | "invalid-file-list";
+
 export type CacheBypass = "cache-disabled" | "forced-rebuild" | "source-changed";
 
 export type CacheReason =

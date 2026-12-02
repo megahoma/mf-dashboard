@@ -69,13 +69,14 @@ function isGenerationMessage(value: unknown): value is GenerationMessage {
       (value.problems === undefined || Array.isArray(value.problems))
     );
   if (!isRecord(result) || !isRecord(result.archive)) return false;
-  const { zipPath, zipHash, inputsFingerprint, current, cacheReason } = result.archive;
+  const { zipPath, zipHash, inputsFingerprint, current, cacheReason, cacheDetail } = result.archive;
   return (
     typeof zipPath === "string" &&
     typeof zipHash === "string" &&
     (typeof inputsFingerprint === "string" || inputsFingerprint === null) &&
     typeof current === "boolean" &&
     (typeof cacheReason === "string" || cacheReason === undefined) &&
+    (typeof cacheDetail === "string" || cacheDetail === undefined) &&
     (typeof result.port === "number" || result.port === null)
   );
 }

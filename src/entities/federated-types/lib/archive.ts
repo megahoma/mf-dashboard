@@ -27,12 +27,16 @@ export async function fingerprintArchiveBytes(bytes: Uint8Array, appDir: string)
 export async function fingerprintArchive(archive: ZipArchive): Promise<string> {
   const staging = await mkdtemp(path.join(tmpdir(), "mf-install-check-"));
   try {
-    archive.extractTo(staging);
-    assertTreeInside(staging);
-    return filesFingerprint(readTree(staging));
+    return extractArchive(archive, staging);
   } finally {
     await rm(staging, { recursive: true, force: true }).catch(() => undefined);
   }
+}
+
+export function extractArchive(archive: ZipArchive, staging: string): string {
+  archive.extractTo(staging);
+  assertTreeInside(staging);
+  return filesFingerprint(readTree(staging));
 }
 
 function openArchive(buffer: Buffer, appDir: string): ZipArchive {

@@ -6,9 +6,11 @@ import test from "node:test";
 import { installRemoteTypes } from "../src/features/refetch-types/lib/remote.ts";
 import { dependencyTypesTarget, refetchTarget } from "../src/features/refetch-types/lib/targets.ts";
 import { createLogger, safeError } from "../src/shared/lib/logging.ts";
+import { createKeyedLock } from "../src/shared/lib/queue.ts";
 import { DiagnosticError } from "../src/shared/models/diagnostic-error.ts";
 import type { DiagnosticDetails } from "../src/shared/models/diagnostic-error-types.ts";
 import { localApp } from "./support/app.ts";
+import { zipFixture } from "./support/zip.ts";
 
 const url = "https://example.com/manifest.json?token=SECRET#PRIVATE";
 const remote = { alias: "widget", name: "widget", url };
@@ -426,6 +428,73 @@ test("HTTP timeout while reading an archive keeps its stage and configured timeo
     },
   );
   assert.deepEqual(fs.readdirSync(root), []);
+});
+
+test("remote ZIP limits and cancellation preserve the installed types", async (t) => {
+  const { installTypesArchive } = await import("../src/entities/federated-types/lib/install.ts");
+  const appDir = fs.mkdtempSync(path.join(os.tmpdir(), "mf-remote-archive-"));
+  t.after(() => fs.rmSync(appDir, { recursive: true, force: true }));
+  const destination = path.join(appDir, "types");
+  const declaration = path.join(destination, "index.d.ts");
+  fs.mkdirSync(destination);
+  fs.writeFileSync(declaration, "previous");
+  const input = { appDir, destination, url: "https://example.test/types.zip" };
+  const oversized = zipFixture([
+    { file: "index.d.ts", text: "next", deflate: true, size: 128 * 1024 * 1024 + 1 },
+  ]);
+  await assert.rejects(
+    installTypesArchive({ ...input, fetchImpl: async () => new Response(oversized) }),
+    /expanded size limit/,
+  );
+  const bytes = zipFixture([{ file: "index.d.ts", text: "next", deflate: true }]);
+  const abort = new AbortController();
+  const fetchImpl = async () => new Response(bytes);
+  await assert.rejects(
+    installTypesArchive({
+      ...input,
+      fetchImpl,
+      signal: abort.signal,
+      beforeReplace: () => abort.abort(new Error("cancelled before publication")),
+    }),
+    /cancelled before publication/,
+  );
+  assert.equal(fs.readFileSync(declaration, "utf8"), "previous");
+  assert.deepEqual(fs.readdirSync(appDir), ["types"]);
+  await installTypesArchive({ ...input, fetchImpl });
+  assert.equal(fs.readFileSync(declaration, "utf8"), "next");
+});
+
+test("a failed installation does not release a newer operation for the same destination", async () => {
+  const lock = createKeyedLock();
+  const failure = lock("types", async () => {
+    throw new Error("first failed");
+  });
+  let releaseSecond!: () => void;
+  const second = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  const pending = lock("types", async () => {
+    markStarted();
+    await second;
+  });
+  await assert.rejects(failure, /first failed/);
+  await started;
+  let thirdStarted = false;
+  const third = lock("types", async () => {
+    thirdStarted = true;
+  });
+  try {
+    await lock("other types", async () => {});
+    assert.equal(thirdStarted, false);
+  } finally {
+    releaseSecond();
+    await Promise.all([pending, third]);
+  }
+  assert.equal(thirdStarted, true);
 });
 
 test("manifest timeout remains identifiable after unreachable-dependency wrapping", async (t) => {

@@ -4,10 +4,11 @@ import path from "node:path";
 import { deserialize, serialize } from "node:v8";
 import crc32 from "buffer-crc32";
 import { Entry, fromBufferPromise } from "yauzl";
-import { sha256 } from "../../../shared/lib/fingerprint.ts";
+import { filesFingerprint, sha256 } from "../../../shared/lib/fingerprint.ts";
 import type { ComparisonArchive } from "../models/install.ts";
 import { checkedZipEntryName, unzipError } from "./archive.ts";
-import type { readTree } from "./types-tree.ts";
+import { verifyOwnedTypesDirectory, type OwnedTypesDirectory } from "./destination.ts";
+import { assertTreeInside, readTree } from "./types-tree.ts";
 
 const MAX_ENTRIES = 20_000;
 const MAX_ENTRY_NAME = 4_096;
@@ -15,10 +16,34 @@ const MAX_EXTRA_FIELDS = 200_000;
 const MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024;
 const DATA_DESCRIPTOR_FLAG = 0x08;
 const INVALID_WINDOWS_PATH = /[:*?"<>|]|[. ](?:\/|$)/;
+const WINDOWS_DEVICE_NAME = /(?:^|\/)(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:[./]|$)/i;
 
 type ArchiveIndex = { entries: Map<string, string>; directories: string[] };
 
 export async function indexComparisonArchive(bytes: Uint8Array): Promise<ComparisonArchive> {
+  const index = await readArchive(bytes);
+  const encoded = serialize(index);
+  // Keep the index shared so every consumer can compare against it without copying ZIP names.
+  const entryIndex = new Uint8Array(new SharedArrayBuffer(encoded.length));
+  entryIndex.set(encoded);
+  const entries = [...index.entries].sort(([a], [b]) => (a < b ? -1 : 1));
+  return { fileCount: entries.length, contentHash: sha256(JSON.stringify(entries)), entryIndex };
+}
+
+export async function extractBoundedArchive(
+  bytes: Uint8Array,
+  staging: OwnedTypesDirectory,
+): Promise<string> {
+  await readArchive(bytes, staging);
+  verifyOwnedTypesDirectory(staging);
+  assertTreeInside(staging.folder, { rejectHardLinks: true });
+  return filesFingerprint(readTree(staging.folder));
+}
+
+async function readArchive(
+  bytes: Uint8Array,
+  staging?: OwnedTypesDirectory,
+): Promise<ArchiveIndex> {
   try {
     const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const archive = await fromBufferPromise(buffer, {
@@ -57,6 +82,12 @@ export async function indexComparisonArchive(bytes: Uint8Array): Promise<Compari
         if (name === "." && directory) continue;
         if (!name || name === "." || seen.has(name))
           throw new Error("invalid or duplicate ZIP entry");
+        if (
+          staging &&
+          process.platform === "win32" &&
+          (INVALID_WINDOWS_PATH.test(name) || WINDOWS_DEVICE_NAME.test(name))
+        )
+          throw new Error("invalid Windows ZIP entry name");
         seen.add(name);
         if (directory) {
           if (entry.uncompressedSize !== 0) throw new Error("ZIP directory has content");
@@ -99,23 +130,31 @@ export async function indexComparisonArchive(bytes: Uint8Array): Promise<Compari
           throw new Error("ZIP file conflicts with a directory");
       }
       const entries = new Map<string, string>();
-      for (const [name, entry] of files) {
-        const digest = createHash("sha256");
-        let crc = 0;
-        for await (const chunk of await archive.openReadStreamPromise(entry)) {
-          crc = crc32.unsigned(chunk, crc);
-          digest.update(chunk);
-        }
-        if (crc !== entry.crc32) throw new Error(`invalid CRC for ${name}`);
-        entries.set(name, digest.digest("hex"));
+      if (staging) {
+        verifyOwnedTypesDirectory(staging);
+        for (const directory of directories)
+          fs.mkdirSync(path.join(staging.folder, directory), { recursive: true });
       }
-      const index: ArchiveIndex = { entries, directories: directories.sort() };
-      const encoded = serialize(index);
-      // Keep the index shared so every consumer can compare against it without copying ZIP names.
-      const entryIndex = new Uint8Array(new SharedArrayBuffer(encoded.length));
-      entryIndex.set(encoded);
-      const contentHash = sha256(JSON.stringify([...entries].sort(([a], [b]) => (a < b ? -1 : 1))));
-      return { fileCount: entries.size, contentHash, entryIndex };
+      for (const [name, entry] of files) {
+        const digest = staging ? undefined : createHash("sha256");
+        if (staging) verifyOwnedTypesDirectory(staging);
+        const target = staging && path.join(staging.folder, name);
+        if (target) fs.mkdirSync(path.dirname(target), { recursive: true });
+        const fd = target ? fs.openSync(target, "wx") : undefined;
+        try {
+          let crc = 0;
+          for await (const chunk of await archive.openReadStreamPromise(entry)) {
+            crc = crc32.unsigned(chunk, crc);
+            digest?.update(chunk);
+            if (fd !== undefined) fs.writeFileSync(fd, chunk);
+          }
+          if (crc !== entry.crc32) throw new Error(`invalid CRC for ${name}`);
+          if (digest) entries.set(name, digest.digest("hex"));
+        } finally {
+          if (fd !== undefined) fs.closeSync(fd);
+        }
+      }
+      return { entries, directories: directories.sort() };
     } finally {
       archive.close();
     }

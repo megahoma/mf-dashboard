@@ -49,14 +49,14 @@ test("Start uses the same saved app entry as discovery after a federation rename
     }),
     get: () => undefined,
   }));
-  const commands: string[] = [];
-  Object.assign(vscode.window, {
-    createTerminal: () => ({ sendText: (command: string) => commands.push(command), show() {} }),
-  });
+  const sendText = t.mock.fn();
+  const createTerminal = t.mock.method(vscode.window, "createTerminal", () => ({
+    show() {},
+    sendText,
+  }));
   const provider = new MfDashboardProvider(() => terms);
   t.after(() => {
     provider.dispose();
-    Reflect.deleteProperty(vscode.window, "createTerminal");
     Reflect.deleteProperty(vscode.workspace, "workspaceFolders");
     fs.rmSync(root, { recursive: true, force: true });
   });
@@ -65,7 +65,12 @@ test("Start uses the same saved app entry as discovery after a federation rename
   const [row] = provider.session.nodes();
   assert.equal(row?.name, "renamed");
   await provider.start(row);
-  assert.deepEqual(commands, ["npm run local"]);
+  assert.equal(createTerminal.mock.callCount(), 1);
+  assert.deepEqual(createTerminal.mock.calls[0].arguments[0], {
+    name: "MF renamed",
+    cwd: root,
+  });
+  assert.deepEqual(sendText.mock.calls[0].arguments, ["npm run local"]);
 });
 
 test("saving the selected profile or start script refreshes the next rebuild's environment", async (t) => {

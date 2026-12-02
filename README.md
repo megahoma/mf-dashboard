@@ -50,7 +50,7 @@ Set `mf-dashboard.types.useBuildCache` to `false` to regenerate types for every 
 
 The **MF Dashboard** output channel logs per-app timings under `types.rebuild.all.app`. Compiler discovery, input hashing and transformer checks are included in `inputsMs`. The process time includes worker startup and exit, cleanup and verification before publication. For elapsed app time, count that verification once, within generation. The `types.rebuild.local-dependency.profile` event shows how much of a dependency's elapsed time went to reading the ZIP, checking the installed tree, checking the archive and writing types.
 
-ZIP reuse is available for the built-in generator with plain `tsc`. It checks the compiler inputs and the ZIP using the same cache key as version `0.2.0`. Custom build commands and `tspc` run on every build. The SDK can still use its own incremental compilation.
+ZIP reuse is available for the built-in generator with plain `tsc`. It checks the compiler inputs and the ZIP using the same cache key as version `0.2.0`. Custom build commands, `tspc`, and generators with `afterGenerate` run on every build. The SDK can still use its own incremental compilation. When the log reports `cacheReason=compiler-unverified`, `cacheDetail` distinguishes unsupported configurations and failed compiler probes.
 
 ## Detection
 
@@ -84,7 +84,7 @@ With `mf-dashboard.probeIntervalMs: 0`, saving source files also skips automatic
 
 The graph stores relative paths, resolved URLs and checksums of relevant inputs, including local dotenv files. Run **Find microfrontends** after editing a config or local dotenv file to update the graph. Explicit types rebuilds read the current build configs and launcher environment.
 
-Discovery skips `node_modules`, `.git`, `dist`, `.mf-dashboard`, and `mf-dashboard.ignorePaths`. It writes one graph per workspace folder. Federation names and workspace-folder names must be unique. A conflicting search preserves the saved graph.
+Discovery skips `node_modules`, `.git`, `dist`, `.mf-dashboard`, `@mf-types`, and `mf-dashboard.ignorePaths`. It writes one graph per workspace folder. Federation names and workspace-folder names must be unique. A conflicting search preserves the saved graph.
 
 Probe cycles share manifest requests and ZIP downloads by URL. Later cycles use `If-Modified-Since` when available and reuse ZIP hashes on 304.
 

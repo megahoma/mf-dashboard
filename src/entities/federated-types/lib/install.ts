@@ -1,11 +1,13 @@
 import fs from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { HTTP_CHECK_TIMEOUT_MS } from "../../../shared/config/http-body.ts";
 import { noLog } from "../../../shared/config/logging.ts";
 import { filesFingerprint, sha256 } from "../../../shared/lib/fingerprint.ts";
-import { readLimitedBody } from "../../../shared/lib/http-body.ts";
+import { discardHttpBody, readLimitedBody } from "../../../shared/lib/http-body.ts";
+import { safeError } from "../../../shared/lib/logging.ts";
 import { createKeyedLock } from "../../../shared/lib/queue.ts";
+import { isRecord } from "../../../shared/lib/record.ts";
 import { hasZipPrefix } from "../../../shared/lib/zip.ts";
 import { DiagnosticError } from "../../../shared/models/diagnostic-error.ts";
 import type { LogContext } from "../../../shared/models/logging.ts";
@@ -16,13 +18,20 @@ import type {
   InstallTypesInput,
   InstallTypesResult,
   LocalTypesInstallTimings,
-  ZipArchive,
 } from "../models/install.ts";
 import type { InstalledEvidence } from "../models/observe.ts";
-import { checkedArchive, fingerprintArchive, unzipError } from "./archive.ts";
-import { resolveTypesPath, typesPathEscape } from "./destination.ts";
-import { readInstalledEvidenceAsync, runEvidenceTask } from "./evidence-worker-client.mts";
-import { assertTreeInside, readTree } from "./types-tree.ts";
+import { unzipError } from "./archive.ts";
+import {
+  ownedTypesDirectory,
+  resolveTypesPath,
+  typesPathEscape,
+  verifyOwnedTypesDirectory,
+} from "./destination.ts";
+import {
+  readInstalledEvidenceAsync,
+  runEvidenceTask,
+  stageArchiveAsync,
+} from "./evidence-worker-client.mts";
 
 const destinationLock = createKeyedLock();
 
@@ -31,20 +40,56 @@ export async function installTypesArchive(input: InstallTypesInput): Promise<Ins
   input.signal?.throwIfAborted();
   const target = installTarget(input);
   return destinationLock(path.resolve(input.destination), async () => {
-    const archive = await loadZip(input);
+    const bytes = await loadZipBytes(input);
+    const zipHash = verifyDownloadedZip(bytes, input.expectedZipHash);
     input.signal?.throwIfAborted();
-    return writeTypesArchive(target, archive, input.beforeReplace);
+    const staging = ownedTypesDirectory(
+      fs.mkdtempSync(path.join(verifiedParent(target), ".install-")),
+    );
+    let published = false;
+    try {
+      const filesFingerprint = await stageArchiveAsync(
+        bytes,
+        input.appDir,
+        staging,
+        input.signal,
+        true,
+      );
+      input.signal?.throwIfAborted();
+      const backup = publishTypesDirectory(target, staging.folder, () => {
+        input.beforeReplace?.();
+        input.signal?.throwIfAborted();
+        verifyOwnedTypesDirectory(staging);
+      });
+      published = true;
+      if (backup) await removeInstallDirectory(target.verify, backup, input.log);
+      return { zipHash, filesFingerprint };
+    } catch (error) {
+      input.signal?.throwIfAborted();
+      throw unzipError(error);
+    } finally {
+      if (!published)
+        await removeInstallDirectory(
+          () => {
+            target.verify();
+            verifyOwnedTypesDirectory(staging);
+          },
+          staging.folder,
+          input.log,
+        );
+    }
   });
 }
 
 export async function installLocalTypesArchive(
-  input: Pick<InstallTypesInput, "destination" | "appDir" | "beforeReplace" | "signal"> & {
+  input: Pick<InstallTypesInput, "destination" | "appDir" | "beforeReplace" | "signal" | "log"> & {
     zipPath: string;
     expectedZipHash: string;
     confirmedFilesFingerprint?: string;
     timings?: LocalTypesInstallTimings;
   },
 ): Promise<InstallTypesResult & { changed: boolean }> {
+  input.signal?.throwIfAborted();
   const target = installTarget(input);
   const { timings } = input;
   async function measure<T>(phase: keyof LocalTypesInstallTimings, work: () => T | Promise<T>) {
@@ -76,27 +121,67 @@ export async function installLocalTypesArchive(
     const { filesFingerprint: fingerprint } = await measure("installedTreeMs", () =>
       readInstalledEvidenceAsync(target.path, undefined, true, input.signal),
     );
+    input.signal?.throwIfAborted();
     const hasFiles = fingerprint && fingerprint !== filesFingerprint([]);
     if (hasFiles && fingerprint === input.confirmedFilesFingerprint) {
       target.verify();
       return { zipHash, filesFingerprint: fingerprint, changed: false };
     }
-    const { archive, archiveFingerprint } = await measure("archiveCheckMs", async () => {
-      const archive = checkedArchive(bytes, input.appDir);
-      return {
-        archive,
-        archiveFingerprint: hasFiles ? await fingerprintArchive(archive) : undefined,
-      };
-    });
-    if (hasFiles && fingerprint === archiveFingerprint) {
+    // Extract beside the destination so both directories use the same filename rules.
+    let staging: ReturnType<typeof ownedTypesDirectory>;
+    try {
+      staging = ownedTypesDirectory(fs.mkdtempSync(path.join(verifiedParent(target), ".install-")));
+    } catch (error) {
+      if (!hasFiles || !isRecord(error) || (error.code !== "EACCES" && error.code !== "EROFS"))
+        throw error;
+      const compared = await measure("archiveCheckMs", async () => {
+        const archive = await runEvidenceTask<ComparisonArchive>(
+          { kind: "archive-comparison", bytes },
+          input.log,
+          input.signal,
+        );
+        return compareArchive(
+          { destination: target.path, signal: input.signal },
+          { zipHash, archive },
+          input.log,
+        );
+      }).catch(() => undefined);
+      input.signal?.throwIfAborted();
       target.verify();
-      return { zipHash, filesFingerprint: fingerprint, changed: false };
+      if (!compared?.matches) throw error;
+      return { zipHash, filesFingerprint: compared.filesFingerprint, changed: false };
     }
-    input.signal?.throwIfAborted();
-    const installed = await measure("archiveWriteMs", () =>
-      writeTypesArchive(target, { archive, zipHash }, input.beforeReplace),
-    );
-    return { ...installed, changed: true };
+    const verifyStaging = () => {
+      target.verify();
+      verifyOwnedTypesDirectory(staging);
+    };
+    let archiveFingerprint: string;
+    let published = false;
+    try {
+      archiveFingerprint = await measure("archiveCheckMs", () =>
+        stageArchiveAsync(bytes, input.appDir, staging, input.signal),
+      );
+      input.signal?.throwIfAborted();
+      verifyStaging();
+      if (!hasFiles || fingerprint !== archiveFingerprint) {
+        await measure("archiveWriteMs", async () => {
+          const backup = publishTypesDirectory(target, staging.folder, () => {
+            input.beforeReplace?.();
+            input.signal?.throwIfAborted();
+            verifyStaging();
+          });
+          published = true;
+          if (backup) await removeInstallDirectory(target.verify, backup, input.log);
+        });
+      }
+    } catch (error) {
+      input.signal?.throwIfAborted();
+      throw unzipError(error);
+    } finally {
+      if (!published) await removeInstallDirectory(verifyStaging, staging.folder, input.log);
+    }
+    if (!published) input.signal?.throwIfAborted();
+    return { zipHash, filesFingerprint: archiveFingerprint, changed: published };
   });
 }
 
@@ -135,34 +220,31 @@ function installTarget({ appDir, destination }: Pick<InstallTypesInput, "appDir"
   };
 }
 
-function writeTypesArchive(
-  target: ReturnType<typeof installTarget>,
-  loaded: { archive: ZipArchive; zipHash: string },
-  beforeReplace?: () => void,
-): InstallTypesResult {
-  const destination = target.path;
-  const parent = path.dirname(destination);
-  // Keep validation and filesystem changes together after the asynchronous ZIP work.
+function verifiedParent(target: ReturnType<typeof installTarget>): string {
+  const parent = path.dirname(target.path);
   target.verify();
   fs.mkdirSync(parent, { recursive: true });
   target.verify();
-  const staging = fs.mkdtempSync(path.join(parent, ".install-"));
+  return parent;
+}
+
+function publishTypesDirectory(
+  target: ReturnType<typeof installTarget>,
+  staging: string,
+  beforeReplace?: () => void,
+): string | undefined {
+  const destination = target.path;
   const backup = `${destination}.backup-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   let parked = false;
+  target.verify();
+  beforeReplace?.();
+  target.verify();
   try {
-    loaded.archive.extractTo(staging);
-    target.verify();
-    assertTreeInside(staging);
-    const fingerprint = filesFingerprint(readTree(staging));
-    beforeReplace?.();
-    target.verify();
     if (fs.lstatSync(destination, { throwIfNoEntry: false })) {
       fs.renameSync(destination, backup);
       parked = true;
     }
     fs.renameSync(staging, destination);
-    if (parked) fs.rmSync(backup, { recursive: true, force: true });
-    return { zipHash: loaded.zipHash, filesFingerprint: fingerprint };
   } catch (error) {
     target.verify();
     if (
@@ -171,13 +253,22 @@ function writeTypesArchive(
       fs.lstatSync(backup, { throwIfNoEntry: false })
     )
       fs.renameSync(backup, destination);
-    try {
-      fs.rmSync(staging, { recursive: true, force: true });
-    } catch {
-      // Keep the installation error if staging cleanup fails.
-    }
-    throw unzipError(error);
+    throw error;
   }
+  return parked ? backup : undefined;
+}
+
+async function removeInstallDirectory(verify: () => void, folder: string, log?: LogContext) {
+  try {
+    verify();
+    await rm(folder, { recursive: true, force: true });
+  } catch (error) {
+    reportCleanupFailure(log, folder, error);
+  }
+}
+
+function reportCleanupFailure(log: LogContext | undefined, folder: string, error: unknown): void {
+  log?.event("warn", "types.install.cleanup.failed", { path: folder, ...safeError(error) });
 }
 
 // A custom command is not trusted: compare the directory to the zip and do not delete it on failure.
@@ -186,11 +277,11 @@ export function confirmInstalledArchive(input: InstallTypesInput): Promise<Insta
 }
 
 async function checkInstalledArchive(input: InstallTypesInput): Promise<InstallTypesResult> {
-  const loaded = await loadZip(input);
-  const result = await compareArchive(input, {
-    zipHash: loaded.zipHash,
-    filesFingerprint: await fingerprintArchive(loaded.archive),
-  });
+  const result = await compareArchive(
+    input,
+    await readComparisonArchive(input, input.log ?? noLog),
+    input.log,
+  );
   if (!result.matches)
     throw new DiagnosticError("unzip: installed files do not match the archive", {
       stage: "destination",
@@ -246,12 +337,7 @@ type ZipDownload = Pick<
 
 async function readComparisonArchive(input: ZipDownload, log: LogContext) {
   const bytes = await loadZipBytes(input);
-  const zipHash = sha256(bytes);
-  if (input.expectedZipHash && zipHash !== input.expectedZipHash)
-    throw new DiagnosticError("unzip: archive changed since probe", {
-      stage: "archive",
-      reason: "fingerprint-mismatch",
-    });
+  const zipHash = verifyDownloadedZip(bytes, input.expectedZipHash);
   const archive = await runEvidenceTask<ComparisonArchive>(
     { kind: "archive-comparison", bytes },
     log,
@@ -261,8 +347,8 @@ async function readComparisonArchive(input: ZipDownload, log: LogContext) {
 }
 
 async function compareArchive(
-  input: InstallTypesInput,
-  loaded: InstallTypesResult | { zipHash: string; archive: ComparisonArchive },
+  input: Pick<InstallTypesInput, "destination" | "signal">,
+  loaded: { zipHash: string; archive: ComparisonArchive },
   log: LogContext = noLog,
 ): Promise<ArchiveComparison> {
   const destination = path.resolve(input.destination);
@@ -277,7 +363,7 @@ async function compareArchive(
       kind: "installed",
       destination,
       fresh: true,
-      ...("archive" in loaded && { archive: loaded.archive }),
+      archive: loaded.archive,
     },
     log,
     input.signal,
@@ -292,16 +378,18 @@ async function compareArchive(
   return {
     zipHash: loaded.zipHash,
     filesFingerprint: fingerprint,
-    matches:
-      "archive" in loaded ? installed.matches === true : fingerprint === loaded.filesFingerprint,
+    matches: installed.matches === true,
   };
 }
 
-async function loadZip(
-  input: InstallTypesInput,
-): Promise<{ archive: ZipArchive; zipHash: string }> {
-  const buffer = await loadZipBytes(input);
-  return { archive: checkedArchive(buffer, input.appDir), zipHash: sha256(buffer) };
+function verifyDownloadedZip(bytes: Buffer, expectedZipHash?: string): string {
+  const zipHash = sha256(bytes);
+  if (expectedZipHash && zipHash !== expectedZipHash)
+    throw new DiagnosticError("unzip: archive changed since probe", {
+      stage: "archive",
+      reason: "fingerprint-mismatch",
+    });
+  return zipHash;
 }
 
 async function loadZipBytes(input: ZipDownload): Promise<Buffer> {
@@ -317,12 +405,14 @@ async function loadZipBytes(input: ZipDownload): Promise<Buffer> {
     input.signal?.throwIfAborted();
     throw archiveNetworkError(error, signal, timeoutMs);
   }
-  if (!response.ok)
+  if (!response.ok) {
+    discardHttpBody(response);
     throw new DiagnosticError(`network: status ${response.status} for ${input.url}`, {
       stage: "archive",
       reason: "http-status",
       status: response.status,
     });
+  }
   let buffer: Buffer;
   try {
     buffer = Buffer.from(await readLimitedBody(response));

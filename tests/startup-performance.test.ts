@@ -1140,10 +1140,17 @@ test("manual mode loads saved graphs and picks up another window's graph without
     false,
   );
   const probe = t.mock.method(session["ports"], "probe");
+  const fireGraphChange = async () => {
+    const completed = () =>
+      channel.messages.filter((line) => /refresh\.completed .*source=graph/.test(line)).length;
+    const before = completed();
+    graphEvents.fire();
+    for (let attempt = 0; completed() === before && attempt < 100; attempt++) await delay(10);
+    assert.equal(completed(), before + 1);
+  };
   writeApp("catalog");
   await publish();
-  graphEvents.fire();
-  await dashboard["run"](async () => {});
+  await fireGraphChange();
   assert.deepEqual(
     session.loaded.map((app) => app.name),
     ["catalog", "shell"],
@@ -1156,8 +1163,7 @@ test("manual mode loads saved graphs and picks up another window's graph without
   assert.ok(shellProbe);
   writeShell(43110, true);
   await publish();
-  graphEvents.fire();
-  await dashboard["run"](async () => {});
+  await fireGraphChange();
   assert.equal(session.loaded.find((app) => app.name === "shell")?.remotes[0]?.alias, "catalog");
   assert.equal(session.book.apps.get(appProbeId("shell")), shellProbe);
   const linkId = "shell\0catalog\0catalog";
@@ -1173,13 +1179,11 @@ test("manual mode loads saved graphs and picks up another window's graph without
   assert.equal(dashboard.typeDetails(linkId)?.archiveMatch, "matches");
   writeShell(43110);
   await publish();
-  graphEvents.fire();
-  await dashboard["run"](async () => {});
+  await fireGraphChange();
   assert.equal(dashboard.typeDetails(linkId), undefined);
   writeShell(43112, true);
   await publish();
-  graphEvents.fire();
-  await dashboard["run"](async () => {});
+  await fireGraphChange();
   assert.equal(session.book.apps.has(appProbeId("shell")), false);
   assert.equal(dashboard.typeDetails(linkId)?.status, "unchecked");
   assert.equal(dashboard.typeDetails(linkId)?.checkedAt, undefined);
@@ -1196,6 +1200,82 @@ test("manual mode loads saved graphs and picks up another window's graph without
   set("mf-dashboard.probeIntervalMs", 0);
   assert.match(tree.message ?? "", /«Обновить» \(↻\)/);
   assert.equal(probe.mock.callCount(), 1);
+});
+
+test("graph watcher batches events and skips a graph the dashboard already loaded", async (t) => {
+  const first = fixture(t);
+  const second = fixture(t);
+  first.writeApp("catalog");
+  second.writeApp("portal");
+  const roots = [
+    { name: "first", path: first.root },
+    { name: "second", path: second.root },
+  ];
+  const common = path.join(first.root, "shared.ts");
+  fs.writeFileSync(common, "export {};");
+  for (const root of roots) fs.mkdirSync(path.join(root.path, path.dirname(GRAPH_FILE)));
+  const graphEvents = new stub.EventEmitter<stub.Uri>();
+  const watcher = stub.workspace.createFileSystemWatcher();
+  t.mock.method(stub.workspace, "createFileSystemWatcher", (pattern?: string) =>
+    pattern === `**/${GRAPH_FILE}`
+      ? { ...watcher, onDidCreate: graphEvents.event, onDidChange: graphEvents.event }
+      : watcher,
+  );
+  const publish = () =>
+    writeWorkspaceGraphs(
+      roots,
+      {
+        apps: undefined,
+        envMode: "development",
+        ignorePaths: [],
+        extraManifestUrls: [],
+        structure: "tree",
+      },
+      {},
+      roots.flatMap((root) => Object.values(scanWorkspace(root.path))),
+      new Set([common]),
+      () => true,
+    );
+  const { dashboard, session } = await start(t, roots, { "mf-dashboard.probeIntervalMs": 60000 });
+  const probe = t.mock.method(
+    session["ports"],
+    "probe",
+    async (..._args: Parameters<DashboardSession["ports"]["probe"]>) => {},
+  );
+  const graph = t.mock.method(session["ports"].graph!, "read");
+  const fireWrites = () => {
+    for (const root of roots) graphEvents.fire(stub.Uri.file(path.join(root.path, GRAPH_FILE)));
+  };
+  const waitReads = async (count: number) => {
+    for (let attempt = 0; graph.mock.callCount() < count && attempt < 100; attempt++)
+      await delay(10);
+    await dashboard["run"](async () => {});
+    assert.equal(graph.mock.callCount(), count);
+  };
+
+  await publish();
+  await dashboard.refresh("discovery");
+  assert.deepEqual([...session.ownershipSources], [common]);
+  const saved = JSON.parse(fs.readFileSync(path.join(first.root, GRAPH_FILE), "utf8"));
+  assert.deepEqual(saved.ownershipSources, ["shared.ts"]);
+  assert.ok(!saved.apps[0].configDependencies.includes("shared.ts"));
+  await session.refresh("types", noLog, { selectTypeLinks: () => new Set() });
+  const fullProbes = () =>
+    probe.mock.calls.filter(({ arguments: args }) => args[1].typeLinks === undefined).length;
+  const afterFind = graph.mock.callCount();
+  fireWrites();
+  await waitReads(afterFind + 1);
+  assert.equal(fullProbes(), 1);
+
+  second.writeApp("checkout");
+  await publish();
+  fireWrites();
+  await waitReads(afterFind + 2);
+  assert.equal(fullProbes(), 2);
+  assert.deepEqual(
+    session.loaded.map((app) => app.name),
+    ["catalog", "checkout", "portal"],
+  );
 });
 
 test("a saved graph resolves paths in another checkout and rejects paths outside it", async (t) => {
@@ -1810,17 +1890,18 @@ test("Discover repairs a saved Rslib project path using its launcher", async (t)
   assert.equal(session.loaded[0]?.launchFolder, launcher);
   assert.equal(session.loaded[0]?.manifestPath, "/custom.json");
   assert.equal(session.loaded[0]?.port, 4600);
-  const commands: string[] = [];
-  const createTerminal = t.mock.fn((_options: { cwd: string }) => ({
-    sendText: (command: string) => commands.push(command),
+  const sendText = t.mock.fn();
+  const createTerminal = t.mock.method(stub.window, "createTerminal", () => ({
     show() {},
+    sendText,
   }));
-  Object.assign(stub.window, { createTerminal });
-  t.after(() => Reflect.deleteProperty(stub.window, "createTerminal"));
   const { startRow } = await import("../src/widgets/mf-dashboard-tree/lib/start-row.ts");
   await startRow(session.loaded[0], session, noLog);
-  assert.equal(createTerminal.mock.calls[0]?.arguments[0]?.cwd, launcher);
-  assert.deepEqual(commands, ["npm run dev"]);
+  assert.deepEqual(createTerminal.mock.calls[0].arguments[0], {
+    name: "MF nested",
+    cwd: launcher,
+  });
+  assert.deepEqual(sendText.mock.calls[0].arguments, ["npm run dev"]);
   const writesAfterMigration = writes.length;
   await session.discover();
   assert.equal(writes.length, writesAfterMigration);

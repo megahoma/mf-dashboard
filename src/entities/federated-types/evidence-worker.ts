@@ -1,11 +1,17 @@
+import { realpathSync } from "node:fs";
 import { parentPort } from "node:worker_threads";
 import { errorMessage } from "../../shared/lib/errors.ts";
 import { resolveLogFields } from "../../shared/lib/logging.ts";
 import { DiagnosticError } from "../../shared/models/diagnostic-error.ts";
 import { LocatedError } from "../../shared/models/source-problem.ts";
 import type { LogContext } from "../../shared/models/logging.ts";
-import { fingerprintArchiveBytes } from "./lib/archive.ts";
-import { indexComparisonArchive, matchesArchiveFiles } from "./lib/comparison-archive.ts";
+import { checkedArchive, extractArchive, fingerprintArchiveBytes } from "./lib/archive.ts";
+import {
+  extractBoundedArchive,
+  indexComparisonArchive,
+  matchesArchiveFiles,
+} from "./lib/comparison-archive.ts";
+import { resolveTypesPath, typesPathEscape, verifyOwnedTypesDirectory } from "./lib/destination.ts";
 import { readInstalledEvidence } from "./lib/observe.ts";
 import { sourceContains, sourceIdentity } from "./lib/sources.ts";
 import type { EvidenceReply, EvidenceTask } from "./models/evidence-worker-client.ts";
@@ -44,9 +50,27 @@ parentPort!.on("message", async (task: EvidenceTask) => {
         reply.value = { ...evidence, matches };
         break;
       }
-      case "archive":
-        reply.value = await fingerprintArchiveBytes(task.bytes, task.appDir);
+      case "archive": {
+        const { bytes, appDir, staging } = task;
+        if (!staging) {
+          reply.value = await fingerprintArchiveBytes(bytes, appDir);
+          break;
+        }
+        if (resolveTypesPath(realpathSync.native(appDir), staging.folder) !== staging.folder)
+          throw typesPathEscape("staging directory changed during installation");
+        if (task.bounded) {
+          verifyOwnedTypesDirectory(staging);
+          reply.value = await extractBoundedArchive(bytes, staging);
+          break;
+        }
+        const archive = checkedArchive(
+          Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+          appDir,
+        );
+        verifyOwnedTypesDirectory(staging);
+        reply.value = extractArchive(archive, staging.folder);
         break;
+      }
       case "archive-comparison":
         reply.value = await indexComparisonArchive(task.bytes);
         break;

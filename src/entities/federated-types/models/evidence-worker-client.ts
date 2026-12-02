@@ -1,6 +1,7 @@
 import type { DiagnosticDetails } from "../../../shared/models/diagnostic-error-types.ts";
 import type { SourceProblem } from "../../../shared/models/source-problem.ts";
 import type { LogContext, LogFields, LogLevel } from "../../../shared/models/logging.ts";
+import type { OwnedTypesDirectory } from "../lib/destination.ts";
 import type { ComparisonArchive } from "./install.ts";
 
 export type EvidenceTask =
@@ -20,7 +21,13 @@ export type EvidenceTask =
     }
   | { kind: "contains"; folder: string; tsconfig: string | null; typesFolder: string; file: string }
   | { kind: "installed"; destination: string | null; fresh?: boolean; archive?: ComparisonArchive }
-  | { kind: "archive"; bytes: Uint8Array; appDir: string }
+  | {
+      kind: "archive";
+      bytes: Uint8Array;
+      appDir: string;
+      staging?: OwnedTypesDirectory;
+      bounded?: true;
+    }
   | { kind: "archive-comparison"; bytes: Uint8Array };
 
 export type EvidenceReply = {

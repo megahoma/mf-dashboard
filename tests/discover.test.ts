@@ -1771,19 +1771,23 @@ test("consumeTypes typesFolder overrides the default", () => {
   assert.equal(app?.consumeTypes, true);
 });
 
-test("scanWorkspace skips node_modules, .git, dist, and extra segments", () => {
+test("scanWorkspace skips dependencies, generated types, and extra segments", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mf-scan-"));
   try {
     writeApp(path.join(root, "kept"), "kept");
     writeApp(path.join(root, "node_modules", "pkg"), "fromModules");
     writeApp(path.join(root, ".git"), "fromGit");
     writeApp(path.join(root, "dist"), "fromDist");
+    const installedTypes = path.join(root, "kept", "@mf-types");
+    writeApp(path.join(installedTypes, "widget"), "fromTypes");
     writeApp(path.join(root, "vendor"), "fromVendor");
     writeApp(path.join(root, "nested", "skip-me"), "fromNested");
-    const found = scanWorkspace(root, { ignorePaths: ["vendor", "nested/skip-me"] });
+    const dependencies = new Set<string>();
+    const found = scanWorkspace(root, { ignorePaths: ["vendor", "nested/skip-me"], dependencies });
     assert.deepEqual(Object.keys(found), ["kept"]);
     assert.equal(found.kept?.folder, path.join(root, "kept"));
     assert.equal(found.kept?.configFile, path.join(root, "kept", "rsbuild.config.ts"));
+    assert.ok([...dependencies].every((file) => !file.startsWith(installedTypes)));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
