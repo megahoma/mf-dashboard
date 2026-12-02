@@ -17,16 +17,12 @@ export type CompilerOutput = {
   freshBuildInfo?: boolean;
   verifyResolution?: () => Promise<void>;
   verifyContents?: () => Promise<void>;
+  writePaths?: () => Promise<{ paths: readonly string[]; declarationTrees: readonly string[] }>;
 };
 
-export type CompilerInputs = CompilerOutput & {
+export type CompilerInputs = {
   config: string;
   files: readonly string[];
-  packageManifests?: readonly string[];
-  declaredFiles?: readonly string[];
-  retainedTypesPath?: string;
-  env?: readonly string[];
-  writePaths?: () => Promise<{ paths: readonly string[]; declarationTrees: readonly string[] }>;
 };
 
 export type CacheUnavailable =
@@ -35,8 +31,19 @@ export type CacheUnavailable =
   | "extraction-unverified"
   | "retained-compiler-config"
   | "after-generate-hook"
-  | "custom-inputs-required"
-  | "declared-inputs-unavailable";
+  | "custom-command";
+
+export type CacheInputFailure =
+  | "remote-options-missing"
+  | "unsupported-compiler"
+  | "custom-implementation"
+  | "sdk-unavailable"
+  | "compiler-unavailable"
+  | "temporary-config-failed"
+  | "compiler-timeout"
+  | "compiler-output-limit"
+  | "compiler-failed"
+  | "invalid-file-list";
 
 export type CacheBypass = "cache-disabled" | "forced-rebuild" | "source-changed";
 
@@ -53,7 +60,3 @@ export type CacheReason =
   | "api-types-changed"
   | "retained-types-changed"
   | "cache-hit";
-
-export type CompilerInputDiscovery =
-  | { inputs: CompilerInputs; reason?: never; output?: never }
-  | { inputs?: never; reason: CacheUnavailable; allowDeclaredOnly?: true; output?: CompilerOutput };

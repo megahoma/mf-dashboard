@@ -2,7 +2,12 @@ import type { ConfigDirectory, LocalApp } from "../../../entities/microfrontend/
 import type { DiagnosticDetails } from "../../../shared/models/diagnostic-error-types.ts";
 import type { SourceProblem } from "../../../shared/models/source-problem.ts";
 import { cliDefaults } from "../config/generate.ts";
-import type { CacheBypass, CacheReason, CompilerRemoteOptions } from "./compiler-inputs.ts";
+import type {
+  CacheBypass,
+  CacheInputFailure,
+  CacheReason,
+  CompilerRemoteOptions,
+} from "./compiler-inputs.ts";
 
 export const GENERATION_REGISTRY_ENV = "MF_DASHBOARD_GENERATION_REGISTRY";
 
@@ -68,7 +73,6 @@ export type LocalGeneratedZip = {
 };
 
 export type PreparedGeneratedZip = LocalGeneratedZip & {
-  apiHash?: string;
   publish?(verifyInputs: () => Promise<void>): Promise<LocalGeneratedZip>;
 };
 
@@ -92,13 +96,8 @@ export type GenerationInput = {
 export type LocalGenerationInput = GenerationInput & {
   parallel?: boolean;
   workspaceFingerprint: string;
-  confirmed?: LocalGeneratedZip & {
-    inputsFingerprint: string;
-    apiHash?: string;
-    retainedTypesFingerprint?: string;
-  };
+  confirmed?: LocalGeneratedZip & { inputsFingerprint: string };
   cacheBypass?: CacheBypass;
-  declaredCacheInputs?: unknown;
 };
 
 export type GenerationPhaseTimings = {
@@ -134,10 +133,9 @@ export type GenerationTimings = GenerationProcessTimings & {
 
 export type LocalGenerationResult = LocalGeneratedZip & {
   inputsFingerprint: string | null;
-  apiHash?: string;
-  retainedTypesFingerprint?: string;
   current: boolean;
   cacheReason?: CacheReason;
+  cacheDetail?: CacheInputFailure;
   timings?: GenerationTimings;
 };
 

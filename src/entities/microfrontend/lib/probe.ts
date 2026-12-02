@@ -41,13 +41,10 @@ export function createProbeCycle(
         zipRequests: 0,
       };
       const checkTypes = input.checkTypes !== false;
-      const producers = input.typeLinks
-        ? new Set(
-            input.links
-              .filter((link) => input.typeLinks!.has(linkProbeId(link)))
-              .map((link) => link.remoteName),
-          )
-        : null;
+      const links = input.typeLinks
+        ? input.links.filter((link) => input.typeLinks!.has(linkProbeId(link)))
+        : input.links;
+      const producers = input.typeLinks ? new Set(links.map((link) => link.remoteName)) : null;
       if (producers) {
         const local = appsByName(input.apps);
         // Generation confirmations include the producer's direct local dependency hashes.
@@ -58,17 +55,22 @@ export function createProbeCycle(
             if (local.get(remote.name)?.generateTypes) producers.add(remote.name);
         }
       }
+      const consumers = producers && new Set(links.map((link) => link.consumer));
+      const apps = producers
+        ? input.apps.filter((app) => producers.has(app.name) || consumers?.has(app.name))
+        : input.apps;
+      const extras = producers ? [] : input.extraManifestUrls;
       const manifest = (url: string | null, types = checkTypes) =>
         probeManifest(url, net, cache, log, types);
       log.event("debug", "probe.started", {
-        apps: input.apps.length,
-        links: input.links.length,
-        extras: input.extraManifestUrls.length,
+        apps: apps.length,
+        links: links.length,
+        extras: extras.length,
       });
       const run = (async () => {
-        const [apps, links, extras] = await Promise.all([
+        const [appResults, linkResults, extraResults] = await Promise.all([
           Promise.all(
-            input.apps.map((app) =>
+            apps.map((app) =>
               probeConnectedApp(
                 app,
                 net,
@@ -79,33 +81,24 @@ export function createProbeCycle(
               ),
             ),
           ),
-          Promise.all(
-            input.links.map((link) =>
-              manifest(
-                link.url,
-                checkTypes && (!input.typeLinks || input.typeLinks.has(linkProbeId(link))),
-              ),
-            ),
-          ),
-          Promise.all(
-            input.extraManifestUrls.map((url) => manifest(url, checkTypes && !input.typeLinks)),
-          ),
+          Promise.all(links.map((link) => manifest(link.url))),
+          Promise.all(extras.map((url) => manifest(url))),
         ]);
-        input.apps.forEach((app, index) => putAppResult(book, app.name, apps[index]));
+        apps.forEach((app, index) => putAppResult(book, app.name, appResults[index]));
         putLinkResults(
           book,
-          input.links.map((link, index) => ({ link, ...links[index] })),
+          links.map((link, index) => ({ link, ...linkResults[index] })),
         );
-        input.extraManifestUrls.forEach((url, index) =>
-          putExternalResult(book, url, extras[index]),
-        );
-        for (const url of book.manifestFacts.keys()) {
-          if (!cache.manifests.has(url)) book.manifestFacts.delete(url);
-        }
-        if (checkTypes && !input.typeLinks)
-          for (const url of book.zips.keys()) {
-            if (!cache.seen.has(url)) book.zips.delete(url);
+        extras.forEach((url, index) => putExternalResult(book, url, extraResults[index]));
+        if (!input.typeLinks) {
+          for (const url of book.manifestFacts.keys()) {
+            if (!cache.manifests.has(url)) book.manifestFacts.delete(url);
           }
+          if (checkTypes)
+            for (const url of book.zips.keys()) {
+              if (!cache.seen.has(url)) book.zips.delete(url);
+            }
+        }
       })();
       inflight = run
         .then(

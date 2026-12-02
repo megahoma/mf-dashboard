@@ -146,12 +146,12 @@ test("bulk link publication scans the book once and preserves standalone replace
   assert.deepEqual(relevant, [...standalone.links]);
 });
 
-test("apps, links and extras share one manifest while scoped rows enrich types independently", async () => {
+test("a full probe shares manifests and a scoped probe preserves unrelated results", async () => {
   const unchecked = link("unchecked");
   const checked = link("checked");
   const requests: string[] = [];
   const book = createProbeBook();
-  await createProbeCycle(
+  const cycle = createProbeCycle(
     {
       connect: async () => true,
       get: async (url) => {
@@ -160,25 +160,31 @@ test("apps, links and extras share one manifest while scoped rows enrich types i
       },
     },
     book,
-  ).start({
+  );
+  const input = {
     apps: [localApp("local", "/local")],
     links: [unchecked, checked],
     extraManifestUrls: [manifestUrl, manifestUrl],
-    typeLinks: new Set([linkProbeId(checked)]),
-  });
-  assert.deepEqual(requests, [manifestUrl, "http://127.0.0.1:4100/types.zip"]);
-  const typed = book.links.get(linkProbeId(checked));
-  assert.ok(typed?.zipHash);
-  for (const result of [
+  };
+  await cycle.start({ ...input, checkTypes: false });
+  assert.deepEqual(requests, [manifestUrl]);
+  const unrelated = () => [
     book.apps.get(appProbeId("local")),
     book.links.get(linkProbeId(unchecked)),
     book.extras.get(externalManifestId(manifestUrl)),
-  ]) {
+  ];
+  const previous = unrelated();
+  for (const result of previous) {
     assert.equal(result?.zipHash, null);
     assert.equal(result?.buildVersion, "build-1");
     assert.deepEqual(result?.exposes, ["./Panel"]);
     assert.deepEqual(result?.shared, [{ name: "react", version: "19", singleton: true }]);
   }
+  requests.length = 0;
+  await cycle.start({ ...input, typeLinks: new Set([linkProbeId(checked)]) });
+  assert.deepEqual(requests, [manifestUrl, "http://127.0.0.1:4100/types.zip"]);
+  assert.ok(book.links.get(linkProbeId(checked))?.zipHash);
+  unrelated().forEach((value, index) => assert.equal(value, previous[index]));
 });
 
 test("manifest validators are per URL and a 304 still checks the ZIP", async (t) => {
@@ -380,11 +386,13 @@ test("scoped type checks still collect producer dependencies without checking un
   const unselected = link("dependency", dependencyUrl, "dependency");
   const book = createProbeBook();
   const requests: string[] = [];
-  await createProbeCycle(
+  const slow = gate();
+  const running = createProbeCycle(
     {
       connect: async () => true,
       get: async (url) => {
         requests.push(url);
+        if (url === unrelatedUrl) await slow.promise;
         return response(url);
       },
     },
@@ -402,16 +410,25 @@ test("scoped type checks still collect producer dependencies without checking un
     extraManifestUrls: [dependencyUrl, unrelatedUrl],
     typeLinks: new Set([linkProbeId(selected)]),
   });
-  assert.equal(requests.filter((url) => url.endsWith(".json")).length, 3);
+  try {
+    assert.equal(await Promise.race([running, setImmediate(false)]), true);
+  } finally {
+    slow.release();
+    await running;
+  }
+  assert.deepEqual(requests.filter((url) => url.endsWith(".json")).sort(), [
+    producerUrl,
+    dependencyUrl,
+  ]);
   assert.deepEqual(requests.filter((url) => url.endsWith(".zip")).sort(), [
     "http://127.0.0.1:4300/types.zip",
     "http://127.0.0.1:4301/types.zip",
   ]);
   assert.ok(book.apps.get(appProbeId("producer"))?.zipHash);
   assert.ok(book.apps.get(appProbeId("dependency"))?.zipHash);
-  assert.equal(book.apps.get(appProbeId("unrelated"))?.zipHash, null);
-  assert.equal(book.links.get(linkProbeId(unselected))?.zipHash, null);
-  assert.ok([...book.extras.values()].every((result) => result.zipHash == null));
+  assert.equal(book.apps.has(appProbeId("unrelated")), false);
+  assert.equal(book.links.has(linkProbeId(unselected)), false);
+  assert.equal(book.extras.size, 0);
 });
 
 test("checkTypes false shares manifest metadata without downloading or pruning ZIP facts", async () => {

@@ -6,7 +6,12 @@ export type Net = {
   connect(port: number): Promise<boolean>;
   get(
     url: string,
-    init?: { ifModifiedSince?: number; ifNoneMatch?: string; parseJson?: boolean },
+    init?: {
+      ifModifiedSince?: number;
+      ifNoneMatch?: string;
+      parseJson?: boolean;
+      validatorUrl?: string;
+    },
   ): Promise<{
     ok: boolean;
     status?: number;
@@ -15,6 +20,8 @@ export type Net = {
     lastModified: number | null;
     etag?: string;
     notModified?: boolean;
+    redirected?: true;
+    responseUrl?: string;
   }>;
 };
 
@@ -56,6 +63,8 @@ export type ProbeBook = {
 export type ZipFact = {
   zipMtime: number | null;
   zipHash: string;
+  redirected?: true;
+  validatorUrl?: string;
 };
 
 export type ProbeCycleInput = {

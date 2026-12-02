@@ -43,7 +43,11 @@ export function discoveredNames({ scans }: DiscoverySnapshot) {
 }
 
 export function discoveryFilesAreCurrent({ checks }: Pick<DiscoverySnapshot, "checks">): boolean {
-  return checks.every(({ dependencies, stamp }) => stamp === configFilesStamp(dependencies));
+  const files = new ObservedConfigFiles();
+  return checks.every(({ dependencies, stamp }) => {
+    for (const file of dependencies) files.add(file);
+    return stamp === configFilesStamp(dependencies, files.observations);
+  });
 }
 
 export function prepareDiscoverySnapshot(

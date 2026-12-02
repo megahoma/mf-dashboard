@@ -1,10 +1,15 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import path from "node:path";
-import { EMPTY_TYPES_FINGERPRINT } from "../../../entities/federated-types/config/freshness.ts";
-import { readInstalledEvidenceAsync } from "../../../entities/federated-types/lib/evidence-worker-client.mts";
+import { promisify } from "node:util";
+import { isRecord } from "../../../shared/lib/record.ts";
 import type {
+  CacheInputFailure,
   CacheUnavailable,
-  CompilerInputDiscovery,
   CompilerInputs,
+  CompilerRemoteOptions,
 } from "../models/compiler-inputs.ts";
 import type {
   LocalGenerationInput,
@@ -13,36 +18,94 @@ import type {
   PreparedGeneratedZip,
 } from "../models/generate.ts";
 import { compilerInputsFingerprint } from "./compiler-inputs.ts";
-import { apiTypesRevision, readApiTypesHash, readTypesZip } from "./generated-zip.ts";
+import { readTypesZip } from "./generated-zip.ts";
 
-export function declaredCompilerInputs(
-  cwd: string,
-  identity: readonly unknown[],
-  declaration: unknown,
-  automatic: CompilerInputDiscovery,
-): CompilerInputDiscovery {
-  if (declaration === undefined || (automatic.reason && !automatic.allowDeclaredOnly))
-    return automatic;
-  if (!declaration || typeof declaration !== "object" || Array.isArray(declaration))
-    return { reason: "declared-inputs-unavailable" };
-  const { files, env = [] } = declaration as Record<string, unknown>;
-  if (
-    !Array.isArray(files) ||
-    !files.length ||
-    !files.every((file) => typeof file === "string" && file.trim() && !file.includes("\0")) ||
-    !Array.isArray(env) ||
-    !env.every((name) => typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name))
-  )
-    return { reason: "declared-inputs-unavailable" };
-  return {
-    inputs: {
-      files: [],
-      ...automatic.inputs,
-      config: JSON.stringify(["declared-v2", cwd, identity, automatic.inputs?.config]),
-      declaredFiles: [...new Set(files.map((file) => path.resolve(cwd, file)))].sort(),
-      env: [...new Set(["PATH", "ComSpec", "NODE_OPTIONS", "NODE_PATH", ...env])].sort(),
-    },
-  };
+const run = promisify(execFile);
+
+type CacheInputLookup =
+  | { inputs: CompilerInputs; reason?: never; detail?: never }
+  | { inputs: null; reason: CacheUnavailable; detail?: CacheInputFailure };
+
+export async function listCacheInputs(
+  mfRequire: NodeJS.Require,
+  remote: CompilerRemoteOptions | undefined,
+  appDir: string,
+  configuredCwd: string | undefined,
+  measure: MeasureGenerationPhase,
+): Promise<CacheInputLookup> {
+  if (!remote)
+    return { inputs: null, reason: "compiler-unverified", detail: "remote-options-missing" };
+  if (remote.afterGenerate) return { inputs: null, reason: "after-generate-hook" };
+  // Extraction can add declarations to the ZIP that the compiler never reads.
+  if (remote.extractRemoteTypes || remote.extractThirdParty)
+    return { inputs: null, reason: "extraction-unverified" };
+  if ((remote.compilerInstance ?? "tsc") !== "tsc")
+    return { inputs: null, reason: "compiler-unverified", detail: "unsupported-compiler" };
+  if (remote.implementation)
+    return { inputs: null, reason: "compiler-unverified", detail: "custom-implementation" };
+  let detail: CacheInputFailure = "sdk-unavailable";
+  try {
+    const { retrieveRemoteConfig } = mfRequire("@module-federation/dts-plugin/core") as {
+      retrieveRemoteConfig(options: CompilerRemoteOptions): {
+        tsConfig: unknown;
+        mapComponentsToExpose: Record<string, string>;
+      };
+    };
+    const { tsConfig, mapComponentsToExpose } = retrieveRemoteConfig(remote);
+    const sdkRequire = createRequire(mfRequire.resolve("@module-federation/dts-plugin"));
+    const { TEMP_DIR } = sdkRequire("@module-federation/sdk") as { TEMP_DIR: string };
+    detail = "compiler-unavailable";
+    const cwd = path.resolve(appDir, configuredCwd ?? remote.context ?? appDir);
+    const compilerPackage = createRequire(path.join(cwd, "package.json")).resolve(
+      "typescript/package.json",
+      { paths: [cwd, appDir] },
+    );
+    const { bin } = JSON.parse(await readFile(compilerPackage, "utf8")) as {
+      bin?: string | { tsc?: string };
+    };
+    const tsc = path.resolve(
+      path.dirname(compilerPackage),
+      typeof bin === "string" ? bin : (bin?.tsc ?? "./bin/tsc"),
+    );
+
+    // Relative compiler options resolve from the same directory as the SDK's temporary config.
+    const directory = path.join(cwd, "node_modules", TEMP_DIR);
+    const file = path.join(directory, `mf-dashboard-inputs-${randomUUID()}.json`);
+    const config = JSON.stringify(tsConfig);
+    detail = "temporary-config-failed";
+    await mkdir(directory, { recursive: true });
+    await writeFile(file, config, { flag: "wx" });
+    let files: string[];
+    try {
+      detail = "compiler-failed";
+      const { stdout } = await measure("inputCompilerMs", () =>
+        run(process.execPath, [tsc, "--listFilesOnly", "--pretty", "false", "--project", file], {
+          cwd,
+          encoding: "utf8",
+          timeout: 60_000,
+          maxBuffer: 16 * 1024 * 1024,
+        }),
+      );
+      files = stdout.split(/\r?\n/).filter(Boolean);
+      detail = "temporary-config-failed";
+    } finally {
+      await rm(file, { force: true });
+    }
+    if (!files.length || files.some((file) => !path.isAbsolute(file)))
+      return { inputs: null, reason: "compiler-unverified", detail: "invalid-file-list" };
+    return {
+      inputs: {
+        config: JSON.stringify([config, mapComponentsToExpose, remote.generateAPITypes]),
+        files: [compilerPackage, tsc, ...files],
+      },
+    };
+  } catch (error) {
+    if (detail === "compiler-failed" && isRecord(error)) {
+      if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") detail = "compiler-output-limit";
+      else if (error.killed === true && error.signal === "SIGTERM") detail = "compiler-timeout";
+    }
+    return { inputs: null, reason: "compiler-unverified", detail };
+  }
 }
 
 export async function rebuildLocalArchive(
@@ -53,88 +116,39 @@ export async function rebuildLocalArchive(
   measure: MeasureGenerationPhase = (_phase, work) => work(),
   unavailable?: CacheUnavailable,
   verifyCompilerInputs?: () => Promise<void>,
-  apiPath?: string | null,
 ): Promise<LocalGenerationResult> {
   const fingerprintInputs = (value: CompilerInputs) =>
     measure("inputsMs", () =>
       measure("inputHashMs", () => compilerInputsFingerprint(input.workspaceFingerprint, value)),
     );
-  const observed = inputs ? await fingerprintInputs(inputs).catch(() => null) : null;
-  const fingerprint = unavailable ? null : observed;
-  const retainedTypesPath = inputs?.retainedTypesPath;
-  const readRetainedTypes = async () => {
-    if (!retainedTypesPath) return;
-    const evidence = await measure("zipMs", () =>
-      readInstalledEvidenceAsync(retainedTypesPath, undefined, true),
-    ).catch(() => undefined);
-    const hash = evidence?.filesFingerprint;
-    return hash && hash !== EMPTY_TYPES_FINGERPRINT ? hash : undefined;
-  };
+  const fingerprint = inputs ? await fingerprintInputs(inputs) : null;
   const { confirmed, cacheBypass } = input;
   let cacheReason: NonNullable<LocalGenerationResult["cacheReason"]>;
   if (cacheBypass === "cache-disabled" || cacheBypass === "forced-rebuild")
     cacheReason = cacheBypass;
-  else if (unavailable || !inputs) cacheReason = unavailable ?? "compiler-unverified";
-  else if (!fingerprint)
-    cacheReason = inputs.declaredFiles ? "declared-inputs-unavailable" : "inputs-unavailable";
+  else if (!inputs) cacheReason = unavailable ?? "compiler-unverified";
   else if (cacheBypass === "source-changed") cacheReason = cacheBypass;
   else if (!confirmed) cacheReason = "no-confirmation";
   else if (confirmed.zipPath !== zipPath) cacheReason = "zip-path-changed";
   else if (confirmed.inputsFingerprint !== fingerprint) cacheReason = "inputs-changed";
   else {
-    const zip = await measure("zipMs", () => readTypesZip(zipPath)).catch(() => null);
-    if (zip?.zipHash === confirmed.zipHash) {
-      const apiHash = apiPath ? await measure("zipMs", () => readApiTypesHash(apiPath)) : undefined;
-      if (apiPath === undefined || (apiHash && apiHash === confirmed.apiHash)) {
-        const retainedTypesFingerprint = await readRetainedTypes();
-        if (
-          !retainedTypesPath ||
-          (retainedTypesFingerprint &&
-            retainedTypesFingerprint === confirmed.retainedTypesFingerprint)
-        )
-          return {
-            ...zip,
-            ...(apiHash && { apiHash }),
-            ...(retainedTypesFingerprint && { retainedTypesFingerprint }),
-            inputsFingerprint: fingerprint,
-            current: true,
-            cacheReason: "cache-hit",
-          };
-        cacheReason = "retained-types-changed";
-      } else cacheReason = apiHash ? "api-types-changed" : "api-types-missing-or-invalid";
-    } else {
-      cacheReason = zip ? "zip-changed" : "zip-missing-or-invalid";
-    }
+    const zip = await measure("zipMs", () => readTypesZip(zipPath));
+    if (zip && zip.zipHash === confirmed.zipHash)
+      return { ...zip, inputsFingerprint: fingerprint, current: true, cacheReason: "cache-hit" };
+    cacheReason = zip ? "zip-changed" : "zip-missing-or-invalid";
   }
-  const beforeApi = apiPath && fingerprint ? apiTypesRevision(apiPath) : undefined;
   const generated = await generate();
   const { publish } = generated;
-  let apiHash: string | undefined;
-  if (apiPath && fingerprint) {
-    if (publish) apiHash = generated.apiHash;
-    else if (beforeApi !== undefined)
-      apiHash = await measure("zipMs", () => readApiTypesHash(apiPath, beforeApi));
-  }
   const verifyFingerprint = async () => {
-    if (inputs && observed && (await fingerprintInputs(inputs)) !== observed)
+    if (inputs && (await fingerprintInputs(inputs)) !== fingerprint)
       throw new Error("Compiler inputs changed during type generation");
   };
   const zip = publish
     ? await publish(async () => {
-        if (inputs && !observed)
-          throw new Error("Could not verify compiler inputs for type publication");
         await verifyCompilerInputs?.();
         await verifyFingerprint();
       })
     : generated;
   if (!publish) await verifyFingerprint();
-  const retainedTypesFingerprint = fingerprint ? await readRetainedTypes() : undefined;
-  return {
-    ...zip,
-    ...(apiHash && { apiHash }),
-    ...(retainedTypesFingerprint && { retainedTypesFingerprint }),
-    inputsFingerprint: fingerprint,
-    current: false,
-    cacheReason,
-  };
+  return { ...zip, inputsFingerprint: fingerprint, current: false, cacheReason };
 }

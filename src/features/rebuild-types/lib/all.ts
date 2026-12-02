@@ -25,17 +25,17 @@ import {
   type RebuildAllReport,
   type RebuildAppStatus,
 } from "../models/all.ts";
-import type { CacheBypass, CacheReason } from "../models/compiler-inputs.ts";
+import type { CacheBypass, CacheInputFailure, CacheReason } from "../models/compiler-inputs.ts";
 import {
   emptyGenerationPhaseTimings,
   type GenerationPhaseTimings,
   type GenerationTimings,
   type LocalGeneratedZip,
   type LocalGenerationInput,
+  type LocalGenerationResult,
   type MeasureGenerationPhase,
 } from "../models/generate.ts";
-import { declaredCompilerInputs, rebuildLocalArchive } from "./build-cache.ts";
-import { rebuildCommandLine, runRebuildCommand } from "./command.ts";
+import { runRebuildCommand } from "./command.ts";
 import { generateLocalFederatedTypes } from "./generate.mts";
 import { generatedZip, zipRevision } from "./generated-zip.ts";
 import { inputsFingerprint, rebuildConfigFingerprint } from "./inputs-fingerprint.ts";
@@ -195,6 +195,7 @@ export async function rebuildAllTypes(
     let generationTimings = retry?.generationTimings;
     let commandTimings: GenerationPhaseTimings | undefined;
     let cacheReason: CacheReason | undefined;
+    let cacheDetail: CacheInputFailure | undefined;
     let changedDependencies: string | undefined;
     const recordGenerationTimings = (timings?: GenerationTimings) => {
       if (!timings) return;
@@ -251,6 +252,7 @@ export async function rebuildAllTypes(
         app: app.name,
         status: outcome,
         cacheReason,
+        cacheDetail,
         changedDependencies,
         index: index + 1,
         total,
@@ -331,6 +333,7 @@ export async function rebuildAllTypes(
               appDir: app.folder,
               beforeReplace: resolveTarget,
               signal,
+              log,
               timings,
               confirmedFilesFingerprint:
                 sameRemote && previous.zipHash === zip.zipHash
@@ -441,16 +444,8 @@ export async function rebuildAllTypes(
       const fingerprint = (tsconfig: string) =>
         context.fingerprintInputs?.(app, customZipPath, tsconfig, dependencyInputs) ??
         inputsFingerprint(app, context, customZipPath, tsconfig, dependencyInputs);
-      const declaredCacheInputs = context.declaredCacheInputs?.(app);
       const readSources = () =>
-        sourceIdentityAsync(
-          app.folder,
-          app.tsconfig,
-          app.typesFolder,
-          log,
-          signal,
-          declaredCacheInputs !== undefined,
-        );
+        sourceIdentityAsync(app.folder, app.tsconfig, app.typesFolder, log, signal);
       const { sources, inputs } = await measured(
         async () => {
           const sources = await readSources();
@@ -511,43 +506,28 @@ export async function rebuildAllTypes(
             ? { ...previous.local, zipHash: previous.zipHash }
             : undefined,
         cacheBypass,
-        declaredCacheInputs,
         ...(parallel && { parallel }),
       };
-      let result;
+      let result: LocalGenerationResult;
       const generateStarted = Date.now();
       try {
         if (customZipPath !== null) {
           const timings = (commandTimings = emptyGenerationPhaseTimings());
           const measure: MeasureGenerationPhase = (phase, work) =>
             measured(work, (duration) => (timings[phase] = (timings[phase] ?? 0) + duration));
-          const custom = declaredCompilerInputs(
-            app.folder,
-            [
-              "shell",
-              rebuildCommandLine(app, command),
-              process.platform,
-              process.execPath,
-              process.version,
-            ],
-            declaredCacheInputs,
-            { reason: "custom-inputs-required", allowDeclaredOnly: true },
+          const before = zipRevision(customZipPath);
+          await measure("compileMs", () =>
+            io.runRebuildCommand(app, command, log, undefined, signal),
           );
-          result = await rebuildLocalArchive(
-            generation,
-            customZipPath,
-            custom.inputs ?? null,
-            async () => {
-              const before = zipRevision(customZipPath);
-              await measure("compileMs", () =>
-                io.runRebuildCommand(app, command, log, undefined, signal),
-              );
-              signal?.throwIfAborted();
-              return measure("zipMs", () => generatedZip(customZipPath, before, app.folder));
-            },
-            measure,
-            custom.reason,
-          );
+          signal?.throwIfAborted();
+          const zip = await measure("zipMs", () => generatedZip(customZipPath, before, app.folder));
+          // A custom ZIP is evidence for published types, even though its command always runs.
+          result = {
+            ...zip,
+            inputsFingerprint: inputs,
+            current: false,
+            cacheReason: "custom-command",
+          };
         } else {
           result = await io.generateLocalFederatedTypes(
             generation,
@@ -562,11 +542,11 @@ export async function rebuildAllTypes(
         context.typesDirectoryChanged?.(app.name);
       }
       const { current, timings } = result;
-      // Custom ZIPs are also used as local evidence for comparison with a published archive.
-      const localFingerprint = result.inputsFingerprint ?? (customZipPath !== null ? inputs : null);
+      const localFingerprint = result.inputsFingerprint;
       const zip: LocalGeneratedZip = { zipPath: result.zipPath, zipHash: result.zipHash };
       recordGenerationTimings(timings);
       cacheReason = result.cacheReason;
+      cacheDetail = result.cacheDetail;
       const dependencyTypes = Object.fromEntries(
         dependencyInputs.map(([alias, , hash]) => [alias, hash]),
       );
@@ -606,10 +586,6 @@ export async function rebuildAllTypes(
             ? {
                 zipPath: zip.zipPath,
                 inputsFingerprint: localFingerprint,
-                ...(result.apiHash && { apiHash: result.apiHash }),
-                ...(result.retainedTypesFingerprint && {
-                  retainedTypesFingerprint: result.retainedTypesFingerprint,
-                }),
                 dependencyTypes,
               }
             : undefined,

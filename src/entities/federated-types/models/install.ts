@@ -1,3 +1,5 @@
+import type { LogContext } from "../../../shared/models/logging.ts";
+
 export type ZipEntry = {
   name: string;
   directory: boolean;
@@ -29,6 +31,7 @@ export type InstallTypesInput = {
   expectedZipHash?: string;
   beforeReplace?: () => void;
   signal?: AbortSignal;
+  log?: LogContext;
 };
 
 export type InstallTypesResult = {

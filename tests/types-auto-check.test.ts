@@ -478,6 +478,9 @@ test("manual targets use current config URLs and include newly added consumer re
   const f = fixture(t);
   await f.provider.refresh("startup");
   const link = f.row().children.find((node) => node.name === "palette")!;
+  await f.provider.checkTypes(link);
+  const { zips } = f.provider.session.book;
+  assert.ok(zips.has("http://localhost:4501/types.zip"));
   const config = path.join(f.root, "studio", "rsbuild.config.ts");
   fs.writeFileSync(
     config,
@@ -485,7 +488,14 @@ test("manual targets use current config URLs and include newly added consumer re
   );
   await f.provider.checkTypes(link);
   assert.ok(f.zipRequests().includes("http://localhost:45111/types.zip"));
+  assert.ok(zips.has("http://localhost:4501/types.zip"));
+  assert.ok(zips.has("http://localhost:45111/types.zip"));
   const app = f.row();
+  const editor = path.join(f.root, "editor", "rsbuild.config.ts");
+  fs.writeFileSync(
+    editor,
+    fs.readFileSync(editor, "utf8").replace("localhost:4501", "localhost:45111"),
+  );
   fs.writeFileSync(
     config,
     fs
@@ -497,6 +507,7 @@ test("manual targets use current config URLs and include newly added consumer re
   );
   await f.provider.checkTypes(app);
   assert.ok(f.zipRequests().includes("http://localhost:45112/types.zip"));
+  assert.equal(zips.has("http://localhost:4501/types.zip"), false);
 });
 
 test("a failed manual refresh retains the previous type result and check time", async (t) => {

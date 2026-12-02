@@ -1,5 +1,9 @@
 import { MAX_HTTP_BODY_BYTES } from "../config/http-body.ts";
 
+export function discardHttpBody(response: Response): void {
+  void response.body?.cancel().catch(() => undefined);
+}
+
 export async function readLimitedBody(
   response: Response,
   limit = MAX_HTTP_BODY_BYTES,
@@ -8,6 +12,7 @@ export async function readLimitedBody(
   if (declared != null && declared !== "") {
     const size = Number(declared);
     if (!Number.isFinite(size) || size < 0 || size > limit) {
+      discardHttpBody(response);
       throw new Error(`response exceeds ${limit} bytes`);
     }
   }

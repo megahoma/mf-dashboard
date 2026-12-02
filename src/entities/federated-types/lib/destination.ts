@@ -7,6 +7,23 @@ export function typesPathEscape(message = "types path escapes the consumer"): Di
   return new DiagnosticError(message, { stage: "destination", reason: "path-escape" });
 }
 
+export type OwnedTypesDirectory = { folder: string; identity: string };
+
+function directoryIdentity(folder: string): string {
+  const stat = fs.lstatSync(folder, { bigint: true, throwIfNoEntry: false });
+  if (!stat?.isDirectory()) throw typesPathEscape("staging directory changed during installation");
+  return `${stat.dev}:${stat.ino}`;
+}
+
+export function ownedTypesDirectory(folder: string): OwnedTypesDirectory {
+  return { folder, identity: directoryIdentity(folder) };
+}
+
+export function verifyOwnedTypesDirectory({ folder, identity }: OwnedTypesDirectory): void {
+  if (directoryIdentity(folder) !== identity)
+    throw typesPathEscape("staging directory changed during installation");
+}
+
 function relativeInside(root: string, target: string): string {
   const relative = path.relative(root, target);
   if (!isConfinedRelativePath(relative)) throw typesPathEscape();

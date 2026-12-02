@@ -54,6 +54,7 @@ export async function installRemoteTypes(
       url: zipUrl,
       command: dependencyRefetchCommand(command, consumer, remote, apps),
       beforeReplace: () => dependencyTypesTarget(consumer, remote, apps),
+      log,
       ...(signal && { signal }),
       runCommand: async (command, cwd, timeoutMs) => {
         const started = Date.now();

@@ -1,14 +1,12 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { constants, lstatSync, realpathSync, statSync } from "node:fs";
-import { access, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { constants, lstatSync, realpathSync } from "node:fs";
+import { access, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { promisify } from "node:util";
 import { pathIsInside } from "../../../shared/lib/paths.ts";
 import type {
-  CacheUnavailable,
-  CompilerInputDiscovery,
   CompilerInputs,
   CompilerOutput,
   CompilerRemoteOptions,
@@ -158,8 +156,7 @@ async function resolveTsPatch(cwd: string, appRequire: NodeJS.Require) {
     )
       return;
   }
-  const { ino, mtimeNs, size } = statSync(runtime, { bigint: true });
-  return { manifest, compiler, runtime, runtimeStamp: `${ino}:${mtimeNs}:${size}` };
+  return { manifest, compiler, runtime };
 }
 
 async function runtimeFiles(folder: string): Promise<string[]> {
@@ -250,7 +247,6 @@ async function tsPatchInputs(
       .sort();
   const runtime = await readRuntimeFiles();
   return {
-    dependencies: [...packages],
     resolutions,
     async runtimeFilesChanged() {
       return JSON.stringify(await readRuntimeFiles()) !== JSON.stringify(runtime);
@@ -308,33 +304,47 @@ function compilerResolution(stdout: string) {
   return { files, packageManifests: [...manifests].sort() };
 }
 
-export async function listCompilerInputs(
+function hasCompilerTransformers(plugins: unknown): boolean {
+  // An installed patch can load transformers even when invoked as tsc.
+  return (
+    plugins !== undefined &&
+    (!Array.isArray(plugins) ||
+      plugins.some(
+        (plugin) =>
+          !plugin ||
+          typeof plugin.name !== "string" ||
+          plugin.transform !== undefined ||
+          plugin.customTransformers,
+      ))
+  );
+}
+
+export async function prepareCompilerOutput(
   mfRequire: NodeJS.Require,
   remote: CompilerRemoteOptions | undefined,
   appDir: string,
   configuredCwd: string | undefined,
-  hasDeclaredInputs = false,
-  outputOnly = false,
-  prepareStage?: (
+  local: boolean,
+  prepareStage: (
     readAssets: (options: CompilerRemoteOptions) => { apiTypesPath: string; zipTypesPath: string },
   ) => ReturnType<typeof stageTypesOutput>,
-  measure: MeasureGenerationPhase = (_phase, work) => work(),
-): Promise<CompilerInputDiscovery> {
+  measure: MeasureGenerationPhase,
+): Promise<CompilerOutput | undefined> {
   const command = splitCompilerCommand(remote?.compilerInstance ?? "tsc");
-  if (!remote || !command?.length) return { reason: "compiler-unverified" };
+  if (!remote || !command?.length || remote.afterGenerate || remote.implementation) return;
   const [compiler, ...args] = command;
-  const extractsTypes = Boolean(remote?.extractRemoteTypes || remote?.extractThirdParty);
-  if (remote.afterGenerate) return { reason: "after-generate-hook" };
-  if (compiler !== "tsc" && compiler !== "tspc")
-    return { reason: "compiler-unverified", allowDeclaredOnly: true };
+  if (compiler !== "tsc" && compiler !== "tspc") return;
   if (
     args.length &&
     (args.length !== 2 || args[0] !== "--pretty" || !/^(true|false)$/.test(args[1]))
   )
-    return { reason: "compiler-unverified" };
-  if (remote.implementation) return { reason: "compiler-unverified", allowDeclaredOnly: true };
+    return;
   if (compiler === "tsc" && (changesNodeRuntime(process.env.NODE_OPTIONS) || process.env.NODE_PATH))
-    return { reason: "compiler-unverified" };
+    return;
+  const checkWritePaths =
+    local && compiler === "tsc" && !remote.extractRemoteTypes && !remote.extractThirdParty;
+  // The SDK handles the normal incremental build when it retains the types directory.
+  if (local && !checkWritePaths && remote.deleteTypesFolder !== true) return;
   try {
     const { retrieveRemoteConfig, retrieveMfTypesPath, retrieveTypesAssetsInfo } = mfRequire(
       "@module-federation/dts-plugin/core",
@@ -360,7 +370,7 @@ export async function listCompilerInputs(
       compiler === "tspc"
         ? await measure("inputRuntimeMs", () => resolveTsPatch(cwd, appRequire))
         : undefined;
-    if (compiler === "tspc" && !patch) return { reason: "compiler-unverified" };
+    if (compiler === "tspc" && !patch) return;
     const compilerRequire = patch ? createRequire(patch.compiler) : appRequire;
     const compilerPackage = compilerRequire.resolve(
       "typescript/package.json",
@@ -427,13 +437,12 @@ export async function listCompilerInputs(
     const keepsTypes = (remoteOptions?.deleteTypesFolder ?? remote.deleteTypesFolder) === false;
     const keepsCompilerConfig = (remoteOptions?.deleteTsConfig ?? remote.deleteTsConfig) === false;
     const canStage =
-      prepareStage &&
       typeof retrieveTypesAssetsInfo === "function" &&
       (remoteOptions?.abortOnError ?? remote.abortOnError) !== false &&
       !keepsTypes &&
       !keepsCompilerConfig;
     const originalOptions =
-      canStage || patch || !outputOnly || keepsTypes
+      canStage || patch || checkWritePaths || keepsTypes
         ? (await showConfig().catch(() => undefined))?.compilerOptions
         : undefined;
     const incremental =
@@ -446,77 +455,73 @@ export async function listCompilerInputs(
       incremental &&
       !staged &&
       (Boolean(patch) || keepsTypes || originalOptions?.declarationMap === true);
-    const bypass = keepsCompilerConfig
-      ? "retained-compiler-config"
-      : extractsTypes && !hasDeclaredInputs
-        ? "extraction-unverified"
-        : outputOnly
-          ? "compiler-unverified"
-          : undefined;
-    if (bypass && !staged) return { reason: bypass, output: { freshBuildInfo } };
-    const stagedConfig = staged ? retrieveRemoteConfig(staged.options) : undefined;
-    const compilerConfig = stagedConfig ? JSON.stringify(stagedConfig.tsConfig) : config;
-    const resolution = compilerResolution(await readCompiler("--listFilesOnly", compilerConfig));
-    const { files, packageManifests } = resolution;
-    if (!files.length || (staged && files.some((file) => pathIsInside(staged.directory, file))))
-      return { reason: "compiler-unverified", output: { freshBuildInfo } };
+    const writePaths = async () => {
+      if (!remoteOptions) throw new Error("SDK write paths unavailable");
+      const effective = await showConfig();
+      if (hasCompilerTransformers(effective.compilerOptions?.plugins))
+        throw new Error("Compiler write paths unavailable with transformers");
+      const { outDir, declarationDir, tsBuildInfoFile, outFile, incremental, composite } =
+        effective.compilerOptions ?? {};
+      // An inherited outFile can emit a companion .d.ts outside the declaration tree.
+      if (!outDir || outFile) throw new Error("Compiler write paths unavailable");
+      const configuredBuildInfo = tsConfig.compilerOptions?.tsBuildInfoFile;
+      // --showConfig can report a placeholder when TypeScript infers a build-info path.
+      if ((incremental || composite) && (!tsBuildInfoFile?.trim() || !configuredBuildInfo?.trim()))
+        throw new Error("Compiler build-info path unavailable");
+      const typesPath = retrieveMfTypesPath(tsConfig, remoteOptions);
+      const { apiTypesPath, zipTypesPath } = retrieveTypesAssetsInfo(remote);
+      const sdkPaths = remoteOptions.generateAPITypes
+        ? [zipTypesPath, apiTypesPath]
+        : [zipTypesPath];
+      if (![typesPath, ...sdkPaths].every(path.isAbsolute))
+        throw new Error("SDK write paths unavailable");
+      const entries = Object.keys(mapComponentsToExpose).map((expose) =>
+        path.join(typesPath, `${expose === "." ? "index" : expose}.d.ts`),
+      );
+      const paths = [cwd, directory, ...sdkPaths, ...entries];
+      if (tsBuildInfoFile) paths.push(path.resolve(directory, tsBuildInfoFile));
+      // SDK cleanup also uses the original value relative to its context or process CWD.
+      if (configuredBuildInfo) {
+        paths.push(path.resolve(remoteOptions.context ?? appDir, configuredBuildInfo));
+        paths.push(path.resolve(appDir, configuredBuildInfo));
+      }
+      const declarationTrees = [typesPath, path.resolve(directory, outDir)];
+      if (declarationDir) declarationTrees.push(path.resolve(directory, declarationDir));
+      return { paths, declarationTrees };
+    };
     const output: CompilerOutput = {
       freshBuildInfo,
-      verifyResolution: staged
-        ? async () => {
-            const currentConfig = JSON.stringify(retrieveRemoteConfig(staged.options).tsConfig);
-            const currentResolution = compilerResolution(
-              await readCompiler("--listFilesOnly", currentConfig),
-            );
-            if (
-              currentConfig !== compilerConfig ||
-              JSON.stringify(currentResolution) !== JSON.stringify(resolution)
-            )
-              throw new Error("Compiler resolution changed during type generation");
-          }
-        : undefined,
+      writePaths: checkWritePaths && !keepsCompilerConfig ? writePaths : undefined,
     };
-    const withoutCache = async (
-      reason: CacheUnavailable,
-      runtimeFiles: readonly string[] = [],
-    ): Promise<CompilerInputDiscovery> => {
-      if (!staged) return { reason, output };
-      const fingerprint = () =>
-        measure("inputHashMs", () =>
-          compilerInputsFingerprint("", {
-            config: compilerConfig,
-            files: [...new Set([...files, ...runtimeFiles])],
-            packageManifests,
-          }),
-        );
-      const before = await fingerprint();
-      return {
-        reason,
-        output: {
-          ...output,
-          async verifyContents() {
-            await output.verifyContents?.();
-            if ((await fingerprint()) !== before)
-              throw new Error("Compiler inputs changed during type generation");
-          },
-        },
-      };
+    if (!staged) return output;
+    const compilerConfig = JSON.stringify(retrieveRemoteConfig(staged.options).tsConfig);
+    const resolution = compilerResolution(await readCompiler("--listFilesOnly", compilerConfig));
+    const { files, packageManifests } = resolution;
+    if (!files.length || files.some((file) => pathIsInside(staged.directory, file))) return output;
+    output.verifyResolution = async () => {
+      const currentConfig = JSON.stringify(retrieveRemoteConfig(staged.options).tsConfig);
+      const currentResolution = compilerResolution(
+        await readCompiler("--listFilesOnly", currentConfig),
+      );
+      if (
+        currentConfig !== compilerConfig ||
+        JSON.stringify(currentResolution) !== JSON.stringify(resolution)
+      )
+        throw new Error("Compiler resolution changed during type generation");
     };
-    let effective: SdkTsConfig | undefined;
     let patchInputs: Awaited<ReturnType<typeof tsPatchInputs>>;
     if (patch) {
       try {
-        effective = staged
-          ? (JSON.parse(await readCompiler("--showConfig", compilerConfig)) as SdkTsConfig)
-          : await showConfig();
+        const effective = JSON.parse(
+          await readCompiler("--showConfig", compilerConfig),
+        ) as SdkTsConfig;
         patchInputs = await measure("inputRuntimeMs", () =>
           tsPatchInputs(patch.manifest, patch.compiler, file, effective?.compilerOptions?.plugins),
         );
       } catch {
-        return withoutCache("transformer-unverified");
+        // The compiler inputs can still be checked when its transformer configuration is unknown.
       }
-      if (!patchInputs) return withoutCache("transformer-unverified");
-      if (staged) {
+      if (patchInputs) {
         const { resolutions, runtimeFilesChanged } = patchInputs;
         output.verifyContents = () =>
           measure("inputRuntimeMs", async () => {
@@ -547,47 +552,6 @@ for (const [from, name, entry] of requests) {
           });
       }
     }
-    if (bypass) return withoutCache(bypass, patchInputs?.files);
-    const retainedTypesPath =
-      keepsTypes && typeof retrieveMfTypesPath === "function"
-        ? retrieveMfTypesPath(tsConfig, remoteOptions ?? remote)
-        : undefined;
-    if (keepsTypes && (!retainedTypesPath || !path.isAbsolute(retainedTypesPath)))
-      return withoutCache("compiler-unverified");
-    if (!patch) {
-      if (!originalOptions) return withoutCache("compiler-unverified");
-      const { plugins } = originalOptions;
-      // An installed patch can load transformers even when invoked as tsc.
-      if (
-        plugins !== undefined &&
-        (!Array.isArray(plugins) ||
-          plugins.some(
-            (plugin) =>
-              !plugin ||
-              typeof plugin.name !== "string" ||
-              plugin.transform !== undefined ||
-              plugin.customTransformers,
-          ))
-      )
-        return withoutCache("transformer-unverified");
-    }
-    const normalize = (value: unknown) => {
-      const json = JSON.stringify(value);
-      return staged && json
-        ? json
-            .replaceAll(path.basename(staged.directory), ".mf-stage")
-            .replaceAll(path.basename(path.dirname(staged.options.tsConfigPath)), ".mf-work")
-        : json;
-    };
-    const identity = [
-      "isolated-output-v3",
-      command,
-      cwd,
-      normalize(stagedConfig?.tsConfig ?? tsConfig),
-      stagedConfig?.mapComponentsToExpose ?? mapComponentsToExpose,
-      remote.generateAPITypes,
-      retainedTypesPath,
-    ];
     const dtsFiles = [dtsEntry, mfRequire.resolve("@module-federation/dts-plugin/core")];
     for (const [req, manifest] of [
       [mfRequire, "@module-federation/dts-plugin/package.json"],
@@ -599,85 +563,43 @@ for (const [from, name, entry] of requests) {
         // Some package exports hide the manifest; its resolved entry remains an input.
       }
     }
-    // ts-patch and the package manager can write shared caches outside the application.
-    if (patch && patchInputs)
-      return {
-        inputs: {
-          config: JSON.stringify([
-            ...identity,
-            normalize(effective),
-            patchInputs.dependencies,
-            patch.runtime,
-            patch.runtimeStamp,
-          ]),
-          files: [
-            ...new Set([compilerPackage, executable, ...dtsFiles, ...patchInputs.files, ...files]),
-          ],
-          packageManifests,
-          retainedTypesPath,
-          ...output,
-        },
-      };
     const typescriptRuntime = ["tsc.js", "_tsc.js", "typescript.js"]
       .map((name) => path.join(path.dirname(compilerPackage), "lib", name))
       .filter((file) => lstatSync(file, { throwIfNoEntry: false }));
-    return {
-      inputs: {
-        config: JSON.stringify([...identity, process.execPath, process.version, process.execArgv]),
-        files: [
-          ...new Set([compilerPackage, executable, ...dtsFiles, ...typescriptRuntime, ...files]),
-        ],
-        packageManifests,
-        retainedTypesPath,
-        ...output,
-        writePaths: extractsTypes
-          ? undefined
-          : async () => {
-              if (!remoteOptions) throw new Error("SDK write paths unavailable");
-              const effective = await showConfig();
-              const { outDir, declarationDir, tsBuildInfoFile, outFile, incremental, composite } =
-                effective.compilerOptions ?? {};
-              // An inherited outFile can emit a companion .d.ts outside the declaration tree.
-              if (!outDir || outFile) throw new Error("Compiler write paths unavailable");
-              const configuredBuildInfo = tsConfig.compilerOptions?.tsBuildInfoFile;
-              // --showConfig can report a placeholder when TypeScript infers a build-info path.
-              if (
-                (incremental || composite) &&
-                (!tsBuildInfoFile?.trim() || !configuredBuildInfo?.trim())
-              )
-                throw new Error("Compiler build-info path unavailable");
-              const typesPath = retrieveMfTypesPath(tsConfig, remoteOptions);
-              const { apiTypesPath, zipTypesPath } = retrieveTypesAssetsInfo(remote);
-              const sdkPaths = remoteOptions.generateAPITypes
-                ? [zipTypesPath, apiTypesPath]
-                : [zipTypesPath];
-              if (![typesPath, ...sdkPaths].every(path.isAbsolute))
-                throw new Error("SDK write paths unavailable");
-              const entries = Object.keys(mapComponentsToExpose).map((expose) =>
-                path.join(typesPath, `${expose === "." ? "index" : expose}.d.ts`),
-              );
-              const paths = [cwd, directory, ...sdkPaths, ...entries];
-              if (tsBuildInfoFile) paths.push(path.resolve(directory, tsBuildInfoFile));
-              // SDK cleanup also uses the original value relative to its context or process CWD.
-              if (configuredBuildInfo) {
-                paths.push(path.resolve(remoteOptions.context ?? appDir, configuredBuildInfo));
-                paths.push(path.resolve(appDir, configuredBuildInfo));
-              }
-              const declarationTrees = [typesPath, path.resolve(directory, outDir)];
-              if (declarationDir) declarationTrees.push(path.resolve(directory, declarationDir));
-              return { paths, declarationTrees };
-            },
-      },
+    const fingerprint = () =>
+      measure("inputHashMs", () =>
+        compilerInputsFingerprint("", {
+          config: compilerConfig,
+          files: [
+            ...new Set([
+              compilerPackage,
+              executable,
+              ...dtsFiles,
+              ...typescriptRuntime,
+              ...(patchInputs?.files ?? []),
+              ...files,
+            ]),
+          ],
+          packageManifests,
+        }),
+      );
+    const before = await fingerprint();
+    const verifyRuntime = output.verifyContents;
+    output.verifyContents = async () => {
+      await verifyRuntime?.();
+      if ((await fingerprint()) !== before)
+        throw new Error("Compiler inputs changed during type generation");
     };
+    return output;
   } catch {
-    // The generator can still run when its compiler cannot supply complete evidence.
-    return { reason: "compiler-unverified" };
+    // When staging could not be verified, the caller rejects publication.
+    return undefined;
   }
 }
 
 export async function compilerInputsFingerprint(
   workspaceFingerprint: string,
-  inputs: CompilerInputs,
+  inputs: CompilerInputs & { packageManifests?: readonly string[] },
 ): Promise<string> {
   const hash = createHash("sha256").update(JSON.stringify([workspaceFingerprint, inputs.config]));
   for (const file of inputs.files) {
@@ -699,18 +621,5 @@ export async function compilerInputsFingerprint(
       ]),
     );
   }
-  if (inputs.declaredFiles) {
-    for (const file of inputs.declaredFiles) {
-      const target = await realpath(file);
-      if (!(await stat(target)).isFile()) throw new Error("Invalid declared cache input");
-      hash.update(JSON.stringify([file, target]));
-      hash.update(
-        createHash("sha256")
-          .update(await readFile(target))
-          .digest(),
-      );
-    }
-  }
-  if (inputs.env) hash.update(JSON.stringify(inputs.env.map((name) => [name, process.env[name]])));
   return hash.digest("hex");
 }

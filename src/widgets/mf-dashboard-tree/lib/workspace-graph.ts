@@ -4,13 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { lock } from "proper-lockfile";
-import { glob } from "tinyglobby";
-import {
-  CONFIG_FILE,
-  isIgnoredDirectory,
-  parseLaunchScript,
-  type LocalApp,
-} from "../../../entities/microfrontend/index.ts";
+import type { LocalApp } from "../../../entities/microfrontend/index.ts";
 import { DEFAULT_START_SCRIPT } from "../../../shared/config/project.ts";
 import {
   canonicalPathIsInside,
@@ -47,6 +41,7 @@ type GraphFile = {
   apps: GraphApp[];
   inputs: Record<string, string | null>;
   candidates: string[];
+  ownershipSources?: string[];
   unresolvedOverrides?: Record<string, AppSetting>;
 };
 
@@ -55,6 +50,7 @@ export type WorkspaceGraph = {
   settings: Record<string, AppSetting>;
   overrides: Record<string, AppSetting>;
   files: { root: string; graph: GraphFile }[];
+  ownershipSources: Set<string>;
   incomplete: boolean;
 };
 
@@ -137,51 +133,6 @@ function selectionHash(apps: DashboardSettings["apps"]): string | null {
   return contentHash(
     JSON.stringify(Object.entries(apps).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
   );
-}
-
-async function candidateFiles(
-  root: string,
-  settings: DashboardSettings,
-  inputs: GraphFile["inputs"],
-): Promise<string[]> {
-  const paths = await glob(["**/*.config.{js,jsx,cjs,mjs,ts,tsx,cts,mts}", "**/package.json"], {
-    cwd: root,
-    dot: true,
-    followSymbolicLinks: false,
-    ignore: ["**/node_modules/**", "**/.git/**", "**/dist/**", "**/.mf-dashboard/**"],
-  });
-  const candidates: string[] = [];
-  for (const file of paths) {
-    const absolute = path.join(root, file);
-    if (isIgnoredDirectory(root, path.dirname(absolute), settings.ignorePaths)) continue;
-    if (CONFIG_FILE.test(path.basename(file))) {
-      // An inactive config can start declaring a microfrontend without changing its name.
-      const candidate = Object.hasOwn(inputs, file)
-        ? file
-        : JSON.stringify([file, contentHash(await readText(root, absolute, MAX_INPUT_BYTES))]);
-      candidates.push(candidate);
-      continue;
-    }
-    if (path.basename(file) !== "package.json") continue;
-    const text = await readText(root, absolute, MAX_INPUT_BYTES);
-    let manifest: unknown;
-    try {
-      manifest = text === null ? undefined : JSON.parse(text);
-    } catch {
-      continue;
-    }
-    if (!isRecord(manifest) || !isRecord(manifest.scripts)) continue;
-    const launch = parseLaunchScript(
-      manifest.scripts[settings.startScript ?? DEFAULT_START_SCRIPT],
-    );
-    if (!launch?.configFile) continue;
-    const config = path.resolve(path.dirname(absolute), launch.root ?? "", launch.configFile);
-    const name = relative(root, config);
-    if (!name || isIgnoredDirectory(root, path.dirname(config), settings.ignorePaths)) continue;
-    const hash = contentHash(await readText(root, config, MAX_INPUT_BYTES));
-    candidates.push(JSON.stringify([file, name, hash]));
-  }
-  return candidates.sort();
 }
 
 async function assertUntracked(root: string): Promise<void> {
@@ -359,6 +310,11 @@ export async function writeWorkspaceGraphs(
         inputs[name] = contentHash(await readText(identity, file, MAX_INPUT_BYTES));
       return name;
     };
+    const sharedSources: string[] = [];
+    for (const file of [...ownershipSources].sort()) {
+      const name = await track(file);
+      if (name) sharedSources.push(name);
+    }
     const stored: GraphApp[] = [];
     for (const app of apps.filter((item) => storageRoots.get(item) === identity)) {
       const key = app.settingsKey ?? app.name;
@@ -381,7 +337,6 @@ export async function writeWorkspaceGraphs(
               !("packageDirectory" in input),
           )
           .map(({ file }) => file),
-        ...ownershipSources,
       ]);
       const appDependencies: string[] = [];
       for (const file of [...dependencies].sort()) {
@@ -446,7 +401,8 @@ export async function writeWorkspaceGraphs(
           .sort()
           .map((key) => [key, inputs[key]]),
       ),
-      candidates: await candidateFiles(identity, settings, inputs),
+      candidates: [], // Older extension versions require this field when reading version 2.
+      ...(sharedSources.length && { ownershipSources: sharedSources }),
       ...(unresolvedOverrides && { unresolvedOverrides }),
     };
     const contents = JSON.stringify(graph, null, 2) + "\n";
@@ -683,6 +639,7 @@ export async function readWorkspaceGraphs(
     settings: Object.create(null),
     overrides: Object.create(null),
     files: [],
+    ownershipSources: new Set(),
     incomplete: false,
   };
   for (const root of roots) {
@@ -707,6 +664,9 @@ export async function readWorkspaceGraphs(
             (hash === null || (typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash))),
         ) ||
         !fileList(graph.candidates) ||
+        (graph.ownershipSources !== undefined &&
+          (!fileList(graph.ownershipSources) ||
+            !graph.ownershipSources.every((file) => inside(root.path, file)))) ||
         !Array.isArray(graph.apps) ||
         (graph.unresolvedOverrides !== undefined && !isRecord(graph.unresolvedOverrides))
       )
@@ -733,6 +693,10 @@ export async function readWorkspaceGraphs(
       )
         throw new Error("Duplicate microfrontend in workspace graph");
       result.files.push({ root: root.path, graph: graph as GraphFile });
+      for (const file of graph.ownershipSources ?? []) {
+        const source = inside(root.path, file);
+        if (source) result.ownershipSources.add(source);
+      }
       for (const { app, settings } of apps) {
         const key = app.settingsKey ?? app.name;
         result.apps.push(app);

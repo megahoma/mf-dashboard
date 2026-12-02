@@ -71,6 +71,7 @@ export class DashboardSession {
   typesApps: readonly LocalApp[] = [];
   hasConfiguredApps = false;
   workspaceGraph?: WorkspaceGraph;
+  private appliedGraph?: WorkspaceGraph;
   manualProbeOnly = false;
   ownershipSources: ReadonlySet<string> = new Set();
   extraUrls: string[] = [];
@@ -115,8 +116,15 @@ export class DashboardSession {
   async refresh(
     source = "manual",
     log = this.log.operation(source),
-    discovery?: KnownAppsTask["discovery"],
-    onAppsReady?: () => void,
+    {
+      discovery,
+      onAppsReady,
+      selectTypeLinks,
+    }: {
+      discovery?: KnownAppsTask["discovery"];
+      onAppsReady?: () => void;
+      selectTypeLinks?: (apps: readonly LocalApp[]) => ReadonlySet<string>;
+    } = {},
   ): Promise<void> {
     this.activeLog = log;
     const seenWarnings = new Set<string>();
@@ -143,6 +151,7 @@ export class DashboardSession {
     let structureAtProbe = this.structure;
     try {
       const current = this.ports.readSettings();
+      const previousManualProbeOnly = this.manualProbeOnly;
       this.manualProbeOnly = current.probeIntervalMs === 0;
       const probe = !this.manualProbeOnly || source === "manual" || source === "types";
       this.probeRunning = probe;
@@ -158,18 +167,40 @@ export class DashboardSession {
       const graph = this.ports.graph;
       if (graph) {
         const previous = this.workspaceGraph;
+        const read = source === "timer" && previous ? previous : await graph.read(roots, loadLog);
         const workspace =
-          source === "timer" && previous ? previous : await graph.read(roots, loadLog);
+          selectTypeLinks &&
+          previous &&
+          previous === this.appliedGraph &&
+          isDeepStrictEqual(previous, read)
+            ? previous
+            : read;
+        if (
+          source === "graph" &&
+          previous &&
+          previous === this.appliedGraph &&
+          workspace.apps.length > 0 === this.hasConfiguredApps &&
+          previousManualProbeOnly === this.manualProbeOnly &&
+          snapshot.structure === this.structure &&
+          isDeepStrictEqual(snapshot.extraUrls, extraUrls) &&
+          isDeepStrictEqual(previous, workspace)
+        ) {
+          this.probeRunning = false;
+          log.event("debug", "graph.refresh.unchanged");
+          return;
+        }
         this.workspaceGraph = workspace;
         changed =
           !previous ||
           previous.incomplete !== workspace.incomplete ||
           previous.files.length !== workspace.files.length;
         loaded = workspace.apps;
+        ownershipSources = new Set(workspace.ownershipSources);
         configured = loaded.length;
         hasConfiguredApps = configured > 0;
         if (
           probe &&
+          !selectTypeLinks &&
           previous !== workspace &&
           (!previous ||
             !isDeepStrictEqual(this.loaded, loaded) ||
@@ -232,15 +263,10 @@ export class DashboardSession {
       const sameApps = isDeepStrictEqual(snapshot.loaded, loaded);
       if (sameApps) loaded = snapshot.loaded;
       const sameExtras = isDeepStrictEqual(snapshot.extraUrls, extraUrls);
-      if (probe) {
-        await this.ports.probe(staged, {
-          apps: loaded,
-          links: linksOf(loaded),
-          extraManifestUrls: extraUrls,
-          log,
-        });
-      } else {
-        // Keep the last manual result only while its target still belongs to this graph.
+      const links = linksOf(loaded);
+      const typeLinks = selectTypeLinks?.(loaded);
+      if (!probe || typeLinks) {
+        // Keep results for unchanged targets outside this probe.
         const oldApps = new Map(snapshot.loaded.map((app) => [app.name, app]));
         for (const app of loaded) {
           const id = appProbeId(app.name);
@@ -253,7 +279,7 @@ export class DashboardSession {
           )
             staged.apps.set(id, previous);
         }
-        for (const link of linksOf(loaded)) {
+        for (const link of links) {
           const id = linkProbeId(link);
           const previous = snapshot.links.get(id);
           if (previous) staged.links.set(id, previous);
@@ -263,6 +289,29 @@ export class DashboardSession {
           const previous = snapshot.extras.get(id);
           if (previous) staged.extras.set(id, previous);
         }
+      }
+      if (probe)
+        await this.ports.probe(staged, {
+          apps: loaded,
+          links,
+          extraManifestUrls: extraUrls,
+          log,
+          typeLinks,
+        });
+      if (typeLinks && (!sameApps || !sameExtras)) {
+        const manifests = new Set([
+          ...loaded.map(appManifestUrl),
+          ...links.map(({ url }) => url),
+          ...extraUrls,
+        ]);
+        for (const url of staged.manifestFacts.keys())
+          if (!manifests.has(url)) staged.manifestFacts.delete(url);
+        const archives = new Set<string>();
+        for (const probes of [staged.apps, staged.links, staged.extras])
+          for (const probe of probes.values()) if (probe.zipUrl) archives.add(probe.zipUrl);
+        for (const { artifact } of staged.manifestFacts.values())
+          if (artifact.zipUrl) archives.add(artifact.zipUrl);
+        for (const url of staged.zips.keys()) if (!archives.has(url)) staged.zips.delete(url);
       }
       changed ||=
         publishedStructure ||
@@ -287,6 +336,7 @@ export class DashboardSession {
       this.book.zips.clear();
       for (const [url, fact] of staged.zips) this.book.zips.set(url, fact);
       this.book.manifestFacts = staged.manifestFacts;
+      if (!typeLinks) this.appliedGraph = this.workspaceGraph;
     } catch (error) {
       const toggledDuringProbe = this.structure !== structureAtProbe;
       this.applyRefreshState({
@@ -393,7 +443,7 @@ export class DashboardSession {
           log,
         );
       } else if (plan.apps) await this.ports.writeApps(plan.apps);
-      await this.refresh("discovery", log, plan.cache, onAppsReady);
+      await this.refresh("discovery", log, { discovery: plan.cache, onAppsReady });
       log.event("info", "discovery.completed", {
         apps: this.loaded.length,
         durationMs: Date.now() - started,

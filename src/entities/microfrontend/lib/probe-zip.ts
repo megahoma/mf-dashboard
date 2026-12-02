@@ -24,8 +24,10 @@ export function probeZip(url: string, net: Net, cache?: ZipCache): Promise<ZipPr
 
 async function requestZip(url: string, net: Net, cache?: ZipCache): Promise<ZipProbe | null> {
   const previous = cache?.book.zips.get(url);
+  const validatorUrl = previous?.validatorUrl;
+  const ifModifiedSince = previous?.redirected && !validatorUrl ? null : previous?.zipMtime;
   const started = Date.now();
-  cache?.log.event("trace", "zip.request", { url, conditional: previous?.zipMtime != null });
+  cache?.log.event("trace", "zip.request", { url, conditional: ifModifiedSince != null });
   if (cache) cache.zipRequests++;
   let zip: Awaited<ReturnType<Net["get"]>>;
   try {
@@ -33,7 +35,9 @@ async function requestZip(url: string, net: Net, cache?: ZipCache): Promise<ZipP
       () =>
         net.get(
           url,
-          previous?.zipMtime != null ? { ifModifiedSince: previous.zipMtime } : undefined,
+          ifModifiedSince != null
+            ? { ifModifiedSince, ...(validatorUrl && { validatorUrl }) }
+            : undefined,
         ),
       cache,
       { kind: "zip", url },
@@ -65,8 +69,12 @@ async function requestZip(url: string, net: Net, cache?: ZipCache): Promise<ZipP
     "trace",
   );
   if (zip?.notModified || zip?.status === 304) {
-    if (!previous || previous.zipMtime == null) {
+    if (!previous || ifModifiedSince == null) {
       cache?.log.event("trace", "zip.skipped", { url, reason: "304-without-prior-hash" });
+      return null;
+    }
+    if (validatorUrl && zip.responseUrl !== validatorUrl) {
+      cache?.log.event("trace", "zip.skipped", { url, reason: "validator-resource-changed" });
       return null;
     }
     cache?.log.event("trace", "zip.reused", { url, reason: "not-modified", reusedHash: true });
@@ -79,7 +87,12 @@ async function requestZip(url: string, net: Net, cache?: ZipCache): Promise<ZipP
     zipHash: zip.body ? sha256(zip.body) : null,
   };
   if (fact.zipHash != null) {
-    const saved = { ...fact, zipHash: fact.zipHash };
+    const saved = {
+      ...fact,
+      zipHash: fact.zipHash,
+      ...(zip.redirected && { redirected: true as const }),
+      ...(zip.responseUrl && { validatorUrl: zip.responseUrl }),
+    };
     cache?.cycle.set(url, saved);
     cache?.book.zips.set(url, saved);
   }
