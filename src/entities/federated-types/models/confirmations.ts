@@ -17,6 +17,10 @@ export function createConfirmationStore(snapshot?: ConfirmationSnapshot): Confir
   }
   for (const record of snapshot?.generations ?? [])
     generations.set(record.name, copyGeneration(record));
+  const takeSnapshot = () => ({
+    installs: [...installs.values()].flatMap((records) => records.map(copyInstall)),
+    generations: [...generations.values()].map(copyGeneration),
+  });
   return {
     saveInstall(link, fingerprint, zipHash, fromManifest) {
       if (link.url == null || link.url.trim() === "") return;
@@ -80,12 +84,19 @@ export function createConfirmationStore(snapshot?: ConfirmationSnapshot): Confir
         sameHashes(record.builtDependencyHashes, builtDependencyHashes)
       );
     },
-    snapshot() {
-      return {
-        installs: [...installs.values()].flatMap((records) => records.map(copyInstall)),
-        generations: [...generations.values()].map(copyGeneration),
-      };
+    async resetBuildCache(persist) {
+      const next = takeSnapshot();
+      const cleared = next.generations.filter(({ local }) => local !== undefined);
+      if (!cleared.length) return 0;
+      for (const record of cleared) {
+        record.zipPath ??= record.local?.zipPath;
+        delete record.local;
+      }
+      await persist(next);
+      for (const record of cleared) generations.set(record.name, copyGeneration(record));
+      return cleared.length;
     },
+    snapshot: takeSnapshot,
   };
 }
 

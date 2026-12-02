@@ -56,5 +56,8 @@ export type ConfirmationStore = {
     zipHash: string,
     builtDependencyHashes: Record<string, string>,
   ): boolean;
+  resetBuildCache(
+    persist: (snapshot: ConfirmationSnapshot) => void | PromiseLike<void>,
+  ): Promise<number>;
   snapshot(): ConfirmationSnapshot;
 };

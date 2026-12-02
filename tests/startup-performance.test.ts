@@ -24,7 +24,10 @@ import {
   putAppResult,
   putLinkResult,
 } from "../src/entities/microfrontend/index.ts";
-import { sourceIdentityAsync } from "../src/entities/federated-types/index.ts";
+import {
+  sourceIdentityAsync,
+  type ConfirmationSnapshot,
+} from "../src/entities/federated-types/index.ts";
 import { DashboardSession } from "../src/widgets/mf-dashboard-tree/models/session.ts";
 import {
   createDiscoveryLookups,
@@ -214,6 +217,65 @@ test("the dashboard shows view progress until a manual refresh finishes", async 
     finish();
     await manual;
   }
+});
+
+test("the build menu switches layout, opens the log, and resets the workspace cache between builds", async (t) => {
+  const { root, writeApp } = fixture(t);
+  writeApp("catalog");
+  const { dashboard, session, state, channel } = await start(t, root, {
+    "mf-dashboard.language": "ru",
+    "mf-dashboard.probeIntervalMs": 0,
+  });
+  await session.discover();
+  const command = (name: string) => stub.registeredCommands.get(`mf-dashboard.${name}.ru`)!();
+  await command("typesUseFlat");
+  assert.equal(state.get("mf-dashboard.types.structure"), "flat");
+  await command("typesUseTree");
+  assert.equal(state.get("mf-dashboard.types.structure"), "tree");
+  const openReport = t.mock.method(stub.workspace, "openTextDocument");
+  const showReport = t.mock.method(stub.window, "showTextDocument");
+  await command("openTypesBuildLog");
+  assert.deepEqual(openReport.mock.calls[0]?.arguments[0], {
+    language: "plaintext",
+    content: "@mf-types\nРезультатов сборки @mf-types ещё нет.",
+  });
+  assert.deepEqual(showReport.mock.calls[0]?.arguments, [
+    await openReport.mock.calls[0].result,
+    { preview: true },
+  ]);
+  assert.equal(channel.shown, 0);
+
+  const confirmations = dashboard["confirmations"];
+  const zipPath = path.join(root, "catalog", "@mf-types.zip");
+  confirmations.saveGeneration(
+    "catalog",
+    "source",
+    "zip",
+    {},
+    { zipPath, inputsFingerprint: "inputs" },
+  );
+  let finishBuild = () => {};
+  const pending = new Promise<void>((resolve) => (finishBuild = resolve));
+  t.mock.method(dashboard, "rebuildAll", async () => {
+    await pending;
+    return undefined;
+  });
+  const build = command("rebuildAllTypes");
+  try {
+    await command("resetTypesBuildCache");
+    assert.ok(confirmations.generation("catalog")?.local);
+  } finally {
+    finishBuild();
+    await build;
+  }
+  const message = t.mock.method(stub.window, "showInformationMessage");
+  await command("resetTypesBuildCache");
+  assert.equal(confirmations.generation("catalog")?.local, undefined);
+  const saved = state.get("mf-dashboard.confirmations") as ConfirmationSnapshot;
+  assert.deepEqual(saved, confirmations.snapshot());
+  assert.equal(saved.generations[0].zipPath, zipPath);
+  assert.equal(message.mock.calls.at(-1)?.arguments[0], "Кеш сборки @mf-types сброшен.");
+  assert.ok(channel.messages.some((line) => /types\.rebuild\.cache-reset .*entries=1/.test(line)));
 });
 
 test("the types tree shows localized loading until its first populated read", async (t) => {

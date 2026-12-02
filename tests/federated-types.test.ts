@@ -42,6 +42,39 @@ test("confirmation lookups preserve storage format and return independent copies
   assert.equal(restored.generation("missing"), null);
 });
 
+test("resetting the build cache persists before dropping reusable ZIP metadata", async () => {
+  const store = createConfirmationStore();
+  const local = { zipPath: "/widget/@mf-types.zip", inputsFingerprint: "inputs" };
+  store.saveGeneration("widget", "source", "zip", { shared: "shared-zip" }, local, 123);
+  const before = store.snapshot();
+  await assert.rejects(
+    store.resetBuildCache(() => {
+      throw new Error("state unavailable");
+    }),
+    /state unavailable/,
+  );
+  assert.deepEqual(store.snapshot(), before);
+  assert.equal(
+    await store.resetBuildCache((snapshot) => {
+      assert.deepEqual(snapshot.generations, [
+        {
+          name: "widget",
+          sourceFingerprint: "source",
+          zipHash: "zip",
+          zipPath: local.zipPath,
+          builtDependencyHashes: { shared: "shared-zip" },
+          builtAt: 123,
+        },
+      ]);
+      assert.deepEqual(store.snapshot(), before);
+    }),
+    1,
+  );
+  assert.equal(store.generation("widget")?.zipPath, local.zipPath);
+  assert.equal(store.generation("widget")?.local, undefined);
+  assert.equal(await store.resetBuildCache(() => assert.fail("already empty")), 0);
+});
+
 test("source snapshots respect inherited includes, excludes, output folders and symlinks", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mf-sources-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

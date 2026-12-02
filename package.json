@@ -241,13 +241,15 @@
       },
       {
         "command": "mf-dashboard.typesUseFlat",
-        "title": "%command.useFlat%",
-        "icon": "$(list-flat)"
+        "title": "%command.typesUseFlat%",
+        "icon": "$(list-flat)",
+        "enablement": "!mf-dashboard.typesFlat"
       },
       {
         "command": "mf-dashboard.typesUseTree",
-        "title": "%command.useTree%",
-        "icon": "$(list-tree)"
+        "title": "%command.typesUseTree%",
+        "icon": "$(list-tree)",
+        "enablement": "mf-dashboard.typesFlat"
       },
       {
         "command": "mf-dashboard.checkTypes.en",
@@ -409,23 +411,27 @@
       },
       {
         "command": "mf-dashboard.typesUseFlat.en",
-        "title": "Show as a flat list",
-        "icon": "$(list-flat)"
+        "title": "View as List",
+        "icon": "$(list-flat)",
+        "enablement": "!mf-dashboard.typesFlat"
       },
       {
         "command": "mf-dashboard.typesUseFlat.ru",
-        "title": "Показывать плоским списком",
-        "icon": "$(list-flat)"
+        "title": "Показать плоским списком",
+        "icon": "$(list-flat)",
+        "enablement": "!mf-dashboard.typesFlat"
       },
       {
         "command": "mf-dashboard.typesUseTree.en",
-        "title": "Show dependencies as a tree",
-        "icon": "$(list-tree)"
+        "title": "View as Tree",
+        "icon": "$(list-tree)",
+        "enablement": "mf-dashboard.typesFlat"
       },
       {
         "command": "mf-dashboard.typesUseTree.ru",
-        "title": "Показать зависимости деревом",
-        "icon": "$(list-tree)"
+        "title": "Показать иерархию",
+        "icon": "$(list-tree)",
+        "enablement": "mf-dashboard.typesFlat"
       },
       {
         "command": "mf-dashboard.openTypesBuildReport.en",
@@ -461,6 +467,36 @@
       {
         "command": "mf-dashboard.showLogs.ru",
         "title": "Показать логи",
+        "category": "%viewContainer.title%"
+      },
+      {
+        "command": "mf-dashboard.openTypesBuildLog",
+        "title": "%command.openTypesBuildLog%"
+      },
+      {
+        "command": "mf-dashboard.resetTypesBuildCache",
+        "title": "%command.resetTypesBuildCache%",
+        "enablement": "isWorkspaceTrusted && mf-dashboard.canUpdateTypes",
+        "category": "%viewContainer.title%"
+      },
+      {
+        "command": "mf-dashboard.openTypesBuildLog.en",
+        "title": "Open build log"
+      },
+      {
+        "command": "mf-dashboard.resetTypesBuildCache.en",
+        "title": "Reset build cache",
+        "enablement": "isWorkspaceTrusted && mf-dashboard.canUpdateTypes",
+        "category": "%viewContainer.title%"
+      },
+      {
+        "command": "mf-dashboard.openTypesBuildLog.ru",
+        "title": "Открыть лог сборки"
+      },
+      {
+        "command": "mf-dashboard.resetTypesBuildCache.ru",
+        "title": "Сбросить кеш сборки",
+        "enablement": "isWorkspaceTrusted && mf-dashboard.canUpdateTypes",
         "category": "%viewContainer.title%"
       }
     ],
@@ -755,6 +791,30 @@
         {
           "command": "mf-dashboard.rebuildAppTypes.ru",
           "when": "false"
+        },
+        {
+          "command": "mf-dashboard.openTypesBuildLog",
+          "when": "false"
+        },
+        {
+          "command": "mf-dashboard.resetTypesBuildCache",
+          "when": "mf-dashboard.appsVisible && config.mf-dashboard.language != en && config.mf-dashboard.language != ru"
+        },
+        {
+          "command": "mf-dashboard.openTypesBuildLog.en",
+          "when": "false"
+        },
+        {
+          "command": "mf-dashboard.resetTypesBuildCache.en",
+          "when": "mf-dashboard.appsVisible && config.mf-dashboard.language == en"
+        },
+        {
+          "command": "mf-dashboard.openTypesBuildLog.ru",
+          "when": "false"
+        },
+        {
+          "command": "mf-dashboard.resetTypesBuildCache.ru",
+          "when": "mf-dashboard.appsVisible && config.mf-dashboard.language == ru"
         }
       ],
       "mf-dashboard.viewSort": [
@@ -990,49 +1050,64 @@
           "group": "navigation@1"
         },
         {
-          "command": "mf-dashboard.openTypesBuildReport",
-          "when": "view == mf-dashboard.typesBuild && config.mf-dashboard.language != en && config.mf-dashboard.language != ru",
-          "group": "navigation@2"
-        },
-        {
-          "command": "mf-dashboard.openTypesBuildReport.en",
-          "when": "view == mf-dashboard.typesBuild && config.mf-dashboard.language == en",
-          "group": "navigation@2"
-        },
-        {
-          "command": "mf-dashboard.openTypesBuildReport.ru",
-          "when": "view == mf-dashboard.typesBuild && config.mf-dashboard.language == ru",
-          "group": "navigation@2"
-        },
-        {
           "command": "mf-dashboard.typesUseFlat",
           "when": "view == mf-dashboard.typesBuild && !mf-dashboard.typesFlat && config.mf-dashboard.language != en && config.mf-dashboard.language != ru",
-          "group": "navigation@0"
-        },
-        {
-          "command": "mf-dashboard.typesUseFlat.en",
-          "when": "view == mf-dashboard.typesBuild && !mf-dashboard.typesFlat && config.mf-dashboard.language == en",
-          "group": "navigation@0"
-        },
-        {
-          "command": "mf-dashboard.typesUseFlat.ru",
-          "when": "view == mf-dashboard.typesBuild && !mf-dashboard.typesFlat && config.mf-dashboard.language == ru",
-          "group": "navigation@0"
+          "group": "1_view"
         },
         {
           "command": "mf-dashboard.typesUseTree",
           "when": "view == mf-dashboard.typesBuild && mf-dashboard.typesFlat && config.mf-dashboard.language != en && config.mf-dashboard.language != ru",
-          "group": "navigation@0"
+          "group": "1_view"
+        },
+        {
+          "command": "mf-dashboard.openTypesBuildLog",
+          "when": "view == mf-dashboard.typesBuild && config.mf-dashboard.language != en && config.mf-dashboard.language != ru",
+          "group": "2_build@1"
+        },
+        {
+          "command": "mf-dashboard.resetTypesBuildCache",
+          "when": "view == mf-dashboard.typesBuild && config.mf-dashboard.language != en && config.mf-dashboard.language != ru",
+          "group": "2_build@2"
+        },
+        {
+          "command": "mf-dashboard.typesUseFlat.en",
+          "when": "view == mf-dashboard.typesBuild && !mf-dashboard.typesFlat && config.mf-dashboard.language == en",
+          "group": "1_view"
         },
         {
           "command": "mf-dashboard.typesUseTree.en",
           "when": "view == mf-dashboard.typesBuild && mf-dashboard.typesFlat && config.mf-dashboard.language == en",
-          "group": "navigation@0"
+          "group": "1_view"
+        },
+        {
+          "command": "mf-dashboard.openTypesBuildLog.en",
+          "when": "view == mf-dashboard.typesBuild && config.mf-dashboard.language == en",
+          "group": "2_build@1"
+        },
+        {
+          "command": "mf-dashboard.resetTypesBuildCache.en",
+          "when": "view == mf-dashboard.typesBuild && config.mf-dashboard.language == en",
+          "group": "2_build@2"
+        },
+        {
+          "command": "mf-dashboard.typesUseFlat.ru",
+          "when": "view == mf-dashboard.typesBuild && !mf-dashboard.typesFlat && config.mf-dashboard.language == ru",
+          "group": "1_view"
         },
         {
           "command": "mf-dashboard.typesUseTree.ru",
           "when": "view == mf-dashboard.typesBuild && mf-dashboard.typesFlat && config.mf-dashboard.language == ru",
-          "group": "navigation@0"
+          "group": "1_view"
+        },
+        {
+          "command": "mf-dashboard.openTypesBuildLog.ru",
+          "when": "view == mf-dashboard.typesBuild && config.mf-dashboard.language == ru",
+          "group": "2_build@1"
+        },
+        {
+          "command": "mf-dashboard.resetTypesBuildCache.ru",
+          "when": "view == mf-dashboard.typesBuild && config.mf-dashboard.language == ru",
+          "group": "2_build@2"
         }
       ],
       "view/item/context": [

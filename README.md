@@ -46,6 +46,8 @@ URL issues and unreachable external manifests appear as warnings in Problems. Ty
 
 Set `mf-dashboard.types.buildConcurrency` above `1` to build independent microfrontends in parallel. Each app waits for the ZIPs it needs. Builds with custom commands, overlapping app folders, or a possible local fallback for a remote manifest run sequentially. A generator with an `afterGenerate` hook or unverified output paths runs with exclusive access.
 
+In **@mf-types Build**, the `⋯` menu opens the build log, switches the layout, and resets the workspace's ZIP reuse records. For a cold and warm ZIP-cache measurement, leave `mf-dashboard.types.useBuildCache` enabled, choose **Reset build cache**, and run the workspace build twice.
+
 Set `mf-dashboard.types.useBuildCache` to `false` to regenerate types for every selected app that exposes them. Turning the setting back on reuses up-to-date ZIPs, including those produced while it was off. Rebuilding an individual app explicitly regenerates its ZIP and can reuse its dependencies.
 
 The **MF Dashboard** output channel logs per-app timings under `types.rebuild.all.app`. Compiler discovery, input hashing and transformer checks are included in `inputsMs`. The process time includes worker startup and exit, cleanup and verification before publication. For elapsed app time, count that verification once, within generation. The `types.rebuild.local-dependency.profile` event shows how much of a dependency's elapsed time went to reading the ZIP, checking the installed tree, checking the archive and writing types.

@@ -230,18 +230,15 @@ test("the dashboard view menu marks the selected sort in flat mode", () => {
   }
 });
 
-test("mf-types offers a layout switch and a rebuild action on app rows", () => {
+test("mf-types keeps build actions in the toolbar and moves secondary actions to its menu", () => {
   const menus = pkg.contributes.menus!;
   for (const [name, surface, condition] of [
-    ["typesUseFlat", "view/title", " && !mf-dashboard.typesFlat"],
-    ["typesUseTree", "view/title", " && mf-dashboard.typesFlat"],
     ["rebuildAllTypes", "view/title", " && mf-dashboard.canUpdateTypes"],
     [
       "cancelTypesBuild",
       "view/title",
       " && mf-dashboard.typesBuildActive && !mf-dashboard.canUpdateTypes",
     ],
-    ["openTypesBuildReport", "view/title", ""],
     ["rebuildAppTypes", "view/item/context", " && viewItem == typesBuildApp"],
   ] as const) {
     const prefix = `view == mf-dashboard.typesBuild${condition}`;
@@ -262,9 +259,42 @@ test("mf-types offers a layout switch and a rebuild action on app rows", () => {
       ?.enablement,
     "isWorkspaceTrusted && mf-dashboard.canUpdateTypes",
   );
-  const titles = new Map(pkg.contributes.commands?.map(({ command, title }) => [command, title]));
-  assert.equal(titles.get("mf-dashboard.useFlat.ru"), "Показывать плоским списком");
-  assert.equal(titles.get("mf-dashboard.typesUseFlat.ru"), "Показывать плоским списком");
+  const commands = new Map(pkg.contributes.commands?.map((entry) => [entry.command, entry]));
+  const buildMenu = menus["view/title"]?.filter(
+    ({ when, group }) =>
+      when?.startsWith("view == mf-dashboard.typesBuild && ") && !group?.startsWith("navigation"),
+  );
+  assert.equal(buildMenu?.length, 12);
+  for (const [suffix, locale] of [
+    ["", "!= en && config.mf-dashboard.language != ru"],
+    [".en", "== en"],
+    [".ru", "== ru"],
+  ]) {
+    for (const [name, group, condition] of [
+      ["typesUseFlat", "1_view", " && !mf-dashboard.typesFlat"],
+      ["typesUseTree", "1_view", " && mf-dashboard.typesFlat"],
+      ["openTypesBuildLog", "2_build@1", ""],
+      ["resetTypesBuildCache", "2_build@2", ""],
+    ]) {
+      const command = `mf-dashboard.${name}${suffix}`;
+      assert.deepEqual(
+        buildMenu?.find((entry) => entry.command === command),
+        {
+          command,
+          group,
+          when: `view == mf-dashboard.typesBuild${condition} && config.mf-dashboard.language ${locale}`,
+        },
+      );
+    }
+    assert.equal(
+      commands.get(`mf-dashboard.resetTypesBuildCache${suffix}`)?.enablement,
+      "isWorkspaceTrusted && mf-dashboard.canUpdateTypes",
+    );
+  }
+  assert.equal(commands.get("mf-dashboard.useFlat.ru")?.title, "Показывать плоским списком");
+  assert.equal(commands.get("mf-dashboard.typesUseFlat.ru")?.title, "Показать плоским списком");
+  assert.equal(commands.get("mf-dashboard.typesUseTree.ru")?.title, "Показать иерархию");
+  assert.equal(commands.get("mf-dashboard.openTypesBuildLog.ru")?.title, "Открыть лог сборки");
   assert.equal(en["view.typesBuild"], "@mf-types Build");
   assert.equal(ru["view.typesBuild"], "Сборка @mf-types");
 });

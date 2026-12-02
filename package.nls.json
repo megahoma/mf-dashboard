@@ -46,5 +46,9 @@
   "command.showLogs": "MF Dashboard: Show Logs",
   "command.rebuildAppTypes": "Rebuild @mf-types for this microfrontend",
   "command.cancelTypesBuild": "Cancel @mf-types build",
-  "configuration.types.structure": "Display microfrontends in the mf-types view as a dependency tree or a flat list."
+  "configuration.types.structure": "Display microfrontends in the mf-types view as a dependency tree or a flat list.",
+  "command.typesUseTree": "View as Tree",
+  "command.typesUseFlat": "View as List",
+  "command.openTypesBuildLog": "Open build log",
+  "command.resetTypesBuildCache": "Reset build cache"
 }

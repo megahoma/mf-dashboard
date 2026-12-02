@@ -83,8 +83,8 @@ export function activate(context: vscode.ExtensionContext): void {
   const provider = new MfDashboardProvider(
     () => selectedTerms(),
     store,
-    () => {
-      return context.workspaceState.update(CONFIRMATIONS, store.snapshot());
+    (snapshot = store.snapshot()) => {
+      return context.workspaceState.update(CONFIRMATIONS, snapshot);
     },
     log,
     { structure: () => layout("structure") },
@@ -245,6 +245,7 @@ export function activate(context: vscode.ExtensionContext): void {
     },
     "mf-dashboard.start": (node?: DashboardNode) => provider.start(node),
     "mf-dashboard.rebuildAllTypes": () => runBuild(),
+    "mf-dashboard.resetTypesBuildCache": resetTypesBuildCache,
     "mf-dashboard.checkTypes": (node?: DashboardNode) => provider.checkTypes(node),
     "mf-dashboard.rebuildTypes": (node?: DashboardNode) => {
       if (node) return withTypesBuild((signal, finish) => provider.rebuild(node, signal, finish));
@@ -255,12 +256,14 @@ export function activate(context: vscode.ExtensionContext): void {
       return provider.finishRefetch(linkId).finally(() => provider.releaseRefetch(linkId));
     },
   };
+  const openTypesBuildReport = () => {
+    if (appsVisible) return typesBuild.openReport();
+  };
   const readActions = {
     "mf-dashboard.typesUseFlat": () => updateLayout("types.structure", "flat"),
     "mf-dashboard.typesUseTree": () => updateLayout("types.structure", "tree"),
-    "mf-dashboard.openTypesBuildReport": () => {
-      if (appsVisible) return typesBuild.openReport();
-    },
+    "mf-dashboard.openTypesBuildReport": openTypesBuildReport,
+    "mf-dashboard.openTypesBuildLog": openTypesBuildReport,
     "mf-dashboard.openConfig": (node?: DashboardNode) => provider.openConfig(node),
     "mf-dashboard.openProducerConfig": (node?: DashboardNode) => provider.openProducerConfig(node),
     "mf-dashboard.revealTypes": (node?: DashboardNode) => provider.revealTypes(node),
@@ -272,9 +275,10 @@ export function activate(context: vscode.ExtensionContext): void {
       context.subscriptions.push(vscode.commands.registerCommand(`${command}${suffix}`, run));
     }
   }
+  const showLogs = () => channel.show();
   for (const suffix of ["", ".en", ".ru"]) {
     context.subscriptions.push(
-      vscode.commands.registerCommand(`mf-dashboard.showLogs${suffix}`, () => channel.show()),
+      vscode.commands.registerCommand(`mf-dashboard.showLogs${suffix}`, showLogs),
       vscode.commands.registerCommand(`mf-dashboard.cancelTypesBuild${suffix}`, cancelTypesBuild),
     );
   }
@@ -313,6 +317,19 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!buildCancellable) return;
     typesBuildController?.abort();
     syncTypesBuildProgress();
+  }
+  async function resetTypesBuildCache(): Promise<void> {
+    if (!canUpdateTypes() || !vscode.workspace.isTrusted) return;
+    const t = buildTranslator();
+    try {
+      const cleared = await provider.resetTypesBuildCache();
+      void vscode.window.showInformationMessage(
+        t(cleared ? "@mf-types build cache reset." : "The @mf-types build cache is already empty."),
+      );
+    } catch (error) {
+      log.event("error", "types.rebuild.cache-reset-failed", safeError(error));
+      void vscode.window.showErrorMessage(t("Could not reset the @mf-types build cache."));
+    }
   }
   async function withTypesBuild(
     run: (signal: AbortSignal, finish: () => void) => Promise<void>,
