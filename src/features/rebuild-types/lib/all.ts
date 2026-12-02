@@ -2,7 +2,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import {
   EMPTY_TYPES_FINGERPRINT,
-  installLocalTypesArchive,
+  createLocalTypesInstallBatch,
   readInstalledEvidenceAsync,
   sourceIdentityAsync,
   type LocalTypesInstallTimings,
@@ -82,6 +82,22 @@ export async function rebuildAllTypes(
   const { confirmations } = context;
   const log = context.log ?? noLog;
   const report = context.report ?? createRebuildAllReport();
+  const localConsumers = new Map<string, number>();
+  const counted = new Set<string>();
+  const addConsumer = (producer: string) =>
+    localConsumers.set(producer, (localConsumers.get(producer) ?? 0) + 1);
+  const isShared = (producer: string) => (localConsumers.get(producer) ?? 0) > 1;
+  const countRequiredLinks = (name: string) => {
+    if (counted.has(name) || cycles.has(name)) return;
+    const node = candidates.get(name);
+    if (!node) return;
+    counted.add(name);
+    for (const { producer } of node.links) if (producer !== undefined) addConsumer(producer);
+    for (const dependency of node.dependencies) countRequiredLinks(dependency);
+  };
+  for (const { app } of order) countRequiredLinks(app.name);
+  const activeFallbacks = new Set<(typeof order)[number]["links"][number]>();
+  const installLocalTypesArchive = createLocalTypesInstallBatch(signal, confirmations);
   const reportedConflicts = new Set<string>();
   const reportConflict = (name: string) => {
     const duplicates = conflicts.get(name);
@@ -102,7 +118,8 @@ export async function rebuildAllTypes(
   const localNames = new Set(
     context.apps.filter((app) => app.generateTypes && app.port != null).map((app) => app.name),
   );
-  const zips = new Map<string, LocalGeneratedZip>();
+  type ProducerZip = LocalGeneratedZip & { appDir: string; checkOnDemand?: true };
+  const zips = new Map<string, ProducerZip>();
   const configSnapshots = new Map<LocalApp, string>();
   const configErrors = new Map<LocalApp, unknown>();
   for (const { app } of candidates.values()) {
@@ -353,27 +370,31 @@ export async function rebuildAllTypes(
           report.installed.push({ consumer: app.name, alias: remote.alias });
           installedAliases.push(remote.alias);
         };
-        const installLocal = async (name: string, zip: LocalGeneratedZip) => {
+        const installLocal = async (name: string, zip: ProducerZip) => {
           const installStarted = performance.now();
           const timings: LocalTypesInstallTimings = {};
           let installed: Awaited<ReturnType<typeof installLocalTypesArchive>> | undefined;
           let cancelled = false;
           try {
-            installed = await installLocalTypesArchive({
-              zipPath: zip.zipPath,
-              expectedZipHash: zip.zipHash,
-              destination,
-              appDir: app.folder,
-              beforeReplace: resolveTarget,
-              signal,
-              log,
-              timings,
-              captureZipRevision: parallel,
-              confirmedFilesFingerprint:
-                sameRemote && previous.zipHash === zip.zipHash
-                  ? previous.filesFingerprint
-                  : undefined,
-            });
+            installed = await installLocalTypesArchive(
+              {
+                zipPath: zip.zipPath,
+                expectedZipHash: zip.zipHash,
+                destination,
+                appDir: app.folder,
+                beforeReplace: resolveTarget,
+                log,
+                timings,
+                captureZipRevision: parallel,
+                confirmedFilesFingerprint:
+                  sameRemote && previous.zipHash === zip.zipHash
+                    ? previous.filesFingerprint
+                    : undefined,
+              },
+              isShared(name),
+              zip,
+            );
+            if (isShared(name)) delete zip.archiveIndex;
             if (parallel)
               localArchives.set(zip.zipPath, {
                 zipHash: installed.zipHash,
@@ -450,6 +471,11 @@ export async function rebuildAllTypes(
             .catch(async (error: unknown) => {
               if (signal?.aborted || fallback === undefined || !manifestUnavailable(error))
                 throw error;
+              if (!activeFallbacks.has(dependency)) {
+                activeFallbacks.add(dependency);
+                addConsumer(fallback);
+                countRequiredLinks(fallback);
+              }
               await build(fallback);
               const zip = zips.get(fallback);
               if (!zip) throw error;
@@ -550,6 +576,7 @@ export async function rebuildAllTypes(
             : previous && previous.sourceFingerprint !== sources.fingerprint
               ? "source-changed"
               : undefined;
+      const buildArchiveIndex = isShared(app.name) || undefined;
       const generation: LocalGenerationInput = {
         appDir: app.folder,
         name: app.name,
@@ -570,6 +597,7 @@ export async function rebuildAllTypes(
             ? { ...previous.local, zipHash: previous.zipHash }
             : undefined,
         cacheBypass,
+        buildArchiveIndex,
         ...(parallel && { parallel }),
       };
       let result: LocalGenerationResult;
@@ -584,7 +612,9 @@ export async function rebuildAllTypes(
             io.runRebuildCommand(app, command, log, undefined, signal),
           );
           signal?.throwIfAborted();
-          const zip = await measure("zipMs", () => generatedZip(customZipPath, before, app.folder));
+          const zip = await measure("zipMs", () =>
+            generatedZip(customZipPath, before, app.folder, buildArchiveIndex),
+          );
           // A custom ZIP is evidence for published types, even though its command always runs.
           result = {
             ...zip,
@@ -608,7 +638,13 @@ export async function rebuildAllTypes(
       }
       const { current, timings } = result;
       const localFingerprint = result.inputsFingerprint;
-      const zip: LocalGeneratedZip = { zipPath: result.zipPath, zipHash: result.zipHash };
+      const zip: ProducerZip = {
+        zipPath: result.zipPath,
+        zipHash: result.zipHash,
+        archiveIndex: result.archiveIndex,
+        appDir: app.folder,
+        checkOnDemand: current || undefined,
+      };
       recordGenerationTimings(timings);
       cacheReason = result.cacheReason;
       cacheDetail = result.cacheDetail;

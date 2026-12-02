@@ -5,10 +5,12 @@ import { resolveLogFields } from "../../shared/lib/logging.ts";
 import { DiagnosticError } from "../../shared/models/diagnostic-error.ts";
 import { LocatedError } from "../../shared/models/source-problem.ts";
 import type { LogContext } from "../../shared/models/logging.ts";
-import { checkedArchive, extractArchive, fingerprintArchiveBytes } from "./lib/archive.ts";
+import { checkedArchive, extractArchive, verifyArchiveBytes } from "./lib/archive.ts";
 import {
+  compareArchiveFiles,
   extractBoundedArchive,
   indexComparisonArchive,
+  indexVerifiedArchive,
   matchesArchiveFiles,
 } from "./lib/comparison-archive.ts";
 import { resolveTypesPath, typesPathEscape, verifyOwnedTypesDirectory } from "./lib/destination.ts";
@@ -39,22 +41,35 @@ parentPort!.on("message", async (task: EvidenceRequest) => {
         reply.value = sourceContains(task.folder, task.tsconfig, task.typesFolder, task.file);
         break;
       case "installed": {
-        const { archive, destination, fresh } = task;
+        const { archive, destination, fresh, local } = task;
         if (!archive || destination === null) {
           reply.value = readInstalledEvidence(destination, log, fresh);
           break;
         }
         let matches = false;
-        const evidence = readInstalledEvidence(destination, log, fresh, (files) => {
-          matches = matchesArchiveFiles(destination, files, archive);
+        let matchesReadOnly: boolean | undefined;
+        const evidence = readInstalledEvidence(destination, log, fresh, (files, fingerprint) => {
+          if (!local) {
+            matches = matchesArchiveFiles(destination, files, archive);
+          } else if (fingerprint !== local.confirmedFingerprint) {
+            const compared = compareArchiveFiles(destination, files, archive, true);
+            matches = compared?.exact === true;
+            matchesReadOnly = compared !== undefined;
+          }
         });
-        reply.value = { ...evidence, matches };
+        reply.value = { ...evidence, matches, ...(local && { matchesReadOnly }) };
         break;
       }
       case "archive": {
         const { bytes, appDir, staging } = task;
         if (!staging) {
-          reply.value = await fingerprintArchiveBytes(bytes, appDir);
+          reply.value = await verifyArchiveBytes(
+            bytes,
+            appDir,
+            task.buildIndex
+              ? (folder, files) => indexVerifiedArchive(bytes, folder, files)
+              : undefined,
+          );
           break;
         }
         if (resolveTypesPath(realpathSync.native(appDir), staging.folder) !== staging.folder)

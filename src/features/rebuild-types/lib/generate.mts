@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
+import { MAX_ENCODED_ARCHIVE_INDEX_LENGTH } from "../../../entities/federated-types/models/install.ts";
 import { hashManifestZip } from "../../../entities/microfrontend/index.ts";
 import { errorMessage } from "../../../shared/lib/errors.ts";
 import { createSerialQueue } from "../../../shared/lib/queue.ts";
@@ -69,10 +70,22 @@ function isGenerationMessage(value: unknown): value is GenerationMessage {
       (value.problems === undefined || Array.isArray(value.problems))
     );
   if (!isRecord(result) || !isRecord(result.archive)) return false;
-  const { zipPath, zipHash, inputsFingerprint, current, cacheReason, cacheDetail } = result.archive;
+  const { zipPath, zipHash, archiveIndex, inputsFingerprint, current, cacheReason, cacheDetail } =
+    result.archive;
   return (
     typeof zipPath === "string" &&
     typeof zipHash === "string" &&
+    (archiveIndex === undefined ||
+      (isRecord(archiveIndex) &&
+        isDuration(archiveIndex.fileCount) &&
+        archiveIndex.fileCount > 0 &&
+        typeof archiveIndex.contentHash === "string" &&
+        /^[0-9a-f]{64}$/.test(archiveIndex.contentHash) &&
+        typeof archiveIndex.entryIndex === "string" &&
+        archiveIndex.entryIndex.length > 0 &&
+        archiveIndex.entryIndex.length <= MAX_ENCODED_ARCHIVE_INDEX_LENGTH &&
+        archiveIndex.entryIndex.length % 4 === 0 &&
+        /^[A-Za-z0-9+/]+={0,2}$/.test(archiveIndex.entryIndex))) &&
     (typeof inputsFingerprint === "string" || inputsFingerprint === null) &&
     typeof current === "boolean" &&
     (typeof cacheReason === "string" || cacheReason === undefined) &&

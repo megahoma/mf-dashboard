@@ -4,6 +4,7 @@ export {
   compareInstalledArchive,
   confirmInstalledArchive,
   createArchiveComparisonBatch,
+  createLocalTypesInstallBatch,
   installLocalTypesArchive,
   installTypesArchive,
   publishedArchiveMatchesLocal,

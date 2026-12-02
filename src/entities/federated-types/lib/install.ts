@@ -12,15 +12,17 @@ import { hasZipPrefix, readZipSnapshot } from "../../../shared/lib/zip.ts";
 import { DiagnosticError } from "../../../shared/models/diagnostic-error.ts";
 import type { LogContext } from "../../../shared/models/logging.ts";
 import { DEFAULT_TIMEOUT_MS } from "../config/install.ts";
+import type { ConfirmationStore } from "../models/confirmations-types.ts";
 import type {
   ArchiveComparison,
   ComparisonArchive,
+  EncodedArchiveIndex,
   InstallTypesInput,
   InstallTypesResult,
   LocalTypesInstallTimings,
 } from "../models/install.ts";
-import type { InstalledEvidence } from "../models/observe.ts";
 import { unzipError } from "./archive.ts";
+import { decodeVerifiedArchiveIndex } from "./comparison-archive.ts";
 import {
   ownedTypesDirectory,
   resolveTypesPath,
@@ -28,12 +30,15 @@ import {
   verifyOwnedTypesDirectory,
 } from "./destination.ts";
 import {
+  indexLocalArchiveAsync,
   readInstalledEvidenceAsync,
   runEvidenceTask,
   stageArchiveAsync,
+  verifyGeneratedArchiveAsync,
 } from "./evidence-worker-client.mts";
 
 const destinationLock = createKeyedLock();
+const workspaceZipIndexes = new WeakMap<ConfirmationStore, Map<string, ComparisonArchive>>();
 
 // Download, check, then swap. The live types directory is not removed before the archive checks out.
 export async function installTypesArchive(input: InstallTypesInput): Promise<InstallTypesResult> {
@@ -81,6 +86,82 @@ export async function installTypesArchive(input: InstallTypesInput): Promise<Ins
   });
 }
 
+type LocalArchiveIndex = (
+  bytes: Buffer,
+  zipHash: string,
+  log?: LogContext,
+) => Promise<ComparisonArchive | undefined>;
+
+type LocalArchiveChecks = {
+  producerIndex?: (
+    bytes: Buffer,
+    checkOnDemand: boolean,
+    log?: LogContext,
+  ) => Promise<ComparisonArchive | undefined>;
+  indexArchive: LocalArchiveIndex;
+};
+
+export function createLocalTypesInstallBatch(signal?: AbortSignal, workspace?: ConfirmationStore) {
+  const workspaceIndexes =
+    (workspace && workspaceZipIndexes.get(workspace)) ?? new Map<string, ComparisonArchive>();
+  if (workspace) workspaceZipIndexes.set(workspace, workspaceIndexes);
+  const producerIndexes = new Map<string, Promise<ComparisonArchive | undefined>>();
+  const readOnlyIndexes = new Map<string, Promise<ComparisonArchive | undefined>>();
+  const indexArchive: LocalArchiveIndex = (bytes, zipHash, log) => {
+    let index = readOnlyIndexes.get(zipHash);
+    if (!index) {
+      index = indexLocalArchiveAsync(bytes, log, signal).catch(() => {
+        signal?.throwIfAborted();
+        return undefined;
+      });
+      readOnlyIndexes.set(zipHash, index);
+    }
+    return index;
+  };
+  return (
+    input: Omit<Parameters<typeof installLocalTypesArchive>[0], "signal">,
+    shared: boolean,
+    producer?: { appDir: string; archiveIndex?: EncodedArchiveIndex; checkOnDemand?: true },
+  ) => {
+    const producerIndex: LocalArchiveChecks["producerIndex"] =
+      shared && producer
+        ? async (bytes, checkOnDemand, log) => {
+            const key = `${producer.appDir}\0${input.expectedZipHash}`;
+            let pending = producerIndexes.get(key);
+            const known = pending ? undefined : workspaceIndexes.get(key);
+            if (known) {
+              pending = Promise.resolve(known);
+              producerIndexes.set(key, pending);
+            }
+            if (!pending && (producer.archiveIndex || (checkOnDemand && producer.checkOnDemand))) {
+              pending = (async () => {
+                const encoded =
+                  producer.archiveIndex ??
+                  (await verifyGeneratedArchiveAsync(bytes, producer.appDir, true, log, signal));
+                const index = encoded && decodeVerifiedArchiveIndex(encoded);
+                if (index) {
+                  // Each decoded index can occupy several MiB. Keep the last few per workspace.
+                  if (workspaceIndexes.size >= 4)
+                    workspaceIndexes.delete(workspaceIndexes.keys().next().value!);
+                  workspaceIndexes.set(key, index);
+                }
+                return index;
+              })().catch(() => {
+                signal?.throwIfAborted();
+                return undefined;
+              });
+              producerIndexes.set(key, pending);
+            }
+            return pending;
+          }
+        : undefined;
+    return installLocalTypesArchive(
+      { ...input, signal },
+      shared ? { producerIndex, indexArchive } : undefined,
+    );
+  };
+}
+
 export async function installLocalTypesArchive(
   input: Pick<InstallTypesInput, "destination" | "appDir" | "beforeReplace" | "signal" | "log"> & {
     zipPath: string;
@@ -89,6 +170,7 @@ export async function installLocalTypesArchive(
     captureZipRevision?: boolean;
     timings?: LocalTypesInstallTimings;
   },
+  archiveChecks?: LocalArchiveChecks,
 ): Promise<InstallTypesResult & { changed: boolean; zipRevision?: string }> {
   input.signal?.throwIfAborted();
   const target = installTarget(input);
@@ -99,7 +181,7 @@ export async function installLocalTypesArchive(
     try {
       return await work();
     } finally {
-      timings[phase] = Math.round(performance.now() - started);
+      timings[phase] = (timings[phase] ?? 0) + Math.round(performance.now() - started);
     }
   }
   return destinationLock(path.resolve(input.destination), async () => {
@@ -126,12 +208,46 @@ export async function installLocalTypesArchive(
         reason: "fingerprint-mismatch",
       });
     target.verify();
-    const { filesFingerprint: fingerprint } = await measure("installedTreeMs", () =>
-      readInstalledEvidenceAsync(target.path, input.log, true, input.signal),
-    );
+    const producerIndex = archiveChecks?.producerIndex;
+    const getIndex = (checkOnDemand: boolean) =>
+      measure("archiveCheckMs", () => producerIndex?.(bytes, checkOnDemand, input.log));
+    const readInstalled = (index?: ComparisonArchive) =>
+      measure("installedTreeMs", () =>
+        readInstalledEvidenceAsync(
+          target.path,
+          input.log,
+          true,
+          input.signal,
+          index,
+          index && { confirmedFingerprint: input.confirmedFilesFingerprint },
+        ),
+      );
+    let index = producerIndex
+      ? await getIndex(
+          !input.confirmedFilesFingerprint &&
+            fs.lstatSync(target.path, { throwIfNoEntry: false })?.isDirectory() === true,
+        )
+      : undefined;
+    let installed = await readInstalled(index);
+    const empty = filesFingerprint([]);
+    if (
+      !index &&
+      producerIndex &&
+      input.confirmedFilesFingerprint &&
+      installed.filesFingerprint &&
+      installed.filesFingerprint !== empty &&
+      installed.filesFingerprint !== input.confirmedFilesFingerprint
+    ) {
+      index = await getIndex(true);
+      if (index) {
+        target.verify();
+        installed = await readInstalled(index);
+      }
+    }
+    const { filesFingerprint: fingerprint, matches, matchesReadOnly } = installed;
     input.signal?.throwIfAborted();
-    const hasFiles = fingerprint && fingerprint !== filesFingerprint([]);
-    if (hasFiles && fingerprint === input.confirmedFilesFingerprint) {
+    const hasFiles = fingerprint && fingerprint !== empty;
+    if (hasFiles && (matches || fingerprint === input.confirmedFilesFingerprint)) {
       target.verify();
       return { ...archive, filesFingerprint: fingerprint, changed: false };
     }
@@ -142,17 +258,25 @@ export async function installLocalTypesArchive(
     } catch (error) {
       if (!hasFiles || !isRecord(error) || (error.code !== "EACCES" && error.code !== "EROFS"))
         throw error;
+      if (index) {
+        target.verify();
+        if (!matchesReadOnly) throw error;
+        return { ...archive, filesFingerprint: fingerprint, changed: false };
+      }
       const compared = await measure("archiveCheckMs", async () => {
-        const archive = await runEvidenceTask<ComparisonArchive>(
-          { kind: "archive-comparison", bytes },
-          input.log,
-          input.signal,
-        );
-        return compareArchive(
-          { destination: target.path, signal: input.signal },
-          { zipHash, archive },
-          input.log,
-        );
+        const archive = archiveChecks
+          ? await archiveChecks.indexArchive(bytes, zipHash, input.log)
+          : await runEvidenceTask<ComparisonArchive>(
+              { kind: "archive-comparison", bytes },
+              input.log,
+              input.signal,
+            );
+        if (archive)
+          return compareArchive(
+            { destination: target.path, signal: input.signal },
+            { zipHash, archive },
+            input.log,
+          );
       }).catch(() => undefined);
       input.signal?.throwIfAborted();
       target.verify();
@@ -368,15 +492,12 @@ async function compareArchive(
       reason: "directory-missing",
     });
   }
-  const installed = await runEvidenceTask<InstalledEvidence & { matches?: boolean }>(
-    {
-      kind: "installed",
-      destination,
-      fresh: true,
-      archive: loaded.archive,
-    },
+  const installed = await readInstalledEvidenceAsync(
+    destination,
     log,
+    true,
     input.signal,
+    loaded.archive,
   );
   const fingerprint = installed.filesFingerprint;
   if (fingerprint === filesFingerprint([]))

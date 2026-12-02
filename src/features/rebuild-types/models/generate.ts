@@ -1,3 +1,4 @@
+import type { EncodedArchiveIndex } from "../../../entities/federated-types/models/install.ts";
 import type { ConfigDirectory, LocalApp } from "../../../entities/microfrontend/index.ts";
 import type { DiagnosticDetails } from "../../../shared/models/diagnostic-error-types.ts";
 import type { SourceProblem } from "../../../shared/models/source-problem.ts";
@@ -70,6 +71,7 @@ export type DtsApi = {
 export type LocalGeneratedZip = {
   zipPath: string;
   zipHash: string;
+  archiveIndex?: EncodedArchiveIndex;
 };
 
 export type PreparedGeneratedZip = LocalGeneratedZip & {
@@ -91,6 +93,7 @@ export type GenerationInput = {
   env?: Readonly<Record<string, string>>;
   allowLocalEnv?: boolean;
   configDirectory?: ConfigDirectory;
+  buildArchiveIndex?: true;
 };
 
 export type LocalGenerationInput = GenerationInput & {

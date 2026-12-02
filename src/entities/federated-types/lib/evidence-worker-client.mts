@@ -11,6 +11,7 @@ import type {
   EvidenceTask,
   Pending,
 } from "../models/evidence-worker-client.ts";
+import type { ComparisonArchive, EncodedArchiveIndex } from "../models/install.ts";
 import type { InstalledEvidence } from "../models/observe.ts";
 import type { SourceIdentity } from "../models/sources.ts";
 import type { OwnedTypesDirectory } from "./destination.ts";
@@ -167,42 +168,71 @@ export function readInstalledEvidenceAsync(
   log: LogContext = noLog,
   fresh = false,
   signal?: AbortSignal,
-): Promise<InstalledEvidence> {
-  return runEvidenceTask({ kind: "installed", destination, fresh }, log, signal);
+  archive?: ComparisonArchive,
+  local?: { confirmedFingerprint?: string },
+): Promise<InstalledEvidence & { matches?: boolean; matchesReadOnly?: boolean }> {
+  return runEvidenceTask({ kind: "installed", destination, fresh, archive, local }, log, signal);
 }
 
-export function fingerprintArchiveAsync(bytes: Uint8Array, appDir: string): Promise<string> {
-  return runEvidenceTask({ kind: "archive", bytes, appDir });
+export function verifyGeneratedArchiveAsync(
+  bytes: Uint8Array,
+  appDir: string,
+  buildIndex?: true,
+  log?: LogContext,
+  signal?: AbortSignal,
+): Promise<EncodedArchiveIndex | undefined> {
+  return runEvidenceTask({ kind: "archive", bytes, appDir, buildIndex }, log, signal);
 }
 
-export async function stageArchiveAsync(
+export function stageArchiveAsync(
   bytes: Uint8Array,
   appDir: string,
   staging: OwnedTypesDirectory,
   signal?: AbortSignal,
   bounded?: true,
 ): Promise<string> {
+  return runIsolatedEvidenceTask({ kind: "archive", bytes, appDir, staging, bounded }, signal);
+}
+
+export async function indexLocalArchiveAsync(
+  bytes: Uint8Array,
+  log: LogContext = noLog,
+  signal?: AbortSignal,
+): Promise<ComparisonArchive> {
+  const started = Date.now();
+  let failed = true;
+  try {
+    const index = await runIsolatedEvidenceTask<ComparisonArchive>(
+      { kind: "archive-comparison", bytes },
+      signal,
+    );
+    failed = false;
+    return index;
+  } finally {
+    logDuration(log, "evidence.task.finished", started, {
+      task: "archive-comparison",
+      queueMs: 0,
+      failed,
+    });
+  }
+}
+
+async function runIsolatedEvidenceTask<T>(task: EvidenceTask, signal?: AbortSignal): Promise<T> {
   signal?.throwIfAborted();
-  // Wait for this worker to stop before the caller removes its staging directory.
+  // Wait for any staging writes to stop before the caller cleans up.
   const current = new Worker(workerLocation());
   let cancel: (() => void) | undefined;
   try {
-    return await new Promise<string>((resolve, reject) => {
+    return await new Promise<T>((resolve, reject) => {
       cancel = () => reject(signal?.reason);
       signal?.addEventListener("abort", cancel, { once: true });
       current.once("error", reject);
       current.once("exit", (code) => reject(new Error(`Archive worker exited (${code})`)));
       current.once("message", (reply: EvidenceReply) => {
         if (reply.error) reject(evidenceError(reply.error));
-        else resolve(reply.value as string);
+        else resolve(reply.value as T);
       });
-      current.postMessage({
-        kind: "archive",
-        bytes,
-        appDir,
-        staging,
-        bounded,
-      } satisfies EvidenceTask);
+      current.postMessage(task);
     });
   } finally {
     if (cancel) signal?.removeEventListener("abort", cancel);

@@ -19,24 +19,30 @@ export function checkedArchive(buffer: Buffer, appDir: string): ZipArchive {
   }
 }
 
-export async function fingerprintArchiveBytes(bytes: Uint8Array, appDir: string): Promise<string> {
+export async function verifyArchiveBytes<T>(
+  bytes: Uint8Array,
+  appDir: string,
+  inspect?: (folder: string, files: ReturnType<typeof readTree>) => Promise<T>,
+): Promise<T | undefined> {
   const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  return fingerprintArchive(checkedArchive(buffer, appDir));
-}
-
-export async function fingerprintArchive(archive: ZipArchive): Promise<string> {
+  const archive = checkedArchive(buffer, appDir);
   const staging = await mkdtemp(path.join(tmpdir(), "mf-install-check-"));
   try {
-    return extractArchive(archive, staging);
+    const files = readExtractedArchive(archive, staging);
+    return await inspect?.(staging, files);
   } finally {
     await rm(staging, { recursive: true, force: true }).catch(() => undefined);
   }
 }
 
 export function extractArchive(archive: ZipArchive, staging: string): string {
+  return filesFingerprint(readExtractedArchive(archive, staging));
+}
+
+function readExtractedArchive(archive: ZipArchive, staging: string) {
   archive.extractTo(staging);
   assertTreeInside(staging);
-  return filesFingerprint(readTree(staging));
+  return readTree(staging);
 }
 
 function openArchive(buffer: Buffer, appDir: string): ZipArchive {

@@ -11,7 +11,7 @@ export function treeFingerprint(
   dir: string,
   log: LogContext = noLog,
   fresh = false,
-  inspect?: (files: ReturnType<typeof readTree>) => void,
+  inspect?: (files: ReturnType<typeof readTree>, fingerprint: string) => void,
 ): string {
   const root = path.resolve(dir);
   const timed = log.enabled?.("debug") !== false;
@@ -44,7 +44,7 @@ export function treeFingerprint(
   const stamp = rows.sort().join("\n");
   const scanMs = timed ? Math.round(performance.now() - started - readMs) : undefined;
   const fingerprint = filesFingerprint(files);
-  inspect?.(files);
+  inspect?.(files, fingerprint);
   log.event("debug", "fingerprint.types.miss", {
     path: root,
     fresh,

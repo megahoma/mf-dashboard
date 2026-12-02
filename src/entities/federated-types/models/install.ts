@@ -50,6 +50,13 @@ export type ComparisonArchive = {
   fileCount: number;
   contentHash: string;
   entryIndex: Uint8Array<SharedArrayBuffer>;
+  portablePaths?: true;
+};
+
+export const MAX_ENCODED_ARCHIVE_INDEX_LENGTH = 8 * 1024 * 1024;
+
+export type EncodedArchiveIndex = Pick<ComparisonArchive, "fileCount" | "contentHash"> & {
+  entryIndex: string;
 };
 
 export type ArchiveComparison = InstallTypesResult & {

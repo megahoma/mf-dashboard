@@ -20,13 +20,20 @@ export type EvidenceTask =
       file: string;
     }
   | { kind: "contains"; folder: string; tsconfig: string | null; typesFolder: string; file: string }
-  | { kind: "installed"; destination: string | null; fresh?: boolean; archive?: ComparisonArchive }
+  | {
+      kind: "installed";
+      destination: string | null;
+      fresh?: boolean;
+      archive?: ComparisonArchive;
+      local?: { confirmedFingerprint?: string };
+    }
   | {
       kind: "archive";
       bytes: Uint8Array;
       appDir: string;
       staging?: OwnedTypesDirectory;
       bounded?: true;
+      buildIndex?: true;
     }
   | { kind: "archive-comparison"; bytes: Uint8Array };
 

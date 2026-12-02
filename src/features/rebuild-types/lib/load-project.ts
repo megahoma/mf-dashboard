@@ -156,7 +156,9 @@ async function prepare(input: GenerationInput, captureDirectory?: string, regist
               ),
             );
           }
-          return measure("zipMs", () => staged.preparePublication(measure));
+          return measure("zipMs", () =>
+            staged.preparePublication(measure, input.buildArchiveIndex),
+          );
         }
         if (apiPath) {
           const stat = lstatSync(apiPath, { throwIfNoEntry: false });
@@ -184,7 +186,9 @@ async function prepare(input: GenerationInput, captureDirectory?: string, regist
         } finally {
           if (build) rmSync(build, { recursive: true, force: true });
         }
-        return measure("zipMs", () => generatedZip(zipPath, before, input.appDir));
+        return measure("zipMs", () =>
+          generatedZip(zipPath, before, input.appDir, input.buildArchiveIndex),
+        );
       });
     },
   };
