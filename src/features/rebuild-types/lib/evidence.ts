@@ -13,23 +13,31 @@ import {
   type ArtifactProbe,
   type LocalApp,
   type ProbeBook,
+  type ProbeResult,
 } from "../../../entities/microfrontend/index.ts";
 import { noLog } from "../../../shared/config/logging.ts";
 import { safeError } from "../../../shared/lib/logging.ts";
 import type { LogContext } from "../../../shared/models/logging.ts";
 import type { ProducerSnapshot } from "../models/evidence.ts";
+import type { PublishedZip } from "../models/workflow.ts";
 import { chainDependencies } from "./plan.ts";
+
+// A verified publication supersedes the earlier probe only until another probe arrives.
+export function pendingPublishedHash(probe: ProbeResult | undefined, published?: PublishedZip) {
+  if (published && published.previousProbe === probe) return published.zipHash;
+}
 
 export function dependencyEvidence(
   app: LocalApp,
   apps: readonly LocalApp[],
   book: ProbeBook,
-  published: ReadonlyMap<string, string> = new Map(),
+  published: ReadonlyMap<string, PublishedZip> = new Map(),
 ) {
   const dependencies = chainDependencies(app.remotes, indexedApps(apps));
   const dependencyZipHashes: Record<string, string> = Object.create(null);
   for (const name of dependencies) {
-    const hash = published.get(name) ?? book.apps.get(appProbeId(name))?.zipHash;
+    const probe = book.apps.get(appProbeId(name));
+    const hash = pendingPublishedHash(probe, published.get(name)) ?? probe?.zipHash;
     if (hash) dependencyZipHashes[name] = hash;
   }
   return { dependencies, dependencyZipHashes };
@@ -42,8 +50,9 @@ export function collectProducerEvidence(
   confirmations: ConfirmationStore,
   log: LogContext = noLog,
   sources = sourceIdentity(app.folder, app.tsconfig, app.typesFolder, log),
+  published?: ReadonlyMap<string, PublishedZip>,
 ): ProducerSnapshot {
-  return producerSnapshot(app, apps, book, confirmations, sources);
+  return producerSnapshot(app, apps, book, confirmations, sources, published);
 }
 
 export async function collectProducerEvidenceAsync(
@@ -76,7 +85,7 @@ export async function collectProducerEvidenceAsync(
   return { ...snapshot, generationConfirmed: true, sourceFreshness: "fresh" };
 }
 
-export function createPublishedZipComparison() {
+export function createPublishedZipComparison(signal?: AbortSignal) {
   const checked = new Map<string, { key: string; result: Promise<boolean> }>();
   return (
     saved: GenerationConfirmation,
@@ -84,19 +93,23 @@ export function createPublishedZipComparison() {
     log: LogContext,
     allowDownload = true,
   ): Promise<boolean> => {
+    signal?.throwIfAborted();
     if (!probe?.zipHash) return Promise.resolve(false);
     if (saved.zipHash === probe.zipHash) return Promise.resolve(true);
-    if (!saved.local || !probe.zipUrl) return Promise.resolve(false);
-    const key = JSON.stringify([saved.local.zipPath, saved.zipHash, probe.zipUrl, probe.zipHash]);
+    const zipPath = saved.zipPath ?? saved.local?.zipPath;
+    if (!zipPath || !probe.zipUrl) return Promise.resolve(false);
+    const key = JSON.stringify([zipPath, saved.zipHash, probe.zipUrl, probe.zipHash]);
     const previous = checked.get(saved.name);
     if (previous?.key === key) return previous.result;
     if (!allowDownload) return Promise.resolve(false);
     const result = publishedArchiveMatchesLocal(
-      { zipPath: saved.local.zipPath, zipHash: saved.zipHash },
+      { zipPath, zipHash: saved.zipHash },
       { url: probe.zipUrl, expectedZipHash: probe.zipHash },
       log,
+      signal,
     ).catch((error: unknown) => {
       if (checked.get(saved.name)?.result === result) checked.delete(saved.name);
+      signal?.throwIfAborted();
       log.event("debug", "types.source.zip-comparison-failed", {
         app: saved.name,
         ...safeError(error),
@@ -114,33 +127,31 @@ function producerSnapshot(
   book: ProbeBook,
   confirmations: ConfirmationStore,
   sources: SourceIdentity,
+  published?: ReadonlyMap<string, PublishedZip>,
 ): ProducerSnapshot {
   const probe = book.apps.get(appProbeId(app.name));
+  const zipHash = pendingPublishedHash(probe, published?.get(app.name)) ?? probe?.zipHash ?? null;
+  const zipMtime = zipHash === probe?.zipHash ? probe.zipMtime : null;
   const sourceFingerprint = sources.fingerprint;
-  const { dependencies, dependencyZipHashes } = dependencyEvidence(app, apps, book);
+  const { dependencies, dependencyZipHashes } = dependencyEvidence(app, apps, book, published);
   const generationConfirmed =
-    probe?.zipHash != null &&
-    confirmations.generationConfirmed(
-      app.name,
-      sourceFingerprint,
-      probe.zipHash,
-      dependencyZipHashes,
-    );
+    zipHash !== null &&
+    confirmations.generationConfirmed(app.name, sourceFingerprint, zipHash, dependencyZipHashes);
   return {
     name: app.name,
     dependencies,
     dependencyZipHashes,
     sourceFingerprint,
     generationConfirmed,
-    zipMtime: probe?.zipMtime ?? null,
+    zipMtime,
     sourceSavedAt: sources.savedAt,
     zipReachable: probe?.zipUrl != null && probe.zipHash != null,
     sourceFreshness: sourceFreshness({
-      zipMtime: probe?.zipMtime ?? null,
+      zipMtime,
       sourceSavedAt: sources.savedAt,
       generationConfirmed,
     }),
-    zipHash: probe?.zipHash ?? null,
+    zipHash,
     builtDependencyHashes: confirmations.generation(app.name)?.builtDependencyHashes,
   };
 }

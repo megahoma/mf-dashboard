@@ -33,6 +33,7 @@ import {
   createRebuildAllReport,
   rebuildAllTypes,
   rebuildTypes,
+  type PublishedZip,
   type RebuildAllReport,
   type RebuildAppStatus,
 } from "../../../features/rebuild-types/index.ts";
@@ -115,7 +116,7 @@ export class MfDashboardProvider
     { app: LocalApp; identity: SourceIdentity } | undefined
   >();
   private pendingEvidence: TypeEvidence | undefined;
-  private readonly publishedZipHashes = new Map<string, string>();
+  private readonly publishedZipHashes = new Map<string, PublishedZip>();
   private explicitTypeCheck = false;
   private requestedTypeLinks: ReadonlySet<string> | undefined;
   private view: DashboardNode[] | null = null;

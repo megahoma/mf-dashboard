@@ -32,8 +32,18 @@ export function sourceIdentity(
 ): SourceIdentity | null {
   let tsconfigFingerprint = "";
   const entries = sourceEntries(folder, tsconfig, typesFolder, (config) => {
+    const options = config.compilerOptions;
+    // get-tsconfig stores the implicit base of inherited paths under a symbol.
+    const implicitOptions =
+      options?.paths && !options.baseUrl
+        ? Object.getOwnPropertySymbols(options).map((key) => [
+            key.description,
+            Reflect.get(options, key),
+          ])
+        : [];
+    const resolved = implicitOptions.length ? [config, implicitOptions] : config;
     tsconfigFingerprint = filesFingerprint([
-      { name: "tsconfig", bytes: Buffer.from(JSON.stringify(config)) },
+      { name: "tsconfig", bytes: Buffer.from(JSON.stringify(resolved)) },
     ]);
   });
   if (typeof fileOrFresh === "string") {

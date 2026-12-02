@@ -13,7 +13,9 @@ export type InstallConfirmation = {
 export type GenerationConfirmation = {
   name: string;
   zipHash: string;
+  zipPath?: string;
   sourceFingerprint: string;
+  tsconfigFingerprint?: string;
   builtDependencyHashes: Record<string, string>;
   local?: {
     zipPath: string;
@@ -38,6 +40,7 @@ export type ConfirmationStore = {
   install(link: Pick<RemoteLink, "consumer" | "alias" | "remoteName">): InstallConfirmation | null;
   installedAt(link: Pick<RemoteLink, "consumer" | "alias">): InstallConfirmation | null;
   generation(name: string): GenerationConfirmation | null;
+  deleteGeneration(name: string): void;
   saveGeneration(
     name: string,
     sourceFingerprint: string,
@@ -45,6 +48,7 @@ export type ConfirmationStore = {
     builtDependencyHashes: Record<string, string>,
     local?: GenerationConfirmation["local"],
     builtAt?: number,
+    metadata?: Pick<GenerationConfirmation, "zipPath" | "tsconfigFingerprint">,
   ): void;
   generationConfirmed(
     name: string,

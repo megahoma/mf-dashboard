@@ -46,7 +46,18 @@ export function createConfirmationStore(snapshot?: ConfirmationSnapshot): Confir
       const record = generations.get(name);
       return record ? copyGeneration(record) : null;
     },
-    saveGeneration(name, sourceFingerprint, zipHash, builtDependencyHashes, local, builtAt) {
+    deleteGeneration(name) {
+      generations.delete(name);
+    },
+    saveGeneration(
+      name,
+      sourceFingerprint,
+      zipHash,
+      builtDependencyHashes,
+      local,
+      builtAt,
+      metadata,
+    ) {
       generations.set(
         name,
         copyGeneration({
@@ -54,6 +65,7 @@ export function createConfirmationStore(snapshot?: ConfirmationSnapshot): Confir
           sourceFingerprint,
           zipHash,
           builtDependencyHashes,
+          ...metadata,
           ...(local && { local }),
           ...(builtAt !== undefined && { builtAt }),
         }),

@@ -570,6 +570,7 @@ export async function rebuildAllTypes(
       if (
         !current ||
         !priorTypes ||
+        previous?.tsconfigFingerprint !== sources.tsconfigFingerprint ||
         !confirmations.generationConfirmed(
           app.name,
           sources.fingerprint,
@@ -590,6 +591,7 @@ export async function rebuildAllTypes(
               }
             : undefined,
           builtAt,
+          { zipPath: zip.zipPath, tsconfigFingerprint: sources.tsconfigFingerprint },
         );
         dirty = true;
       }

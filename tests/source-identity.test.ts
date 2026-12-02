@@ -85,3 +85,29 @@ test("config includes and input paths select independent identities", (t) => {
     filesFingerprint(sourceSnapshot(root, "alternate.json", "@mf-types").files),
   );
 });
+
+test("switching the implicit base of inherited paths changes the tsconfig fingerprint", (t) => {
+  const { root, identity } = fixture(t);
+  for (const [dir, type] of [
+    ["a", "number"],
+    ["b", "string"],
+  ]) {
+    fs.mkdirSync(path.join(root, dir));
+    fs.writeFileSync(
+      path.join(root, dir, "base.json"),
+      JSON.stringify({ compilerOptions: { paths: { "@alias": ["./types"] } } }),
+    );
+    fs.writeFileSync(path.join(root, dir, "types.d.ts"), `export declare const value: ${type};`);
+  }
+  const writeConfig = (dir: string) =>
+    fs.writeFileSync(
+      path.join(root, "tsconfig.json"),
+      JSON.stringify({ extends: `./${dir}/base.json`, include: ["src/**/*.ts"] }),
+    );
+  writeConfig("a");
+  const before = identity();
+  writeConfig("b");
+  const after = identity();
+  assert.equal(after.fingerprint, before.fingerprint);
+  assert.notEqual(after.tsconfigFingerprint, before.tsconfigFingerprint);
+});
