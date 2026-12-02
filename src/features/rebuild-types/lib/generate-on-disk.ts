@@ -36,6 +36,7 @@ export async function generateTypesOnDisk(
     () => prepareGeneration(input, captureDirectory, registry),
   );
   const local = "workspaceFingerprint" in input;
+  const parallel = local && input.parallel === true;
   let staged: ReturnType<typeof stageTypesOutput>;
   let output: CompilerOutput | undefined;
   const verifyCompilerInputs = async () => {
@@ -63,11 +64,12 @@ export async function generateTypesOnDisk(
               publication,
             )),
         measure,
+        parallel,
       ),
     );
     if (staged && !output?.verifyResolution)
       throw new Error("Could not verify compiler inputs for type publication");
-    if (local && input.parallel) {
+    if (parallel) {
       try {
         if (remote?.afterGenerate) throw new Error("afterGenerate needs exclusive access");
         if (!output?.writePaths) throw new Error("Compiler write paths unavailable");

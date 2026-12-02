@@ -8,7 +8,7 @@ import { discardHttpBody, readLimitedBody } from "../../../shared/lib/http-body.
 import { safeError } from "../../../shared/lib/logging.ts";
 import { createKeyedLock } from "../../../shared/lib/queue.ts";
 import { isRecord } from "../../../shared/lib/record.ts";
-import { hasZipPrefix } from "../../../shared/lib/zip.ts";
+import { hasZipPrefix, readZipSnapshot } from "../../../shared/lib/zip.ts";
 import { DiagnosticError } from "../../../shared/models/diagnostic-error.ts";
 import type { LogContext } from "../../../shared/models/logging.ts";
 import { DEFAULT_TIMEOUT_MS } from "../config/install.ts";
@@ -86,9 +86,10 @@ export async function installLocalTypesArchive(
     zipPath: string;
     expectedZipHash: string;
     confirmedFilesFingerprint?: string;
+    captureZipRevision?: boolean;
     timings?: LocalTypesInstallTimings;
   },
-): Promise<InstallTypesResult & { changed: boolean }> {
+): Promise<InstallTypesResult & { changed: boolean; zipRevision?: string }> {
   input.signal?.throwIfAborted();
   const target = installTarget(input);
   const { timings } = input;
@@ -103,15 +104,22 @@ export async function installLocalTypesArchive(
   }
   return destinationLock(path.resolve(input.destination), async () => {
     input.signal?.throwIfAborted();
-    const { bytes, zipHash } = await measure("zipReadMs", async () => {
-      const bytes = await readFile(input.zipPath, { signal: input.signal }).catch(
-        (error: unknown) => {
-          input.signal?.throwIfAborted();
-          throw error;
-        },
-      );
-      return { bytes, zipHash: sha256(bytes) };
+    const { bytes, ...archive } = await measure("zipReadMs", async () => {
+      const { bytes, revision } = input.captureZipRevision
+        ? await readZipSnapshot(input.zipPath, input.signal)
+        : {
+            bytes: await readFile(input.zipPath, { signal: input.signal }).catch(
+              (error: unknown) => {
+                input.signal?.throwIfAborted();
+                throw error;
+              },
+            ),
+            revision: null,
+          };
+      input.signal?.throwIfAborted();
+      return { bytes, zipHash: sha256(bytes), ...(revision !== null && { zipRevision: revision }) };
     });
+    const { zipHash } = archive;
     if (zipHash !== input.expectedZipHash)
       throw new DiagnosticError("unzip: local ZIP changed during the update", {
         stage: "archive",
@@ -125,7 +133,7 @@ export async function installLocalTypesArchive(
     const hasFiles = fingerprint && fingerprint !== filesFingerprint([]);
     if (hasFiles && fingerprint === input.confirmedFilesFingerprint) {
       target.verify();
-      return { zipHash, filesFingerprint: fingerprint, changed: false };
+      return { ...archive, filesFingerprint: fingerprint, changed: false };
     }
     // Extract beside the destination so both directories use the same filename rules.
     let staging: ReturnType<typeof ownedTypesDirectory>;
@@ -149,7 +157,7 @@ export async function installLocalTypesArchive(
       input.signal?.throwIfAborted();
       target.verify();
       if (!compared?.matches) throw error;
-      return { zipHash, filesFingerprint: compared.filesFingerprint, changed: false };
+      return { ...archive, filesFingerprint: compared.filesFingerprint, changed: false };
     }
     const verifyStaging = () => {
       target.verify();
@@ -181,7 +189,7 @@ export async function installLocalTypesArchive(
       if (!published) await removeInstallDirectory(verifyStaging, staging.folder, input.log);
     }
     if (!published) input.signal?.throwIfAborted();
-    return { zipHash, filesFingerprint: archiveFingerprint, changed: published };
+    return { ...archive, filesFingerprint: archiveFingerprint, changed: published };
   });
 }
 

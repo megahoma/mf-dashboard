@@ -329,6 +329,7 @@ export async function prepareCompilerOutput(
     readAssets: (options: CompilerRemoteOptions) => { apiTypesPath: string; zipTypesPath: string },
   ) => ReturnType<typeof stageTypesOutput>,
   measure: MeasureGenerationPhase,
+  requireWritePaths = false,
 ): Promise<CompilerOutput | undefined> {
   const command = splitCompilerCommand(remote?.compilerInstance ?? "tsc");
   if (!remote || !command?.length || remote.afterGenerate || remote.implementation) return;
@@ -343,6 +344,7 @@ export async function prepareCompilerOutput(
     return;
   const checkWritePaths =
     local && compiler === "tsc" && !remote.extractRemoteTypes && !remote.extractThirdParty;
+  if (requireWritePaths && !checkWritePaths) return;
   // The SDK handles the normal incremental build when it retains the types directory.
   if (local && !checkWritePaths && remote.deleteTypesFolder !== true) return;
   try {

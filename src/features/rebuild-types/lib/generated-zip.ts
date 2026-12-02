@@ -23,7 +23,7 @@ import path from "node:path";
 import { fingerprintArchiveAsync } from "../../../entities/federated-types/lib/evidence-worker-client.mts";
 import { sha256 } from "../../../shared/lib/fingerprint.ts";
 import { errorMessage } from "../../../shared/lib/errors.ts";
-import { hasZipPrefix } from "../../../shared/lib/zip.ts";
+import { fileRevision, hasZipPrefix } from "../../../shared/lib/zip.ts";
 import type {
   LocalGeneratedZip,
   MeasureGenerationPhase,
@@ -36,10 +36,6 @@ import {
   outputRecoveryPrefix,
   discardOutputRecovery,
 } from "./publication-lock.ts";
-
-function fileRevision({ ino, size, mtimeNs, ctimeNs }: BigIntStats): string {
-  return `${ino}:${size}:${mtimeNs}:${ctimeNs}`;
-}
 
 const apiReadFlags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
 

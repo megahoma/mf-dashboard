@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import {
   EMPTY_TYPES_FINGERPRINT,
@@ -15,7 +15,9 @@ import {
 } from "../../../entities/microfrontend/index.ts";
 import { noLog } from "../../../shared/config/logging.ts";
 import { errorMessage } from "../../../shared/lib/errors.ts";
+import { sha256 } from "../../../shared/lib/fingerprint.ts";
 import { safeError } from "../../../shared/lib/logging.ts";
+import { readZipSnapshot } from "../../../shared/lib/zip.ts";
 import { DiagnosticError } from "../../../shared/models/diagnostic-error.ts";
 import { LocatedError } from "../../../shared/models/source-problem.ts";
 import { dependencyTypesTarget, installRemoteTypes } from "../../refetch-types/index.ts";
@@ -153,9 +155,17 @@ export async function rebuildAllTypes(
     await buildReady(node);
   }
 
+  type PreparedDependencies = {
+    dependencyHashes: Record<string, string>;
+    inputsByLink: Map<(typeof order)[number]["links"][number], [string, string, string]>;
+    installedInputs: Map<string, string>;
+    localArchives: Map<string, { zipHash: string; revision: string | null }>;
+  };
+
   type BuildRetry = {
     index: number;
     installedAliases: string[];
+    preparedDependencies: PreparedDependencies;
     durationMs: number;
     phases: {
       installLocalMs: number;
@@ -197,6 +207,13 @@ export async function rebuildAllTypes(
     let cacheReason: CacheReason | undefined;
     let cacheDetail: CacheInputFailure | undefined;
     let changedDependencies: string | undefined;
+    let generationAttempted = false;
+    const preparedDependencies: PreparedDependencies = retry?.preparedDependencies ?? {
+      dependencyHashes: Object.create(null),
+      inputsByLink: new Map(),
+      installedInputs: new Map(),
+      localArchives: new Map(),
+    };
     const recordGenerationTimings = (timings?: GenerationTimings) => {
       if (!timings) return;
       const previous = generationTimings;
@@ -305,15 +322,31 @@ export async function rebuildAllTypes(
         throw new Error(
           "Set typesZipPath for the app because its types ZIP path could not be read from the config",
         );
-      const dependencyHashes: Record<string, string> = Object.create(null);
-      const dependencyInputs: [string, string, string][] = [];
-      const installedInputs = new Map<string, string>();
-      for (const { remote, url, producer, fallback } of links) {
+      const { dependencyHashes, inputsByLink, installedInputs, localArchives } =
+        preparedDependencies;
+      for (const dependency of links) {
+        const { remote, url, producer, fallback } = dependency;
         signal?.throwIfAborted();
         if (producer === undefined && !generate) continue;
         const link: RemoteLink = remoteLink(app.name, remote);
         const resolveTarget = () => dependencyTypesTarget(app, remote, context.apps);
         const destination = resolveTarget();
+        const readEvidence = () => readInstalledEvidenceAsync(destination, log, true, signal);
+        const preparedInput = retry && inputsByLink.get(dependency);
+        const evidence = preparedInput
+          ? await measured(readEvidence, (durationMs) => (phases.prepareMs += durationMs))
+          : undefined;
+        if (evidence && preparedInput) {
+          const { filesFingerprint } = evidence;
+          if (filesFingerprint === preparedInput[2]) continue;
+          if (
+            filesFingerprint !== EMPTY_TYPES_FINGERPRINT &&
+            (filesFingerprint || lstatSync(destination, { throwIfNoEntry: false }))
+          )
+            throw new Error(
+              "Installed dependency types changed while waiting for exclusive generation",
+            );
+        }
         const previous = confirmations.install(link) ?? confirmations.installedAt(link);
         const sameRemote = previous?.remoteName === link.remoteName && previous.url === link.url;
         const recordInstall = () => {
@@ -335,11 +368,17 @@ export async function rebuildAllTypes(
               signal,
               log,
               timings,
+              captureZipRevision: parallel,
               confirmedFilesFingerprint:
                 sameRemote && previous.zipHash === zip.zipHash
                   ? previous.filesFingerprint
                   : undefined,
             });
+            if (parallel)
+              localArchives.set(zip.zipPath, {
+                zipHash: installed.zipHash,
+                revision: installed.zipRevision ?? null,
+              });
           } catch (error) {
             cancelled = signal?.aborted === true && error === signal.reason;
             throw error;
@@ -360,7 +399,7 @@ export async function rebuildAllTypes(
           }
           dependencyHashes[name] = installed.zipHash;
           // ZIP timestamps can change without changing the installed compiler inputs.
-          dependencyInputs.push([remote.alias, "", installed.filesFingerprint]);
+          inputsByLink.set(dependency, [remote.alias, "", installed.filesFingerprint]);
           installedInputs.set(destination, installed.filesFingerprint);
           if (installed.changed) recordInstall();
           if (
@@ -379,13 +418,9 @@ export async function rebuildAllTypes(
           continue;
         }
         if (url === null) continue;
-        const installStarted = Date.now();
-        const evidence = await readInstalledEvidenceAsync(destination, log, true, signal).finally(
-          () => {
-            phases.installRemoteMs += Date.now() - installStarted;
-          },
-        );
-        let fingerprint = evidence.filesFingerprint;
+        let { filesFingerprint: fingerprint } =
+          evidence ??
+          (await measured(readEvidence, (durationMs) => (phases.installRemoteMs += durationMs)));
         // A missing provenance flag is ambiguous for older installs of same-named producers.
         const needsManifest =
           previous?.fromManifest === false ||
@@ -432,7 +467,7 @@ export async function rebuildAllTypes(
           recordInstall();
           dirty = true;
         }
-        dependencyInputs.push([remote.alias, url.href, fingerprint]);
+        inputsByLink.set(dependency, [remote.alias, url.href, fingerprint]);
         installedInputs.set(destination, fingerprint);
       }
       signal?.throwIfAborted();
@@ -441,13 +476,44 @@ export async function rebuildAllTypes(
         status(outcome);
         return;
       }
+      const dependencyInputs = [...inputsByLink.values()];
       const fingerprint = (tsconfig: string) =>
         context.fingerprintInputs?.(app, customZipPath, tsconfig, dependencyInputs) ??
         inputsFingerprint(app, context, customZipPath, tsconfig, dependencyInputs);
       const readSources = () =>
         sourceIdentityAsync(app.folder, app.tsconfig, app.typesFolder, log, signal);
+      const verifyInstalledInputs = async (changedMessage: string) => {
+        for (const [destination, installedFingerprint] of installedInputs) {
+          const evidence = await readInstalledEvidenceAsync(destination, log, true, signal);
+          if (evidence.filesFingerprint !== installedFingerprint) throw new Error(changedMessage);
+        }
+      };
       const { sources, inputs } = await measured(
         async () => {
+          if (retry) {
+            for (const [zipPath, { zipHash, revision }] of localArchives) {
+              signal?.throwIfAborted();
+              const current = zipRevision(zipPath);
+              if (current !== null && current === revision) continue;
+              if (current !== null) {
+                const archive = await readZipSnapshot(zipPath, signal);
+                signal?.throwIfAborted();
+                if (
+                  archive.revision !== null &&
+                  sha256(archive.bytes) === zipHash &&
+                  zipRevision(zipPath) === archive.revision
+                )
+                  continue;
+              }
+              throw new DiagnosticError(
+                "unzip: local ZIP changed while waiting for exclusive generation",
+                {
+                  stage: "archive",
+                  reason: "fingerprint-mismatch",
+                },
+              );
+            }
+          }
           const sources = await readSources();
           const inputs = await fingerprint(sources.tsconfigFingerprint);
           await verifyConfig(app);
@@ -464,11 +530,9 @@ export async function rebuildAllTypes(
               (await fingerprint(after.tsconfigFingerprint)) !== inputs
             )
               throw new Error(CHANGED_CONFIG);
-            for (const [destination, installedFingerprint] of installedInputs) {
-              const evidence = await readInstalledEvidenceAsync(destination, log, true, signal);
-              if (evidence.filesFingerprint !== installedFingerprint)
-                throw new Error("Installed dependency types changed during type generation");
-            }
+            await verifyInstalledInputs(
+              "Installed dependency types changed during type generation",
+            );
             await verifyConfig(app);
             signal?.throwIfAborted();
           },
@@ -529,6 +593,7 @@ export async function rebuildAllTypes(
             cacheReason: "custom-command",
           };
         } else {
+          generationAttempted = true;
           result = await io.generateLocalFederatedTypes(
             generation,
             undefined,
@@ -614,15 +679,26 @@ export async function rebuildAllTypes(
       if (
         !signal?.aborted &&
         parallel &&
+        generationAttempted &&
         error instanceof DiagnosticError &&
         error.details.reason === "parallel-output"
       ) {
         const durationMs = buildDuration();
-        log.event("debug", "types.rebuild.all.exclusive", { app: app.name });
+        log.event("debug", "types.rebuild.all.exclusive", {
+          app: app.name,
+          reason: "parallel-output",
+        });
         // Keep the first attempt's timings if the build is cancelled while waiting to retry.
         status("queued");
         outcome = undefined;
-        return { index, installedAliases, durationMs, phases, generationTimings };
+        return {
+          index,
+          installedAliases,
+          preparedDependencies,
+          durationMs,
+          phases,
+          generationTimings,
+        };
       }
       const issue = {
         app: app.name,

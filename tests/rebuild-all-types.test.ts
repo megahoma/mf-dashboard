@@ -1993,6 +1993,21 @@ exports.retrieveTypesAssetsInfo = options => ({
   const compiler = await inspectOutput();
   const outputs = await compiler?.writePaths?.();
   assert.ok(outputs?.paths.includes(path.join(tempConfigDir, "fixture.tsbuildinfo")));
+  const requireBeforeBuild = t.mock.fn(createRequire(configFile));
+  assert.equal(
+    await prepareCompilerOutput(
+      requireBeforeBuild,
+      { ...remote, compilerInstance: "tspc", deleteTypesFolder: true },
+      folder,
+      undefined,
+      true,
+      () => undefined,
+      (_phase, work) => work(),
+      true,
+    ),
+    undefined,
+  );
+  assert.equal(requireBeforeBuild.mock.callCount(), 0);
 
   const input = {
     appDir: folder,
@@ -2149,6 +2164,382 @@ if (process.argv.includes("--showConfig")) {
   fs.rmdirSync(tempConfigDir);
   fs.symlinkSync(shared, tempConfigDir, process.platform === "win32" ? "junction" : "dir");
   await assert.rejects(generateLocalFederatedTypes(input), needsExclusive);
+});
+
+test("independent apps prepare dependencies in parallel and reuse them on exclusive retries", async (t) => {
+  const f = fixture(t);
+  const producer = f.app("producer", 4501);
+  const external = {
+    alias: "external",
+    name: "external",
+    url: "https://example.test/mf-manifest.json",
+  };
+  const remotes = [remote(producer), external];
+  const first = f.app("first", 4502, { consumeTypes: true, remotes });
+  const second = f.app("second", 4503, { consumeTypes: true, remotes });
+  const messages: string[] = [];
+  const log = createLogger({ enabled: () => true, write: (_level, line) => messages.push(line) });
+  const fetching = new Set<string>();
+  let markBothFetching!: () => void;
+  const bothFetching = new Promise<void>((resolve, reject) => {
+    markBothFetching = resolve;
+    const timeout = setTimeout(
+      () => reject(new Error("independent downloads did not overlap")),
+      5_000,
+    );
+    t.after(() => clearTimeout(timeout));
+  });
+  const attempts = new Map<string, boolean[]>();
+  let generating = false;
+  const generate = mockGeneration((folder) =>
+    writeZip(path.join(folder, "dist/@mf-types.zip"), path.basename(folder)),
+  );
+  const result = await rebuildAllTypes(
+    f.context([producer, first, second], { buildConcurrency: 2, log }),
+    {
+      ...unused,
+      async installRemoteTypes(app) {
+        assert.equal(generating, false);
+        fetching.add(app.name);
+        if (fetching.size === 2) markBothFetching();
+        await bothFetching;
+        const file = typeFile(app, external.alias);
+        const folder = path.dirname(file);
+        fs.mkdirSync(folder, { recursive: true });
+        fs.writeFileSync(file, "export type Dependency = string;");
+        return { zipHash: "external-zip", filesFingerprint: treeFingerprint(folder) };
+      },
+      async generateLocalFederatedTypes(input) {
+        if (input.name === producer.name) return generate(input);
+        const parallel = input.parallel === true;
+        attempts.set(input.name, [...(attempts.get(input.name) ?? []), parallel]);
+        if (parallel)
+          throw new DiagnosticError("needs exclusive output", {
+            stage: "generation",
+            reason: "parallel-output",
+          });
+        assert.equal(generating, false);
+        generating = true;
+        try {
+          return await generate(input);
+        } finally {
+          generating = false;
+        }
+      },
+    },
+  );
+  assert.deepEqual(result.failed, []);
+  assert.deepEqual(result.rebuilt.sort(), [first.name, producer.name, second.name]);
+  for (const app of [first, second]) {
+    assert.deepEqual(attempts.get(app.name), [true, false]);
+    assert.equal(
+      messages.filter(
+        (line) =>
+          line.includes("types.rebuild.local-dependency.profile") &&
+          line.includes(`app=${app.name} `),
+      ).length,
+      1,
+    );
+  }
+});
+
+test("an exclusive retry restores only the missing dependency types", async (t) => {
+  for (const [label, source, cleanup] of [
+    ["deleted local types", "local", "delete"],
+    ["deleted remote types", "remote", "delete"],
+    ["emptied local types", "local", "empty"],
+    ["local types gone when the evidence read fails", "local", "during-read"],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const f = fixture(t);
+      const producer = f.app("producer", 4501);
+      const external = {
+        alias: "external",
+        name: "external",
+        url: "https://example.test/mf-manifest.json",
+      };
+      const consumer = f.app("consumer", 4502, {
+        consumeTypes: true,
+        remotes: [remote(producer), external],
+      });
+      const missingAlias = source === "local" ? producer.name : external.alias;
+      const missingFolder = path.dirname(typeFile(consumer, missingAlias));
+      const attempts: boolean[] = [];
+      const messages: string[] = [];
+      const log = createLogger({
+        enabled: () => true,
+        write(_level, line) {
+          messages.push(line);
+          if (
+            cleanup === "during-read" &&
+            line.includes("types.installed.read-failed") &&
+            line.includes(missingFolder)
+          )
+            fs.rmSync(missingFolder, { recursive: true });
+        },
+      });
+      const inputSnapshots: (readonly [string, string, string][])[] = [];
+      let downloads = 0;
+      const generate = mockGeneration((folder) =>
+        writeZip(path.join(folder, "dist/@mf-types.zip"), path.basename(folder)),
+      );
+      const result = await rebuildAllTypes(
+        f.context([producer, consumer], {
+          buildConcurrency: 2,
+          log,
+          async fingerprintInputs(app, _zip, _tsconfig, dependencies) {
+            if (app.name === consumer.name) inputSnapshots.push(dependencies);
+            return JSON.stringify(dependencies);
+          },
+          status(updates) {
+            if (
+              attempts.length &&
+              updates.some(({ app, status }) => app === consumer.name && status === "queued")
+            ) {
+              if (cleanup === "during-read") {
+                fs.symlinkSync(
+                  producer.folder,
+                  path.join(missingFolder, "invalid-entry"),
+                  "junction",
+                );
+                return;
+              }
+              fs.rmSync(missingFolder, { recursive: true });
+              if (cleanup === "empty") fs.mkdirSync(missingFolder);
+            }
+          },
+        }),
+        {
+          ...unused,
+          async installRemoteTypes(app) {
+            const file = typeFile(app, external.alias);
+            const folder = path.dirname(file);
+            fs.mkdirSync(folder, { recursive: true });
+            fs.writeFileSync(file, `export type Dependency = ${++downloads};`);
+            return { zipHash: `external-${downloads}`, filesFingerprint: treeFingerprint(folder) };
+          },
+          async generateLocalFederatedTypes(input) {
+            if (input.name === consumer.name) {
+              const parallel = input.parallel === true;
+              attempts.push(parallel);
+              if (parallel)
+                throw new DiagnosticError("needs exclusive output", {
+                  stage: "generation",
+                  reason: "parallel-output",
+                });
+              assert.equal(
+                fs.readFileSync(typeFile(consumer, producer.name), "utf8"),
+                producer.name,
+              );
+              assert.equal(
+                fs.readFileSync(typeFile(consumer, external.alias), "utf8"),
+                `export type Dependency = ${source === "local" ? 1 : 2};`,
+              );
+            }
+            return generate(input);
+          },
+        },
+      );
+      assert.deepEqual(result.failed, []);
+      assert.deepEqual(result.rebuilt, [producer.name, consumer.name]);
+      assert.deepEqual(attempts, [true, false]);
+      assert.equal(downloads, source === "local" ? 1 : 2);
+      assert.equal(
+        messages.filter((line) => line.includes("types.rebuild.local-dependency.profile")).length,
+        source === "local" ? 2 : 1,
+      );
+      assert.deepEqual(inputSnapshots[1], [
+        [producer.name, "", treeFingerprint(path.dirname(typeFile(consumer, producer.name)))],
+        [
+          external.alias,
+          external.url,
+          treeFingerprint(path.dirname(typeFile(consumer, external.alias))),
+        ],
+      ]);
+    });
+  }
+});
+
+test("an exclusive retry validates installed types and the producer ZIP", async (t) => {
+  for (const [label, change, error, cancelRead] of [
+    [
+      "changed installed types",
+      ({ installed }: { installed: string }) =>
+        fs.writeFileSync(installed, "changed while waiting"),
+      "Installed dependency types changed while waiting for exclusive generation",
+    ],
+    [
+      "changed producer ZIP",
+      ({ zipPath }: { zipPath: string }) => writeZip(zipPath, "changed while waiting"),
+      "unzip: local ZIP changed while waiting for exclusive generation",
+    ],
+    [
+      "unchanged ZIP contents with updated metadata",
+      ({ zipPath }: { zipPath: string }) => fs.utimesSync(zipPath, 0, 0),
+      undefined,
+    ],
+    [
+      "cancelled retry ZIP read",
+      ({ zipPath }: { zipPath: string }) => fs.utimesSync(zipPath, 0, 0),
+      undefined,
+      true,
+    ],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const f = fixture(t);
+      const producer = f.app("producer", 4501);
+      const consumer = f.app("consumer", 4502, { consumeTypes: true, remotes: [remote(producer)] });
+      const installed = typeFile(consumer, producer.name);
+      const zipPath = path.join(producer.folder, "dist/@mf-types.zip");
+      const attempts: boolean[] = [];
+      const controller = new AbortController();
+      if (cancelRead) {
+        const open = fs.promises.open;
+        const openArchive = t.mock.method(
+          fs.promises,
+          "open",
+          async (...args: Parameters<typeof open>) => {
+            const file = await open(...args);
+            if (args[0] !== zipPath || !attempts.length) return file;
+            t.mock.method(file, "readFile", async (options?: { signal?: AbortSignal }) => {
+              assert.equal(typeof options === "object" && options?.signal, controller.signal);
+              controller.abort();
+              throw new Error("Node can wrap the signal reason when it aborts a read");
+            });
+            return file;
+          },
+        );
+        syncBuiltinESMExports();
+        t.after(() => {
+          openArchive.mock.restore();
+          syncBuiltinESMExports();
+        });
+      }
+      const generate = mockGeneration((folder) =>
+        writeZip(path.join(folder, "dist/@mf-types.zip"), path.basename(folder)),
+      );
+      const result = await rebuildAllTypes(
+        f.context([producer, consumer], {
+          buildConcurrency: 2,
+          signal: controller.signal,
+          status(updates) {
+            if (
+              attempts.length &&
+              updates.some(({ app, status }) => app === consumer.name && status === "queued")
+            )
+              change({ installed, zipPath });
+          },
+        }),
+        {
+          ...unused,
+          async generateLocalFederatedTypes(input) {
+            if (input.name === producer.name) return generate(input);
+            const parallel = input.parallel === true;
+            attempts.push(parallel);
+            if (parallel)
+              throw new DiagnosticError("needs exclusive output", {
+                stage: "generation",
+                reason: "parallel-output",
+              });
+            return generate(input);
+          },
+        },
+      );
+      const retrySucceeded = !error && !cancelRead;
+      assert.equal(controller.signal.aborted, cancelRead === true);
+      assert.deepEqual(attempts, retrySucceeded ? [true, false] : [true]);
+      assert.deepEqual(
+        result.rebuilt,
+        retrySucceeded ? [producer.name, consumer.name] : [producer.name],
+      );
+      assert.deepEqual(result.failed, error ? [{ app: consumer.name, reason: error }] : []);
+    });
+  }
+});
+
+test("an exclusive retry ties the producer ZIP revision to the opened archive", async (t) => {
+  for (const rollover of ["first read", "retry read", "unchanged"] as const) {
+    await t.test(rollover, async (t) => {
+      const f = fixture(t);
+      const producer = f.app("producer", 4501);
+      const consumer = f.app("consumer", 4502, { consumeTypes: true, remotes: [remote(producer)] });
+      const output = path.join(producer.folder, "dist");
+      const older = path.join(producer.folder, "older");
+      const selected = path.join(producer.folder, "selected");
+      const zipPath = path.join(output, "@mf-types.zip");
+      const archive = writeZip(path.join(selected, "@mf-types.zip"), "selected types");
+      writeZip(path.join(older, "@mf-types.zip"), "older types");
+      fs.symlinkSync(rollover === "first read" ? older : selected, output, "junction");
+      const selectOutput = (folder: string) => {
+        fs.unlinkSync(output);
+        fs.symlinkSync(folder, output, "junction");
+      };
+      const attempts: boolean[] = [];
+      let reads = 0;
+      const open = fs.promises.open;
+      const openArchive = t.mock.method(
+        fs.promises,
+        "open",
+        async (...args: Parameters<typeof open>) => {
+          if (args[0] !== zipPath) return open(...args);
+          reads++;
+          if (rollover !== (attempts.length ? "retry read" : "first read")) return open(...args);
+          selectOutput(selected);
+          try {
+            return await open(...args);
+          } finally {
+            selectOutput(older);
+          }
+        },
+      );
+      syncBuiltinESMExports();
+      t.after(() => {
+        openArchive.mock.restore();
+        syncBuiltinESMExports();
+      });
+      const result = await rebuildAllTypes(
+        f.context([producer, consumer], { buildConcurrency: 2 }),
+        {
+          ...unused,
+          async generateLocalFederatedTypes(input) {
+            if (input.name === producer.name) {
+              return { ...archive, zipPath, current: false, inputsFingerprint: null };
+            }
+            attempts.push(input.parallel === true);
+            if (input.parallel) {
+              if (rollover === "retry read") selectOutput(older);
+              throw new DiagnosticError("needs exclusive output", {
+                stage: "generation",
+                reason: "parallel-output",
+              });
+            }
+            const generated = writeZip(
+              path.join(consumer.folder, "dist/@mf-types.zip"),
+              "consumer",
+            );
+            return { ...generated, current: false, inputsFingerprint: null };
+          },
+        },
+      );
+      assert.equal(fs.readFileSync(typeFile(consumer, producer.name), "utf8"), "selected types");
+      if (rollover === "unchanged") {
+        assert.equal(reads, 1);
+        assert.deepEqual(attempts, [true, false]);
+        assert.deepEqual(result.rebuilt, [producer.name, consumer.name]);
+        assert.deepEqual(result.failed, []);
+      } else {
+        assert.equal(reads, 2);
+        assert.deepEqual(attempts, [true]);
+        assert.deepEqual(result.rebuilt, [producer.name]);
+        assert.deepEqual(result.failed, [
+          {
+            app: consumer.name,
+            reason: "unzip: local ZIP changed while waiting for exclusive generation",
+          },
+        ]);
+      }
+    });
+  }
 });
 
 test("a generator with unverified output retries exclusively", async (t) => {
