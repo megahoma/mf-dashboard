@@ -63,3 +63,20 @@ export type EncodedArchiveIndex = Pick<ComparisonArchive, "fileCount" | "content
 export type ArchiveComparison = InstallTypesResult & {
   matches: boolean;
 };
+
+export const ARCHIVE_VERIFY_PROFILE_EVENT = "types.archive.verify.profile";
+export const ARCHIVE_VERIFY_PHASES = [
+  "openMs",
+  "tempDirMs",
+  "extractMs",
+  "treeCheckMs",
+  "readFilesMs",
+  "indexMs",
+  "cleanupMs",
+] as const;
+export type ArchiveVerifyPhase = (typeof ARCHIVE_VERIFY_PHASES)[number];
+export type ArchiveVerifyProfile = Partial<Record<ArchiveVerifyPhase, number>> & {
+  indexRequested: boolean;
+  zipBytes: number;
+  files?: number;
+};

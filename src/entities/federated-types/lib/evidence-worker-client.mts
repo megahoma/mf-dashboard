@@ -193,8 +193,13 @@ export function verifyGeneratedArchiveAsync(
   buildIndex?: true,
   log?: LogContext,
   signal?: AbortSignal,
+  profileVerification?: true,
 ): Promise<EncodedArchiveIndex | undefined> {
-  return runEvidenceTask({ kind: "archive", bytes, appDir, buildIndex }, log, signal);
+  return runEvidenceTask(
+    { kind: "archive", bytes, appDir, buildIndex, profileVerification },
+    log,
+    signal,
+  );
 }
 
 export function stageArchiveAsync(

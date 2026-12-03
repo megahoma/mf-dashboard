@@ -2255,6 +2255,15 @@ fs.copyFileSync(${JSON.stringify(sourceArchive)}, "dist/@mf-types.zip");`,
   ]);
   assert.equal(fs.readFileSync(extractions, "utf8"), "pcc");
   assert.ok(producerIndexRequests.length > 0 && producerIndexRequests.every(Boolean));
+  const [producerProfile, ...otherProfiles] = messages.filter((line) =>
+    line.startsWith("types.archive.verify.profile"),
+  );
+  assert.deepEqual(otherProfiles, []);
+  assert.match(producerProfile ?? "", /app=producer indexRequested=true zipBytes=\d+/);
+  assert.match(producerProfile ?? "", /extractMs=\d+ treeCheckMs=\d+/);
+  assert.match(producerProfile ?? "", /\bfiles=1\b/);
+  assert.match(producerProfile ?? "", /\breadFilesMs=\d+/);
+  assert.match(producerProfile ?? "", /indexMs=\d+ cleanupMs=\d+/);
   for (const app of consumers) {
     assert.deepEqual(fs.readdirSync(destination(app)), ["index.d.ts"]);
     assert.equal(fs.readFileSync(typeFile(app, producer.name), "utf8"), current);
@@ -6713,6 +6722,15 @@ fs.writeFileSync("dist/@mf-types.zip", Buffer.from([80, 75, 3, 4, 116]));
       const report = await rebuildAllTypes(f.context([app], { log, useBuildCache: false }));
       assert.deepEqual(report.failed, []);
       assert.deepEqual(report.rebuilt, [app.name]);
+      const archiveProfile =
+        messages.find((message) => message.startsWith("types.archive.verify.profile")) ?? "";
+      assert.match(archiveProfile, /app=catalog indexRequested=false zipBytes=\d+/);
+      assert.match(archiveProfile, /openMs=\d+ tempDirMs=\d+ extractMs=\d+/);
+      assert.match(archiveProfile, /\btreeCheckMs=\d+/);
+      assert.match(archiveProfile, /\breadFilesMs=\d+/);
+      assert.match(archiveProfile, /\bfiles=1\b/);
+      assert.match(archiveProfile, /\bcleanupMs=\d+/);
+      assert.doesNotMatch(archiveProfile, /\bindexMs=/);
       const line = messages.find((message) => message.startsWith("types.rebuild.all.app")) ?? "";
       assert.match(line, /\bzipPrepareMs=\d+/);
       assert.doesNotMatch(line, /\bzipPublishMs=/);

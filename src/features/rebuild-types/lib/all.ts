@@ -8,6 +8,7 @@ import {
   sourceIdentityAsync,
   type LocalTypesInstallTimings,
 } from "../../../entities/federated-types/index.ts";
+import { ARCHIVE_VERIFY_PROFILE_EVENT } from "../../../entities/federated-types/models/install.ts";
 import {
   readModeEnv,
   remoteLink,
@@ -40,7 +41,7 @@ import {
 } from "../models/generate.ts";
 import { runRebuildCommand } from "./command.ts";
 import { generateLocalFederatedTypes } from "./generate.mts";
-import { generatedZip, zipRevision } from "./generated-zip.ts";
+import { archiveVerificationLog, generatedZip, zipRevision } from "./generated-zip.ts";
 import { inputsFingerprint, rebuildConfigFingerprint } from "./inputs-fingerprint.ts";
 import { workspaceTypesPlan } from "./workspace-plan.ts";
 
@@ -601,6 +602,12 @@ export async function rebuildAllTypes(
               ? "source-changed"
               : undefined;
       const buildArchiveIndex = isShared(app.name) || undefined;
+      const archiveLog =
+        log.enabled?.("debug") === false
+          ? undefined
+          : archiveVerificationLog((profile) => {
+              log.event("debug", ARCHIVE_VERIFY_PROFILE_EVENT, { app: app.name, ...profile });
+            });
       const generation: LocalGenerationInput = {
         appDir: app.folder,
         name: app.name,
@@ -637,7 +644,7 @@ export async function rebuildAllTypes(
           );
           signal?.throwIfAborted();
           const zip = await measure("zipMs", () =>
-            generatedZip(customZipPath, before, app.folder, buildArchiveIndex),
+            generatedZip(customZipPath, before, app.folder, buildArchiveIndex, archiveLog),
           );
           // A custom ZIP is evidence for published types, even though its command always runs.
           result = {
@@ -654,6 +661,7 @@ export async function rebuildAllTypes(
             recordGenerationTimings,
             signal,
             () => verifyGeneration("verifyBeforePublishMs"),
+            archiveLog,
           );
         }
       } finally {

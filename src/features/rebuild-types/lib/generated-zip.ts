@@ -21,9 +21,12 @@ import {
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { verifyGeneratedArchiveAsync } from "../../../entities/federated-types/lib/evidence-worker-client.mts";
+import { ARCHIVE_VERIFY_PROFILE_EVENT } from "../../../entities/federated-types/models/install.ts";
 import { sha256 } from "../../../shared/lib/fingerprint.ts";
 import { errorMessage } from "../../../shared/lib/errors.ts";
+import { resolveLogFields } from "../../../shared/lib/logging.ts";
 import { fileRevision, hasZipPrefix } from "../../../shared/lib/zip.ts";
+import type { LogContext, LogFields } from "../../../shared/models/logging.ts";
 import type {
   LocalGeneratedZip,
   MeasureGenerationPhase,
@@ -189,16 +192,37 @@ async function readApiTypesHash(file: string) {
   if (bytes && apiTypesRevision(file) === revision) return sha256(bytes);
 }
 
+export function archiveVerificationLog(record: (profile: LogFields) => void): LogContext {
+  const log: LogContext = {
+    enabled: (level) => level === "debug",
+    operation: () => log,
+    event(_level, event, fields) {
+      if (event !== ARCHIVE_VERIFY_PROFILE_EVENT) return;
+      const profile = resolveLogFields(fields);
+      if (profile) record(profile);
+    },
+  };
+  return log;
+}
+
 export async function readTypesZip(
   zipPath: string,
   verifyIn?: string,
   buildArchiveIndex?: true,
+  archiveLog?: LogContext,
 ): Promise<LocalGeneratedZip | null> {
   if (zipRevision(zipPath) == null) return null;
   const bytes = await readFile(zipPath);
   if (!hasZipPrefix(bytes)) return null;
   const archiveIndex = verifyIn
-    ? await verifyGeneratedArchiveAsync(bytes, verifyIn, buildArchiveIndex)
+    ? await verifyGeneratedArchiveAsync(
+        bytes,
+        verifyIn,
+        buildArchiveIndex,
+        archiveLog,
+        undefined,
+        archiveLog && true,
+      )
     : undefined;
   return { zipPath, zipHash: sha256(bytes), ...(archiveIndex && { archiveIndex }) };
 }
@@ -208,10 +232,11 @@ export async function generatedZip(
   before: string | null,
   appDir: string,
   buildArchiveIndex?: true,
+  archiveLog?: LogContext,
 ): Promise<LocalGeneratedZip> {
   if (before !== null && before === zipRevision(zipPath))
     throw new Error(`generation did not write the types ZIP: ${zipPath}`);
-  const zip = await readTypesZip(zipPath, appDir, buildArchiveIndex);
+  const zip = await readTypesZip(zipPath, appDir, buildArchiveIndex, archiveLog);
   if (!zip) throw new Error(`generated types ZIP is missing or invalid: ${zipPath}`);
   return zip;
 }
@@ -363,8 +388,15 @@ export function stageTypesOutput(
       async preparePublication(
         measure: MeasureGenerationPhase,
         buildArchiveIndex?: true,
+        archiveLog?: LogContext,
       ): Promise<PreparedGeneratedZip> {
-        const generated = await generatedZip(staged.zipTypesPath, null, appDir, buildArchiveIndex);
+        const generated = await generatedZip(
+          staged.zipTypesPath,
+          null,
+          appDir,
+          buildArchiveIndex,
+          archiveLog,
+        );
         const apiHash = apiPath ? await readApiTypesHash(staged.apiTypesPath) : undefined;
         if (apiPath && !apiHash)
           throw new Error(`generated API declaration is missing or unreadable: ${apiPath}`);

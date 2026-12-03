@@ -5,6 +5,7 @@ import { DiagnosticError } from "../../shared/models/diagnostic-error.ts";
 import { LocatedError } from "../../shared/models/source-problem.ts";
 import { observeSdkWorker } from "./lib/compiler-problems.mts";
 import { generateTypesOnDisk } from "./lib/generate-on-disk.ts";
+import { archiveVerificationLog } from "./lib/generated-zip.ts";
 import { claimPublication, PUBLICATION_FD } from "./lib/publication-lock.ts";
 import {
   emptyGenerationPhaseTimings,
@@ -108,6 +109,14 @@ async function generate(input: GenerationRequest & { captureDirectory?: string }
           finish: finishPublication,
         },
         input.captureDirectory,
+        input.profileZipVerification
+          ? archiveVerificationLog((profile) => {
+              process.send!(
+                { kind: "mf-dashboard.zip-verification", profile } satisfies GenerationMessage,
+                () => {},
+              );
+            })
+          : undefined,
       ),
       timings,
     };

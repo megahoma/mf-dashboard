@@ -36,6 +36,7 @@ export type EvidenceTask =
       staging?: OwnedTypesDirectory;
       bounded?: true;
       buildIndex?: true;
+      profileVerification?: true;
     }
   | { kind: "archive-comparison"; bytes: Uint8Array };
 

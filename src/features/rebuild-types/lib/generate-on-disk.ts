@@ -4,6 +4,7 @@ import { assertTreeInside } from "../../../entities/federated-types/lib/types-tr
 import { configFileStamp } from "../../../shared/lib/config-files-stamp.ts";
 import { pathIsInside } from "../../../shared/lib/paths.ts";
 import { DiagnosticError } from "../../../shared/models/diagnostic-error.ts";
+import type { LogContext } from "../../../shared/models/logging.ts";
 import type {
   GenerationRequest,
   GenerationResult,
@@ -24,6 +25,7 @@ export async function generateTypesOnDisk(
   registry?: string,
   publication?: PublicationGate,
   captureDirectory?: string,
+  archiveLog?: LogContext,
 ): Promise<GenerationResult> {
   const readBuildConfig = () =>
     JSON.stringify([configFileStamp(input.configFile), rebuildConfigFingerprint(input)]);
@@ -34,7 +36,7 @@ export async function generateTypesOnDisk(
   };
   const { mfRequire, remote, compilerCwd, zipPath, port, generate } = await measure(
     "prepareMs",
-    () => prepareGeneration(input, captureDirectory, registry),
+    () => prepareGeneration(input, captureDirectory, registry, archiveLog),
   );
   const local = "workspaceFingerprint" in input;
   const parallel = local && input.parallel === true;

@@ -1,6 +1,7 @@
 import type { EncodedArchiveIndex } from "../../../entities/federated-types/models/install.ts";
 import type { ConfigDirectory, LocalApp } from "../../../entities/microfrontend/index.ts";
 import type { DiagnosticDetails } from "../../../shared/models/diagnostic-error-types.ts";
+import type { LogFields } from "../../../shared/models/logging.ts";
 import type { SourceProblem } from "../../../shared/models/source-problem.ts";
 import { cliDefaults } from "../config/generate.ts";
 import type {
@@ -145,7 +146,9 @@ export type LocalGenerationResult = LocalGeneratedZip & {
   timings?: GenerationTimings;
 };
 
-export type GenerationRequest = GenerationInput | LocalGenerationInput;
+export type GenerationRequest = (GenerationInput | LocalGenerationInput) & {
+  profileZipVerification?: true;
+};
 
 export type GenerationResult = {
   archive: LocalGenerationResult;
@@ -169,6 +172,7 @@ export type GenerationReply = (
 export type GenerationMessage =
   | GenerationReply
   | ({ kind: "mf-dashboard.generation-progress" } & GenerationProgress)
+  | { kind: "mf-dashboard.zip-verification"; profile: LogFields }
   | { kind: "mf-dashboard.compiler-timing"; compilerProcessMs: number }
   | { kind: "mf-dashboard.before-publish"; requestId: number }
   | { kind: "mf-dashboard.publication-finished"; error?: string; keepRecovery?: boolean };

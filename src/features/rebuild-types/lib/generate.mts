@@ -5,7 +5,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
-import { MAX_ENCODED_ARCHIVE_INDEX_LENGTH } from "../../../entities/federated-types/models/install.ts";
+import {
+  ARCHIVE_VERIFY_PHASES,
+  ARCHIVE_VERIFY_PROFILE_EVENT,
+  MAX_ENCODED_ARCHIVE_INDEX_LENGTH,
+} from "../../../entities/federated-types/models/install.ts";
 import { hashManifestZip } from "../../../entities/microfrontend/index.ts";
 import { errorMessage } from "../../../shared/lib/errors.ts";
 import { createSerialQueue } from "../../../shared/lib/queue.ts";
@@ -13,6 +17,7 @@ import { isRecord } from "../../../shared/lib/record.ts";
 import { stopProcessTree } from "../../../shared/lib/shell.ts";
 import { localManifestUrl } from "../../../shared/lib/urls.ts";
 import { DiagnosticError } from "../../../shared/models/diagnostic-error.ts";
+import type { LogContext } from "../../../shared/models/logging.ts";
 import { LocatedError } from "../../../shared/models/source-problem.ts";
 import { REBUILD_TIMEOUT_MS } from "../config/command.ts";
 import { REBUILD_HINT } from "../config/generate.ts";
@@ -49,6 +54,22 @@ function isDuration(value: unknown): value is number {
 function isGenerationMessage(value: unknown): value is GenerationMessage {
   if (!isRecord(value)) return false;
   const { kind, timings, activePhase, result, error } = value;
+  if (kind === "mf-dashboard.zip-verification") {
+    const { profile } = value;
+    return (
+      isRecord(profile) &&
+      typeof profile.indexRequested === "boolean" &&
+      isDuration(profile.zipBytes) &&
+      Object.entries(profile).every(
+        ([key, value]) =>
+          key === "indexRequested" ||
+          ((key === "zipBytes" ||
+            key === "files" ||
+            ARCHIVE_VERIFY_PHASES.some((phase) => phase === key)) &&
+            isDuration(value)),
+      )
+    );
+  }
   if (kind === "mf-dashboard.compiler-timing") return isDuration(value.compilerProcessMs);
   if (kind === "mf-dashboard.before-publish") return isDuration(value.requestId);
   if (kind === "mf-dashboard.publication-finished")
@@ -101,6 +122,7 @@ export function generateLocalFederatedTypes(
   onFailureTimings?: (timings: GenerationTimings) => void,
   signal?: AbortSignal,
   beforePublish?: () => Promise<void>,
+  archiveLog?: LogContext,
 ): Promise<LocalGenerationResult> {
   const queuedAt = performance.now();
   const run = async () => {
@@ -119,6 +141,7 @@ export function generateLocalFederatedTypes(
         (value) => (phases = value),
         signal,
         beforePublish,
+        archiveLog,
       );
       return { ...archive, timings: timings() };
     } catch (error) {
@@ -135,6 +158,7 @@ function runGenerationProcess(
   onTimings?: (timings: GenerationProcessTimings) => void,
   signal?: AbortSignal,
   beforePublish?: () => Promise<void>,
+  archiveLog?: LogContext,
 ): Promise<GenerationResult> {
   const startedAt = performance.now();
   let firstMessageAt: number | undefined;
@@ -280,7 +304,9 @@ function runGenerationProcess(
       }
       if (timedOutAt !== undefined && !deferredStop) return;
       firstMessageAt ??= performance.now();
-      if (message.kind === "mf-dashboard.before-publish") {
+      if (message.kind === "mf-dashboard.zip-verification") {
+        archiveLog?.event("debug", ARCHIVE_VERIFY_PROFILE_EVENT, message.profile);
+      } else if (message.kind === "mf-dashboard.before-publish") {
         const { requestId } = message;
         if (verificationPending || publicationFinished || requestId !== lastPublicationDecision + 1)
           return;
@@ -328,13 +354,16 @@ function runGenerationProcess(
         else resolve(reply.result);
       } else reject(new Error(`Type generator exited (${signal ?? code})`));
     });
-    child.send({ ...input, captureDirectory }, (error) => {
-      if (error && timedOutAt === undefined) {
-        clean();
-        child.kill();
-        reject(error);
-      }
-    });
+    child.send(
+      { ...input, captureDirectory, profileZipVerification: archiveLog && true },
+      (error) => {
+        if (error && timedOutAt === undefined) {
+          clean();
+          child.kill();
+          reject(error);
+        }
+      },
+    );
   })
     .then(
       async (result) => {

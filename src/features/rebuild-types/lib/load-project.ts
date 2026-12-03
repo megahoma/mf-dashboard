@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { errorMessage } from "../../../shared/lib/errors.ts";
 import { pathIsInside } from "../../../shared/lib/paths.ts";
+import type { LogContext } from "../../../shared/models/logging.ts";
 import { LocatedError, type SourceProblem } from "../../../shared/models/source-problem.ts";
 import { captureCompilerProblems } from "./compiler-problems.mts";
 import type { StaticConfigValue } from "../../../entities/microfrontend/index.ts";
@@ -31,9 +32,10 @@ export async function prepareGeneration(
   input: GenerationInput,
   captureDirectory?: string,
   registry?: string,
+  archiveLog?: LogContext,
 ) {
   try {
-    return await prepare(input, captureDirectory, registry);
+    return await prepare(input, captureDirectory, registry, archiveLog);
   } catch (error) {
     const message = errorMessage(error);
     const stack = error instanceof Error ? (error.stack ?? "") : "";
@@ -75,7 +77,12 @@ export async function prepareGeneration(
   }
 }
 
-async function prepare(input: GenerationInput, captureDirectory?: string, registry?: string) {
+async function prepare(
+  input: GenerationInput,
+  captureDirectory?: string,
+  registry?: string,
+  archiveLog?: LogContext,
+) {
   const loaded =
     input.bundler === "rslib"
       ? await loadStaticProject(input)
@@ -159,7 +166,7 @@ async function prepare(input: GenerationInput, captureDirectory?: string, regist
           }
           return measure("zipMs", () =>
             measure("zipPrepareMs", () =>
-              staged.preparePublication(measure, input.buildArchiveIndex),
+              staged.preparePublication(measure, input.buildArchiveIndex, archiveLog),
             ),
           );
         }
@@ -191,7 +198,7 @@ async function prepare(input: GenerationInput, captureDirectory?: string, regist
         }
         return measure("zipMs", () =>
           measure("zipPrepareMs", () =>
-            generatedZip(zipPath, before, input.appDir, input.buildArchiveIndex),
+            generatedZip(zipPath, before, input.appDir, input.buildArchiveIndex, archiveLog),
           ),
         );
       });
