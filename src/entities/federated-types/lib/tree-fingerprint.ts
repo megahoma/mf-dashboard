@@ -16,23 +16,37 @@ const readFlags =
 
 type RetryTypeFile = { name: string; full: string; stat: fs.BigIntStats };
 
+const lstat = (file: string) => fs.lstatSync(file, { bigint: true });
+
+export class TypesFileMetadataChanged extends Error {}
+
 export async function retryTreeFingerprint(root: string, log: LogContext): Promise<string> {
   const started = performance.now();
-  const lstat = (file: string) => fs.lstatSync(file, { bigint: true });
   const rootStat = lstat(root);
   const files: RetryTypeFile[] = [];
   const directories: { full: string; names: string[]; stat: fs.BigIntStats }[] = [];
+  const skippedEntries = new Map<string, string[]>();
   walkTypesFiles(
     root,
     lstat,
     (name, full, stat) => files.push({ name, full, stat }),
     (full, names, stat = rootStat) => directories.push({ full, names, stat }),
+    (directory, name) => {
+      const entries = skippedEntries.get(directory);
+      if (entries) entries.push(name);
+      else skippedEntries.set(directory, [name]);
+    },
   );
   files.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
   const scanned = performance.now();
   const hash = createHash("sha256");
   let readMs = 0;
   let hashMs = 0;
+  let metadataChange: TypesFileMetadataChanged | undefined;
+  const deferMetadataChange = (error: unknown) => {
+    if (!(error instanceof TypesFileMetadataChanged)) throw error;
+    metadataChange ??= error;
+  };
   const hashFile = (name: string, bytes: Buffer) => {
     const started = performance.now();
     updateFilesFingerprint(hash, name, bytes);
@@ -46,9 +60,14 @@ export async function retryTreeFingerprint(root: string, log: LogContext): Promi
     for (; next < end; next++) {
       const file = files[next];
       const started = performance.now();
-      const bytes = readRetryFileSync(file);
+      let bytes: Buffer | undefined;
+      try {
+        bytes = readRetryFileSync(file);
+      } catch (error) {
+        deferMetadataChange(error);
+      }
       readMs += performance.now() - started;
-      hashFile(file.name, bytes);
+      if (bytes) hashFile(file.name, bytes);
     }
     if (files.length - next > 1 && readMs - previousReadMs > count * slowReadMsPerFile) break;
   }
@@ -59,22 +78,34 @@ export async function retryTreeFingerprint(root: string, log: LogContext): Promi
     const reads = await Promise.allSettled(batch.map(readRetryFile));
     readMs += performance.now() - started;
     for (const [index, read] of reads.entries()) {
-      if (read.status === "rejected") throw read.reason;
-      hashFile(batch[index].name, read.value);
+      if (read.status === "rejected") deferMetadataChange(read.reason);
+      else hashFile(batch[index].name, read.value);
     }
   }
+  if (!directories.length) throw new Error("unzip: types directory changed during verification");
   const directoryCheckStarted = performance.now();
   for (const { full, names, stat } of directories) {
     const after = lstat(full);
     if (!after.isDirectory() || after.dev !== stat.dev || after.ino !== stat.ino)
-      throw new Error("unzip: types directory changed during the retry");
+      throw new Error("unzip: types directory changed during verification");
     const current = fs.readdirSync(full).sort();
     if (names.length !== current.length || names.sort().some((name, i) => name !== current[i]))
-      throw new Error("unzip: types directory changed during the retry");
+      throw new Error("unzip: types directory changed during verification");
+    for (const name of skippedEntries.get(full) ?? []) {
+      const entry = lstat(path.join(full, name));
+      if (entry.isFile() || entry.isDirectory() || entry.isSymbolicLink())
+        throw new Error("unzip: types directory changed during verification");
+    }
   }
-  if (!directories.length) throw new Error("unzip: types directory changed during the retry");
   const fileCheckStarted = performance.now();
-  for (const file of files) verifyRetryFile(file, lstat(file.full));
+  for (const file of files) {
+    try {
+      verifyRetryFile(file, lstat(file.full));
+    } catch (error) {
+      deferMetadataChange(error);
+    }
+  }
+  if (metadataChange) throw metadataChange;
 
   const digestStarted = performance.now();
   const fingerprint = hash.digest("hex");
@@ -94,8 +125,15 @@ export async function retryTreeFingerprint(root: string, log: LogContext): Promi
 }
 
 function verifyRetryFile(file: RetryTypeFile, opened: fs.BigIntStats): void {
-  if (!opened.isFile() || opened.dev !== file.stat.dev || opened.ino !== file.stat.ino)
-    throw new Error(`unzip: types file changed during the retry: ${file.name}`);
+  const sameFile =
+    opened.isFile() &&
+    opened.dev === file.stat.dev &&
+    opened.ino === file.stat.ino &&
+    opened.size === file.stat.size;
+  if (sameFile && opened.mtimeNs === file.stat.mtimeNs && opened.ctimeNs === file.stat.ctimeNs)
+    return;
+  const message = `unzip: types file changed during verification: ${file.name}`;
+  throw sameFile ? new TypesFileMetadataChanged(message) : new Error(message);
 }
 
 function readRetryFileSync(file: RetryTypeFile): Buffer {

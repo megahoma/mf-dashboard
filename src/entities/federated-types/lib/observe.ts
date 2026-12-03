@@ -11,7 +11,11 @@ import type {
 } from "../models/observe.ts";
 import { typesState } from "../models/state.ts";
 import { installedFreshness, sourceFreshness } from "./freshness.ts";
-import { retryTreeFingerprint, treeFingerprint } from "./tree-fingerprint.ts";
+import {
+  retryTreeFingerprint,
+  treeFingerprint,
+  TypesFileMetadataChanged,
+} from "./tree-fingerprint.ts";
 
 export function readInstalledEvidence(
   destination: string | null,
@@ -45,8 +49,14 @@ export async function readInstalledEvidenceForRetry(
 ): Promise<InstalledEvidence> {
   if (!installedDirectoryExists(destination))
     return { folderExists: false, filesFingerprint: null };
+  const read = () => retryTreeFingerprint(destination, log);
   try {
-    return { folderExists: true, filesFingerprint: await retryTreeFingerprint(destination, log) };
+    const filesFingerprint = await read().catch((error: unknown) => {
+      if (!(error instanceof TypesFileMetadataChanged)) throw error;
+      log.event("debug", "fingerprint.types.retry.metadata-changed", { path: destination });
+      return read();
+    });
+    return { folderExists: true, filesFingerprint };
   } catch (error) {
     return installedReadFailed(destination, log, error);
   }

@@ -43,6 +43,7 @@ export function walkTypesFiles<T extends fs.Stats | fs.BigIntStats>(
   statFile: (file: string) => T,
   visit: (name: string, full: string, stat: T) => void,
   visitDirectory?: (full: string, names: string[], stat?: T) => void,
+  visitOther?: (directory: string, name: string) => void,
 ): void {
   if (fs.existsSync(dir) && fs.lstatSync(dir).isSymbolicLink())
     throw new Error("unzip: symlink types directory");
@@ -57,6 +58,7 @@ export function walkTypesFiles<T extends fs.Stats | fs.BigIntStats>(
       if (stat.isSymbolicLink()) throw new Error(`unzip: symlink ${relative}`);
       if (stat.isDirectory()) walk(full, relative, stat);
       else if (stat.isFile()) visit(relative, full, stat);
+      else visitOther?.(current, name);
     }
   };
   walk(dir, "");
