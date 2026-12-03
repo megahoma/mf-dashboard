@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import fs from "node:fs";
@@ -57,6 +57,7 @@ import type {
 } from "../src/features/rebuild-types/models/generate.ts";
 import { installRemoteTypes } from "../src/features/refetch-types/lib/remote.ts";
 import { createLogger, safeError } from "../src/shared/lib/logging.ts";
+import { isRecord } from "../src/shared/lib/record.ts";
 import { noLog } from "../src/shared/config/logging.ts";
 import { DiagnosticError } from "../src/shared/models/diagnostic-error.ts";
 import { loadKnownApps } from "../src/widgets/mf-dashboard-tree/lib/known-apps.ts";
@@ -3779,6 +3780,7 @@ exports.retrieveMfTypesPath = (_config, options) => path.join(options.context, "
   const timing = messages.find((line) => line.startsWith("types.rebuild.all.app")) ?? "";
   assert.match(timing, /inputCompilerMs=[1-9]\d* inputHashMs=\d+/);
   assert.match(timing, /workerStartupMs=[1-9]\d* workerExitMs=\d+ outputCleanupMs=\d+/);
+  assert.match(timing, /zipPrepareMs=\d+ zipPublishMs=\d+/);
   assert.match(fs.readFileSync(zip, "utf8"), /obsolete\.d\.ts/);
   assert.deepEqual((await rebuildAllTypes(context)).current, [app.name]);
   fs.writeFileSync(ambient, 'declare type Fixture = "changed";');
@@ -6612,6 +6614,193 @@ test("the ZIP path follows a statically resolved bundler output", () => {
     {},
   );
   assert.equal(dynamic?.generatedZipPath, null);
+});
+
+test("the built-in generator separates the DTS compiler process from plugin and ZIP work", async (t) => {
+  for (const mode of ["direct", "SDK worker", "unrelated command"]) {
+    await t.test(mode, async (t) => {
+      const f = fixture(t);
+      const { folder } = f.app("catalog", 4701);
+      fs.writeFileSync(path.join(folder, "tsconfig.json"), '{"files":["index.ts"]}');
+      fs.writeFileSync(
+        path.join(folder, "rsbuild.config.cjs"),
+        `
+const { pluginModuleFederation } = require("@module-federation/rsbuild-plugin");
+module.exports = { plugins: [pluginModuleFederation({
+  name: "catalog", exposes: { "./index": "./index.ts" }, dts: { generateTypes: true }
+})] };
+`,
+      );
+      const script = path.join(folder, "fork-generate-dts.cjs");
+      const project =
+        mode === "unrelated command"
+          ? "tsconfig.json"
+          : "node_modules/.federation/tsconfig.0123456789abcdef0123456789abcdef.json";
+      fs.writeFileSync(
+        script,
+        `
+const { execFile } = require("node:child_process");
+const { promisify } = require("node:util");
+const { resolve } = require("node:path");
+const fs = require("node:fs");
+async function compile() {
+  await promisify(execFile)(process.execPath, ["-e", "setTimeout(() => {}, 30)", "--", "--project", resolve(${JSON.stringify(project)})]);
+  if (fs.existsSync("hold-sdk")) {
+    fs.writeFileSync("compiler-finished", "");
+    await new Promise(resolve => setTimeout(resolve, 30000));
+  }
+}
+module.exports = compile;
+if (require.main === module) {
+  const releaseReply = new Promise(resolve => process.once("message", resolve));
+  setTimeout(() => process.exit(1), 10000).unref();
+  Promise.all([compile(), releaseReply]).then(
+    () => process.send({ done: true }, () => process.disconnect()),
+    () => process.exit(1)
+  );
+}
+`,
+      );
+      installGeneratorFixture(
+        folder,
+        `
+const file = ${JSON.stringify(script)};
+if (${mode === "SDK worker"}) {
+  const { fork } = require("node:child_process");
+  const { createInterface } = require("node:readline");
+  await new Promise((resolve, reject) => {
+    const child = fork(file, {
+      stdio: ["inherit", "inherit", "inherit", "ipc"],
+      serialization: "advanced"
+    });
+    child.once("error", reject);
+    child.once("close", () => reject(new Error("SDK worker exited before replying")));
+    const timingPipe = child.stdio[4];
+    if (!timingPipe) {
+      child.kill();
+      reject(new Error("Missing SDK timing pipe"));
+      return;
+    }
+    // Let the worker reply only after its timing has arrived on the separate pipe.
+    const timings = createInterface({ input: timingPipe });
+    timings.once("error", reject);
+    timings.once("line", () => child.send("release", error => { if (error) reject(error); }));
+    child.once("message", message => {
+      if (message?.done !== true) {
+        child.kill();
+        reject(new Error("Unexpected SDK worker message"));
+      } else {
+        fs.writeFileSync("sdk-compiler-ms", String(message.mfDashboardCompilerProcessMs));
+        resolve();
+      }
+    });
+  });
+} else {
+  await require(file)();
+}
+await new Promise(resolve => setTimeout(resolve, 20));
+fs.mkdirSync("dist", { recursive: true });
+fs.writeFileSync("dist/@mf-types.zip", Buffer.from([80, 75, 3, 4, 116]));
+`,
+      );
+      const app = readAppFolder(folder, "development", "catalog");
+      assert.ok(app);
+      const messages: string[] = [];
+      const log = createLogger({
+        enabled: () => true,
+        write: (_level, line) => messages.push(line),
+      });
+      const report = await rebuildAllTypes(f.context([app], { log, useBuildCache: false }));
+      assert.deepEqual(report.failed, []);
+      assert.deepEqual(report.rebuilt, [app.name]);
+      const line = messages.find((message) => message.startsWith("types.rebuild.all.app")) ?? "";
+      assert.match(line, /\bzipPrepareMs=\d+/);
+      assert.doesNotMatch(line, /\bzipPublishMs=/);
+      if (mode === "unrelated command") {
+        assert.doesNotMatch(line, /\b(compilerProcessMs|dtsPluginOtherMs)=/);
+      } else {
+        const compileMs = Number(/\bcompileMs=(\d+)/.exec(line)?.[1]);
+        const compilerProcessMs = Number(/\bcompilerProcessMs=(\d+)/.exec(line)?.[1]);
+        const dtsPluginOtherMs = Number(/\bdtsPluginOtherMs=(\d+)/.exec(line)?.[1]);
+        assert.ok(compilerProcessMs >= 25, line);
+        if (mode === "SDK worker") {
+          const workerCompilerMs = Number(
+            fs.readFileSync(path.join(folder, "sdk-compiler-ms"), "utf8"),
+          );
+          assert.equal(compilerProcessMs, workerCompilerMs);
+        }
+        assert.ok(dtsPluginOtherMs >= 15, line);
+        assert.equal(compilerProcessMs + dtsPluginOtherMs, compileMs);
+
+        fs.writeFileSync(path.join(folder, "hold-sdk"), "");
+        const finished = path.join(folder, "compiler-finished");
+        const controller = new AbortController();
+        let cancelledTimings: GenerationTimings | undefined;
+        let timingOnWire: number | undefined;
+        const fork = childProcess.fork;
+        const mockFork =
+          mode === "direct"
+            ? t.mock.method(childProcess, "fork", (...args: Parameters<typeof fork>) => {
+                const child = fork(...args);
+                child.prependListener("message", (message) => {
+                  if (
+                    isRecord(message) &&
+                    message.kind === "mf-dashboard.compiler-timing" &&
+                    typeof message.compilerProcessMs === "number"
+                  ) {
+                    timingOnWire = message.compilerProcessMs;
+                    controller.abort();
+                  }
+                });
+                return child;
+              })
+            : undefined;
+        if (mockFork) syncBuiltinESMExports();
+        const cancelled = assert.rejects(
+          generateLocalFederatedTypes(
+            {
+              appDir: folder,
+              name: app.name,
+              configFile: app.configFile,
+              envMode: "development",
+              workspaceFingerprint: "cancel-profile",
+              cacheBypass: "cache-disabled",
+            },
+            undefined,
+            (timings) => {
+              cancelledTimings = timings;
+            },
+            controller.signal,
+          ),
+          { name: "AbortError" },
+        );
+        try {
+          if (mockFork) {
+            for (let i = 0; i < 250 && !controller.signal.aborted; i++) await delay(20);
+            assert.ok(controller.signal.aborted);
+          } else {
+            for (let i = 0; i < 250 && !fs.existsSync(finished); i++) await delay(20);
+            assert.ok(fs.existsSync(finished));
+            await delay(50);
+            controller.abort();
+          }
+          await cancelled;
+          const { compilerProcessMs, compileMs } = cancelledTimings ?? {};
+          assert.ok(compilerProcessMs !== undefined && compilerProcessMs >= 25);
+          if (mockFork) assert.equal(compilerProcessMs, timingOnWire);
+          else assert.ok(compileMs !== undefined && compileMs >= compilerProcessMs + 30);
+        } finally {
+          controller.abort();
+          try {
+            await cancelled;
+          } finally {
+            mockFork?.mock.restore();
+            if (mockFork) syncBuiltinESMExports();
+          }
+        }
+      }
+    });
+  }
 });
 
 test("Rebuild All logs phase timings for each microfrontend", async (t) => {

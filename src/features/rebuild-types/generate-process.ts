@@ -91,6 +91,16 @@ async function generate(input: GenerationRequest & { captureDirectory?: string }
       result: await generateTypesOnDisk(
         input,
         measure,
+        (durationMs) => {
+          timings.compilerProcessMs = (timings.compilerProcessMs ?? 0) + durationMs;
+          process.send!(
+            {
+              kind: "mf-dashboard.compiler-timing",
+              compilerProcessMs: timings.compilerProcessMs,
+            } satisfies GenerationMessage,
+            () => {},
+          );
+        },
         registry,
         {
           request: requestPublication,

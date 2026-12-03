@@ -386,7 +386,8 @@ export function stageTypesOutput(
         return { ...generated, zipPath, publish };
         async function publish(verifyInputs: () => Promise<void>): Promise<LocalGeneratedZip> {
           await publication?.request();
-          const checkApi = () => measure("zipMs", async () => verifyOriginalApi());
+          const checkApi = () =>
+            measure("zipMs", () => measure("zipPrepareMs", async () => verifyOriginalApi()));
           let checked = await checkApi();
           while (true) {
             // A reread of the declaration can outlast the parent's installed-types check.
@@ -410,21 +411,23 @@ export function stageTypesOutput(
               throw new Error("Types output changed during generation");
             checked = updated;
           }
-          return measure("zipMs", async () => {
-            if (publication && !publication.claim()) {
-              await publication.finish();
-              throw new Error("Type publication was cancelled");
-            }
-            let failure: string | undefined;
-            try {
-              return replaceOutputs();
-            } catch (error) {
-              failure = errorMessage(error);
-              throw error;
-            } finally {
-              await publication?.finish(failure, keepRecovery);
-            }
-          });
+          return measure("zipMs", () =>
+            measure("zipPublishMs", async () => {
+              if (publication && !publication.claim()) {
+                await publication.finish();
+                throw new Error("Type publication was cancelled");
+              }
+              let failure: string | undefined;
+              try {
+                return replaceOutputs();
+              } catch (error) {
+                failure = errorMessage(error);
+                throw error;
+              } finally {
+                await publication?.finish(failure, keepRecovery);
+              }
+            }),
+          );
         }
         function replacePair(
           first: readonly [stagedPath: string, livePath: string],

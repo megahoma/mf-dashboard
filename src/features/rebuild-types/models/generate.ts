@@ -110,7 +110,10 @@ export type GenerationPhaseTimings = {
   inputHashMs?: number;
   inputRuntimeMs?: number;
   compileMs: number;
+  compilerProcessMs?: number;
   zipMs: number;
+  zipPrepareMs?: number;
+  zipPublishMs?: number;
   stagedCleanupMs?: number;
 };
 
@@ -166,6 +169,7 @@ export type GenerationReply = (
 export type GenerationMessage =
   | GenerationReply
   | ({ kind: "mf-dashboard.generation-progress" } & GenerationProgress)
+  | { kind: "mf-dashboard.compiler-timing"; compilerProcessMs: number }
   | { kind: "mf-dashboard.before-publish"; requestId: number }
   | { kind: "mf-dashboard.publication-finished"; error?: string; keepRecovery?: boolean };
 

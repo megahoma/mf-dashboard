@@ -49,6 +49,7 @@ function isDuration(value: unknown): value is number {
 function isGenerationMessage(value: unknown): value is GenerationMessage {
   if (!isRecord(value)) return false;
   const { kind, timings, activePhase, result, error } = value;
+  if (kind === "mf-dashboard.compiler-timing") return isDuration(value.compilerProcessMs);
   if (kind === "mf-dashboard.before-publish") return isDuration(value.requestId);
   if (kind === "mf-dashboard.publication-finished")
     return (
@@ -142,6 +143,7 @@ function runGenerationProcess(
   let cleanupStartedAt: number | undefined;
   let progress: GenerationProgress = { timings: emptyGenerationPhaseTimings() };
   let progressReceivedAt = 0;
+  let reportedCompilerProcessMs: number | undefined;
   let timedOutAt: number | undefined;
   let safeToClean = true;
   const registry = mkdtempSync(path.join(tmpdir(), "mf-generation-"));
@@ -268,8 +270,15 @@ function runGenerationProcess(
       );
     };
     child.on("message", (message: unknown) => {
-      if ((timedOutAt !== undefined && !deferredStop) || reply || !isGenerationMessage(message))
+      if (reply || !isGenerationMessage(message)) return;
+      if (message.kind === "mf-dashboard.compiler-timing") {
+        reportedCompilerProcessMs = Math.max(
+          reportedCompilerProcessMs ?? 0,
+          message.compilerProcessMs,
+        );
         return;
+      }
+      if (timedOutAt !== undefined && !deferredStop) return;
       firstMessageAt ??= performance.now();
       if (message.kind === "mf-dashboard.before-publish") {
         const { requestId } = message;
@@ -344,17 +353,26 @@ function runGenerationProcess(
         prepareMs,
         inputsMs,
         compileMs,
+        compilerProcessMs: completedCompilerProcessMs,
         zipMs,
+        zipPrepareMs,
+        zipPublishMs,
         inputCompilerMs,
         inputHashMs,
         inputRuntimeMs,
         stagedCleanupMs,
       } = progress.timings;
+      const compilerProcessMs = isDuration(completedCompilerProcessMs)
+        ? completedCompilerProcessMs
+        : reportedCompilerProcessMs;
       const timings: GenerationProcessTimings = {
         prepareMs,
         inputsMs,
         compileMs,
         zipMs,
+        ...(isDuration(compilerProcessMs) && { compilerProcessMs }),
+        ...(isDuration(zipPrepareMs) && { zipPrepareMs }),
+        ...(isDuration(zipPublishMs) && { zipPublishMs }),
         ...(isDuration(inputCompilerMs) && { inputCompilerMs }),
         ...(isDuration(inputHashMs) && { inputHashMs }),
         ...(isDuration(inputRuntimeMs) && { inputRuntimeMs }),

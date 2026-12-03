@@ -236,6 +236,8 @@ export async function rebuildAllTypes(
     const recordGenerationTimings = (timings?: GenerationTimings) => {
       if (!timings) return;
       const previous = generationTimings;
+      const sumOptional = (first?: number, second?: number) =>
+        first === undefined ? second : first + (second ?? 0);
       generationTimings = previous
         ? {
             prepareMs: previous.prepareMs + timings.prepareMs,
@@ -244,7 +246,10 @@ export async function rebuildAllTypes(
             inputHashMs: (previous.inputHashMs ?? 0) + (timings.inputHashMs ?? 0),
             inputRuntimeMs: (previous.inputRuntimeMs ?? 0) + (timings.inputRuntimeMs ?? 0),
             compileMs: previous.compileMs + timings.compileMs,
+            compilerProcessMs: sumOptional(previous.compilerProcessMs, timings.compilerProcessMs),
             zipMs: previous.zipMs + timings.zipMs,
+            zipPrepareMs: sumOptional(previous.zipPrepareMs, timings.zipPrepareMs),
+            zipPublishMs: sumOptional(previous.zipPublishMs, timings.zipPublishMs),
             stagedCleanupMs: (previous.stagedCleanupMs ?? 0) + (timings.stagedCleanupMs ?? 0),
             workerStartupMs: (previous.workerStartupMs ?? 0) + (timings.workerStartupMs ?? 0),
             workerExitMs: (previous.workerExitMs ?? 0) + (timings.workerExitMs ?? 0),
@@ -284,6 +289,7 @@ export async function rebuildAllTypes(
     };
     const recordApp = () => {
       const generation = generationTimings ?? commandTimings;
+      const compilerProcessMs = generation?.compilerProcessMs;
       log.event("info", "types.rebuild.all.app", {
         app: app.name,
         status: outcome,
@@ -307,6 +313,13 @@ export async function rebuildAllTypes(
         workerStartupMs: generationTimings?.workerStartupMs,
         workerExitMs: generationTimings?.workerExitMs,
         outputCleanupMs: generationTimings?.outputCleanupMs,
+        compilerProcessMs,
+        dtsPluginOtherMs:
+          generation && compilerProcessMs !== undefined
+            ? Math.max(0, generation.compileMs - compilerProcessMs)
+            : undefined,
+        zipPrepareMs: generation?.zipPrepareMs,
+        zipPublishMs: generation?.zipPublishMs,
       });
     };
     const missing = links.find(({ url, producer }) => url === null && producer === undefined);

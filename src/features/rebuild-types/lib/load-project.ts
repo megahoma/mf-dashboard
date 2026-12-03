@@ -132,10 +132,11 @@ async function prepare(input: GenerationInput, captureDirectory?: string, regist
     compilerCwd: configuredDts?.cwd,
     generate(
       measure: MeasureGenerationPhase,
+      recordCompilerProcessMs: (durationMs: number) => void,
       inputs?: CompilerOutput,
       staged?: ReturnType<typeof stageTypesOutput>,
     ): Promise<PreparedGeneratedZip> {
-      return captureCompilerProblems(async () => {
+      return captureCompilerProblems(recordCompilerProcessMs, async () => {
         if (staged) {
           try {
             await measure("compileMs", () =>
@@ -157,7 +158,9 @@ async function prepare(input: GenerationInput, captureDirectory?: string, regist
             );
           }
           return measure("zipMs", () =>
-            staged.preparePublication(measure, input.buildArchiveIndex),
+            measure("zipPrepareMs", () =>
+              staged.preparePublication(measure, input.buildArchiveIndex),
+            ),
           );
         }
         if (apiPath) {
@@ -187,7 +190,9 @@ async function prepare(input: GenerationInput, captureDirectory?: string, regist
           if (build) rmSync(build, { recursive: true, force: true });
         }
         return measure("zipMs", () =>
-          generatedZip(zipPath, before, input.appDir, input.buildArchiveIndex),
+          measure("zipPrepareMs", () =>
+            generatedZip(zipPath, before, input.appDir, input.buildArchiveIndex),
+          ),
         );
       });
     },

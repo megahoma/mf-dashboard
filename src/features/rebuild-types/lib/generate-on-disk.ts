@@ -20,6 +20,7 @@ import { prepareGeneration } from "./load-project.ts";
 export async function generateTypesOnDisk(
   input: GenerationRequest,
   measure: MeasureGenerationPhase,
+  recordCompilerProcessMs: (durationMs: number) => void,
   registry?: string,
   publication?: PublicationGate,
   captureDirectory?: string,
@@ -95,7 +96,7 @@ export async function generateTypesOnDisk(
         );
       }
     }
-    return generate(measure, output, staged);
+    return generate(measure, recordCompilerProcessMs, output, staged);
   };
   try {
     if (!local) {
