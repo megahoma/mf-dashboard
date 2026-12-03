@@ -54,6 +54,8 @@ export type RsbuildConfigExport =
       envMode: string;
     }) => RsbuildConfig | Promise<RsbuildConfig>);
 
+export type DtsManagerOptions = { remote?: CompilerRemoteOptions };
+
 export type DtsApi = {
   isTSProject: (dts: unknown, context: string) => boolean;
   normalizeDtsOptions: (
@@ -66,8 +68,8 @@ export type DtsApi = {
     outputDir: string;
     dtsOptions: DtsOptions;
     pluginOptions: MfOptions;
-  }) => { remote?: CompilerRemoteOptions } | undefined;
-  generateTypesAPI: (input: { dtsManagerOptions: unknown }) => Promise<void>;
+  }) => DtsManagerOptions | undefined;
+  generateTypesAPI: (input: { dtsManagerOptions: DtsManagerOptions }) => Promise<void>;
 };
 
 export type LocalGeneratedZip = {

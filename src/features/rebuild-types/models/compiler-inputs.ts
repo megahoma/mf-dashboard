@@ -5,6 +5,7 @@ export type CompilerRemoteOptions = {
   deleteTypesFolder?: boolean;
   deleteTsConfig?: boolean;
   abortOnError?: boolean;
+  compileInChildProcess?: boolean;
   compilerInstance?: string;
   implementation?: string;
   generateAPITypes?: boolean;

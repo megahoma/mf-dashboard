@@ -20,13 +20,14 @@ import {
 import type {
   CompilerMeasurements,
   DtsApi,
+  DtsManagerOptions,
   GenerationInput,
   MeasureGenerationPhase,
   MfOptions,
   PreparedGeneratedZip,
   RsbuildConfigExport,
 } from "../models/generate.ts";
-import type { CompilerOutput } from "../models/compiler-inputs.ts";
+import type { CompilerOutput, CompilerRemoteOptions } from "../models/compiler-inputs.ts";
 import { generatedZip, type stageTypesOutput, zipRevision } from "./generated-zip.ts";
 
 export async function prepareGeneration(
@@ -144,10 +145,11 @@ async function prepare(
       inputs?: CompilerOutput,
       staged?: ReturnType<typeof stageTypesOutput>,
     ): Promise<PreparedGeneratedZip> {
-      const runSdk = (options: typeof dtsManagerOptions) => {
+      const runSdk = (options: DtsManagerOptions) => {
         const { dtsProfile } = compiler;
-        const remote = options?.remote;
+        const remote = options.remote;
         const afterGenerate = remote?.afterGenerate;
+        const generateFromCore = dtsCoreGenerator(mfRequire, remote);
         const profiled =
           dtsProfile && remote && afterGenerate
             ? {
@@ -165,7 +167,8 @@ async function prepare(
         return measure("compileMs", async () => {
           dtsProfile?.start();
           try {
-            await dts.generateTypesAPI({ dtsManagerOptions: profiled });
+            if (generateFromCore) await generateFromCore(options);
+            else await dts.generateTypesAPI({ dtsManagerOptions: profiled });
           } finally {
             dtsProfile?.finish();
           }
@@ -230,7 +233,7 @@ async function prepare(
   };
 }
 
-export function assertCanGenerate(dtsManagerOptions: unknown): void {
+export function assertCanGenerate(dtsManagerOptions: unknown): asserts dtsManagerOptions {
   if (!dtsManagerOptions) {
     throw new Error(
       `Module Federation 2.9.1 cannot generate federated types for this config. ${REBUILD_HINT}`,
@@ -410,6 +413,24 @@ function loadDts(appDir: string) {
     throw new Error(`Module Federation 2.9.1 dts API cannot generate types. ${REBUILD_HINT}`);
   }
   return { dts: dts as DtsApi, mfRequire };
+}
+
+function dtsCoreGenerator(mfRequire: NodeJS.Require, remote?: CompilerRemoteOptions) {
+  if (!remote || remote.afterGenerate || remote.implementation) return;
+  type Generate = (options: DtsManagerOptions) => Promise<void>;
+  try {
+    // The high-level SDK resolves the project again to compute the arguments for afterGenerate.
+    const core = mfRequire("@module-federation/dts-plugin/core") as {
+      generateTypes?: Generate;
+      generateTypesInChildProcess?: Generate;
+    } | null;
+    const generate = remote.compileInChildProcess
+      ? core?.generateTypesInChildProcess
+      : core?.generateTypes;
+    return typeof generate === "function" ? generate : undefined;
+  } catch {
+    // Older SDKs can still provide the high-level entry point.
+  }
 }
 
 function typesFolderOf(mf: MfOptions): string {

@@ -3744,9 +3744,8 @@ module.exports = { plugins: [pluginModuleFederation({
     path.join(hoistedPackage, "index.d.ts"),
     'export declare const revision: "ancestor";',
   );
-  installGeneratorFixture(
-    app.folder,
-    `
+  const coreCalls = path.join(path.dirname(app.folder), "core-emits");
+  const emit = `
 const path = require("node:path");
 const { typesFolder = "@mf-types", tsConfigPath } = dtsManagerOptions.remote;
 if (fs.existsSync("block-build")) {
@@ -3785,12 +3784,16 @@ if (fs.existsSync("fail-build")) {
   fs.writeFileSync(project, JSON.stringify({ extends: tsConfigPath, compilerOptions: { outDir: types } }));
   throw new Error("fixture compiler failed #TYPE-001\\nargs: " + JSON.stringify({ cmd: "tsc --project " + JSON.stringify(project) }));
 }
-`,
-  );
+`;
+  installGeneratorFixture(app.folder, 'throw new Error("Expected the DTS core generator");');
   fs.appendFileSync(
     path.join(app.folder, "node_modules/@module-federation/dts-plugin/core.js"),
     `
 const fs = require("node:fs");
+exports.generateTypes = async dtsManagerOptions => {
+  fs.appendFileSync(${JSON.stringify(coreCalls)}, "emit\\n");
+  ${emit}
+};
 const readConfig = exports.retrieveRemoteConfig;
 exports.retrieveRemoteConfig = options => {
   const result = readConfig(options);
@@ -3819,7 +3822,9 @@ exports.retrieveMfTypesPath = (_config, options) => path.join(options.context, "
   assert.match(timing, /workerStartupMs=[1-9]\d* workerExitMs=\d+ outputCleanupMs=\d+/);
   assert.match(timing, /zipPrepareMs=\d+ zipPublishMs=\d+/);
   assert.match(fs.readFileSync(zip, "utf8"), /obsolete\.d\.ts/);
+  assert.equal(fs.readFileSync(coreCalls, "utf8"), "emit\n");
   assert.deepEqual((await rebuildAllTypes(context)).current, [app.name]);
+  assert.equal(fs.readFileSync(coreCalls, "utf8"), "emit\n");
   fs.writeFileSync(ambient, 'declare type Fixture = "changed";');
   assert.deepEqual((await rebuildAllTypes(context)).rebuilt, [app.name]);
   assert.match(fs.readFileSync(zip, "utf8"), /Fixture = "changed"/);
@@ -6651,6 +6656,81 @@ test("the ZIP path follows a statically resolved bundler output", () => {
     {},
   );
   assert.equal(dynamic?.generatedZipPath, null);
+});
+
+test("built-in DTS generation skips the SDK's post-compile lookup when no hook needs it", async (t) => {
+  const modes = [
+    { name: "direct core", entry: "direct" },
+    { name: "child core", child: true, entry: "child" },
+    { name: "afterGenerate", child: true, hook: true, entry: "api\nhook" },
+    { name: "custom implementation", implementation: true, entry: "api" },
+    { name: "missing child export", child: true, missingChild: true, entry: "api" },
+    { name: "missing core", missingCore: true, entry: "api" },
+    { name: "failed core generation", fail: true, entry: "direct" },
+  ];
+  for (const mode of modes) {
+    await t.test(mode.name, async (t) => {
+      const f = fixture(t);
+      const { folder } = f.app("catalog", 4700);
+      const sdk = path.join(folder, "node_modules/@module-federation/dts-plugin");
+      const write = path.join(folder, "write-types.cjs");
+      fs.writeFileSync(
+        write,
+        `
+const fs = require("node:fs");
+module.exports = ({ remote }, entry) => {
+  if (remote.compileInChildProcess !== ${mode.child === true} ||
+      remote.compilerInstance !== "fixture-compiler") {
+    throw new Error("Normalized SDK options were lost");
+  }
+  fs.appendFileSync("sdk-entries", entry + "\\n");
+  if (${mode.fail === true} && entry === "direct") throw new Error("Core emit failed");
+  fs.mkdirSync("dist", { recursive: true });
+  fs.writeFileSync("dist/@mf-types.zip", Buffer.from([0x50, 0x4b, 3, 4, 116]));
+};
+`,
+      );
+      installGeneratorFixture(
+        folder,
+        `require(${JSON.stringify(write)})(dtsManagerOptions, "api");`,
+      );
+      const core = path.join(sdk, "core.js");
+      if (mode.missingCore) fs.rmSync(core);
+      else
+        fs.appendFileSync(
+          core,
+          `
+const emit = require(${JSON.stringify(write)});
+exports.generateTypes = async options => emit(options, "direct");
+${mode.missingChild ? "" : 'exports.generateTypesInChildProcess = async options => emit(options, "child");'}
+`,
+        );
+      fs.writeFileSync(
+        path.join(folder, "rsbuild.config.cjs"),
+        `
+const { pluginModuleFederation } = require("@module-federation/rsbuild-plugin");
+module.exports = { plugins: [pluginModuleFederation({
+  name: "catalog", exposes: { "./index": "./index.ts" },
+  dts: { generateTypes: {
+    compilerInstance: "fixture-compiler",
+    compileInChildProcess: ${mode.child === true},
+    ${mode.hook ? 'afterGenerate() { require("node:fs").appendFileSync("sdk-entries", "hook\\n"); },' : ""}
+    ${mode.implementation ? 'implementation: "./custom.js",' : ""}
+  } }
+})] };
+`,
+      );
+      const app = readAppFolder(folder, "development", "catalog");
+      assert.ok(app);
+      const report = await rebuildAllTypes(f.context([app], { useBuildCache: false }));
+      assert.deepEqual(
+        report.failed,
+        mode.fail ? [{ app: app.name, reason: "Core emit failed" }] : [],
+      );
+      assert.deepEqual(report.rebuilt, mode.fail ? [] : [app.name]);
+      assert.equal(fs.readFileSync(path.join(folder, "sdk-entries"), "utf8"), mode.entry + "\n");
+    });
+  }
 });
 
 test("the built-in generator separates the DTS compiler process from plugin and ZIP work", async (t) => {
