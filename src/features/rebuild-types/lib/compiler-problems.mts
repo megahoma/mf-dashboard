@@ -10,10 +10,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify, stripVTControlCharacters } from "node:util";
 import { errorMessage } from "../../../shared/lib/errors.ts";
 import { LocatedError, type SourceProblem } from "../../../shared/models/source-problem.ts";
+import type { CompilerMeasurements } from "../models/generate.ts";
+import { observeDtsPhases } from "./dts-phase-timings.ts";
 
 export const COMPILER_OUTPUT_LIMIT = 1024 * 1024;
 const SDK_WORKER = /^fork-generate-dts\.[cm]?js$/;
 const OBSERVE_SDK_WORKER = "MF_DASHBOARD_OBSERVE_SDK_COMPILER";
+const PROFILE_SDK_PHASES = "MF_DASHBOARD_PROFILE_SDK_PHASES";
 const SDK_COMPILER_PROJECT =
   /[\\/]node_modules[\\/]\.federation[\\/]tsconfig\.[0-9a-f]{32}\.json$/i;
 
@@ -51,7 +54,8 @@ export function compilerProblems(output: string, cwd: string): SourceProblem[] {
 
 function observeCompiler(
   receive: (problems: SourceProblem[]) => void,
-  recordCompilerProcessMs: (durationMs: number) => void,
+  recordCompilerProcessMs: CompilerMeasurements["recordProcessMs"],
+  dtsProfile?: CompilerMeasurements["dtsProfile"],
 ): () => void {
   // The SDK wraps execFile failures and drops their output. Capture it in the per-app process.
   const original = childProcess.execFile;
@@ -64,13 +68,22 @@ function observeCompiler(
         project >= 0 && SDK_COMPILER_PROJECT.test(args[project + 1] ?? "")
           ? performance.now()
           : undefined;
+      if (started !== undefined) dtsProfile?.compilerStarted();
       const execution = run(file, args, options);
       if (project < 0) return execution;
       const timed =
         started === undefined
           ? execution
-          : execution.finally(() =>
-              recordCompilerProcessMs(Math.round(performance.now() - started)),
+          : execution.then(
+              (result) => {
+                dtsProfile?.compilerFinished();
+                recordCompilerProcessMs(Math.round(performance.now() - started));
+                return result;
+              },
+              (error: unknown) => {
+                recordCompilerProcessMs(Math.round(performance.now() - started));
+                throw error;
+              },
             );
       const observed = timed.catch((error: unknown) => {
         const cwd = options?.cwd;
@@ -107,6 +120,8 @@ export function observeSdkWorker(): boolean {
     return false;
   let problems: SourceProblem[] | undefined;
   let compilerProcessMs: number | undefined;
+  const dtsObserver = process.env[PROFILE_SDK_PHASES] === "1" ? observeDtsPhases({}) : undefined;
+  dtsObserver?.start();
   observeCompiler(
     (errors) => {
       problems = errors;
@@ -119,16 +134,23 @@ export function observeSdkWorker(): boolean {
         // The SDK reply can still carry the timing if the pipe is unavailable.
       }
     },
+    dtsObserver,
   );
   const send = process.send;
   process.send = ((message: unknown, ...args: unknown[]) => {
     const reply =
-      (problems || compilerProcessMs !== undefined) && message && typeof message === "object"
+      (problems || compilerProcessMs !== undefined || dtsObserver) &&
+      message &&
+      typeof message === "object"
         ? {
             ...message,
             ...(problems && { mfDashboardCompilerProblems: problems }),
             ...(compilerProcessMs !== undefined && {
               mfDashboardCompilerProcessMs: compilerProcessMs,
+            }),
+            ...(dtsObserver && {
+              mfDashboardDtsPhases: dtsObserver.timings,
+              mfDashboardDtsMarkers: dtsObserver.markers,
             }),
           }
         : message;
@@ -138,13 +160,17 @@ export function observeSdkWorker(): boolean {
 }
 
 export async function captureCompilerProblems<T>(
-  recordCompilerProcessMs: (durationMs: number) => void,
+  compiler: CompilerMeasurements,
   work: () => Promise<T>,
 ): Promise<T> {
   let problems: SourceProblem[] = [];
-  const stop = observeCompiler((errors) => {
-    problems = errors;
-  }, recordCompilerProcessMs);
+  const stop = observeCompiler(
+    (errors) => {
+      problems = errors;
+    },
+    compiler.recordProcessMs,
+    compiler.dtsProfile,
+  );
   const fork = childProcess.fork;
   // The SDK can put compilation in another child. Decorate its existing IPC reply so its RPC protocol stays intact.
   childProcess.fork = ((
@@ -173,7 +199,11 @@ export async function captureCompilerProblems<T>(
       ...settings,
       stdio,
       execArgv: [...(settings?.execArgv ?? process.execArgv), "--import", observer.href],
-      env: { ...(settings?.env ?? process.env), [OBSERVE_SDK_WORKER]: String(timingFd) },
+      env: {
+        ...(settings?.env ?? process.env),
+        [OBSERVE_SDK_WORKER]: String(timingFd),
+        [PROFILE_SDK_PHASES]: compiler.dtsProfile ? "1" : "0",
+      },
     });
     let reportedMs: number | undefined;
     const reportTiming = (durationMs: unknown) => {
@@ -183,7 +213,7 @@ export async function captureCompilerProblems<T>(
         durationMs >= 0 &&
         (reportedMs === undefined || durationMs > reportedMs)
       ) {
-        recordCompilerProcessMs(durationMs - (reportedMs ?? 0));
+        compiler.recordProcessMs(durationMs - (reportedMs ?? 0));
         reportedMs = durationMs;
       }
     };
@@ -195,17 +225,23 @@ export async function captureCompilerProblems<T>(
       });
       lines.on("error", () => lines.close());
     }
-    child.prependListener(
+    child.prependOnceListener(
       "message",
       (
         message: {
           mfDashboardCompilerProblems?: SourceProblem[];
           mfDashboardCompilerProcessMs?: number;
+          mfDashboardDtsPhases?: unknown;
+          mfDashboardDtsMarkers?: unknown;
         } | null,
       ) => {
         if (message?.mfDashboardCompilerProblems?.length)
           problems = message.mfDashboardCompilerProblems;
         reportTiming(message?.mfDashboardCompilerProcessMs);
+        compiler.dtsProfile?.workerReply(
+          message?.mfDashboardDtsPhases,
+          message?.mfDashboardDtsMarkers,
+        );
       },
     );
     return child;

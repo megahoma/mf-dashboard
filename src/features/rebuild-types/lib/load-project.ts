@@ -18,6 +18,7 @@ import {
   REBUILD_HINT,
 } from "../config/generate.ts";
 import type {
+  CompilerMeasurements,
   DtsApi,
   GenerationInput,
   MeasureGenerationPhase,
@@ -139,18 +140,41 @@ async function prepare(
     compilerCwd: configuredDts?.cwd,
     generate(
       measure: MeasureGenerationPhase,
-      recordCompilerProcessMs: (durationMs: number) => void,
+      compiler: CompilerMeasurements,
       inputs?: CompilerOutput,
       staged?: ReturnType<typeof stageTypesOutput>,
     ): Promise<PreparedGeneratedZip> {
-      return captureCompilerProblems(recordCompilerProcessMs, async () => {
+      const runSdk = (options: typeof dtsManagerOptions) => {
+        const { dtsProfile } = compiler;
+        const remote = options?.remote;
+        const afterGenerate = remote?.afterGenerate;
+        const profiled =
+          dtsProfile && remote && afterGenerate
+            ? {
+                ...options,
+                remote: {
+                  ...remote,
+                  afterGenerate(this: unknown, info: unknown) {
+                    return dtsProfile.afterGenerate(() =>
+                      Reflect.apply(afterGenerate, this, [info]),
+                    );
+                  },
+                },
+              }
+            : options;
+        return measure("compileMs", async () => {
+          dtsProfile?.start();
+          try {
+            await dts.generateTypesAPI({ dtsManagerOptions: profiled });
+          } finally {
+            dtsProfile?.finish();
+          }
+        });
+      };
+      return captureCompilerProblems(compiler, async () => {
         if (staged) {
           try {
-            await measure("compileMs", () =>
-              dts.generateTypesAPI({
-                dtsManagerOptions: { ...dtsManagerOptions, remote: staged.options },
-              }),
-            );
+            await runSdk({ ...dtsManagerOptions, remote: staged.options });
           } catch (error) {
             const sdkRequire = createRequire(mfRequire.resolve("@module-federation/dts-plugin"));
             const { TEMP_DIR } = sdkRequire("@module-federation/sdk") as { TEMP_DIR: string };
@@ -192,7 +216,7 @@ async function prepare(
                 },
               }
             : dtsManagerOptions;
-          await measure("compileMs", () => dts.generateTypesAPI({ dtsManagerOptions: options }));
+          await runSdk(options);
         } finally {
           if (build) rmSync(build, { recursive: true, force: true });
         }

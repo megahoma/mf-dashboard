@@ -22,6 +22,7 @@ import { LocatedError } from "../../../shared/models/source-problem.ts";
 import { REBUILD_TIMEOUT_MS } from "../config/command.ts";
 import { REBUILD_HINT } from "../config/generate.ts";
 import {
+  DTS_PHASE_TIMINGS,
   emptyGenerationPhaseTimings,
   GENERATION_REGISTRY_ENV,
   type GeneratedZip,
@@ -354,16 +355,13 @@ function runGenerationProcess(
         else resolve(reply.result);
       } else reject(new Error(`Type generator exited (${signal ?? code})`));
     });
-    child.send(
-      { ...input, captureDirectory, profileZipVerification: archiveLog && true },
-      (error) => {
-        if (error && timedOutAt === undefined) {
-          clean();
-          child.kill();
-          reject(error);
-        }
-      },
-    );
+    child.send({ ...input, captureDirectory, profileGeneration: archiveLog && true }, (error) => {
+      if (error && timedOutAt === undefined) {
+        clean();
+        child.kill();
+        reject(error);
+      }
+    });
   })
     .then(
       async (result) => {
@@ -415,6 +413,10 @@ function runGenerationProcess(
             : Math.round(performance.now() - cleanupStartedAt),
       };
       const { activePhase } = progress;
+      for (const phase of DTS_PHASE_TIMINGS) {
+        const duration = progress.timings[phase];
+        if (isDuration(duration)) timings[phase] = duration;
+      }
       if (activePhase) {
         const elapsed = Math.round(
           (timedOutAt ?? cleanupStartedAt ?? performance.now()) - progressReceivedAt,

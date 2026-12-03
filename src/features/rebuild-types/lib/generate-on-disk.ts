@@ -6,6 +6,7 @@ import { pathIsInside } from "../../../shared/lib/paths.ts";
 import { DiagnosticError } from "../../../shared/models/diagnostic-error.ts";
 import type { LogContext } from "../../../shared/models/logging.ts";
 import type {
+  CompilerMeasurements,
   GenerationRequest,
   GenerationResult,
   MeasureGenerationPhase,
@@ -21,7 +22,7 @@ import { prepareGeneration } from "./load-project.ts";
 export async function generateTypesOnDisk(
   input: GenerationRequest,
   measure: MeasureGenerationPhase,
-  recordCompilerProcessMs: (durationMs: number) => void,
+  compiler: CompilerMeasurements,
   registry?: string,
   publication?: PublicationGate,
   captureDirectory?: string,
@@ -98,7 +99,7 @@ export async function generateTypesOnDisk(
         );
       }
     }
-    return generate(measure, recordCompilerProcessMs, output, staged);
+    return generate(measure, compiler, output, staged);
   };
   try {
     if (!local) {

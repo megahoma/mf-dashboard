@@ -31,6 +31,7 @@ import {
 } from "../models/all.ts";
 import type { CacheBypass, CacheInputFailure, CacheReason } from "../models/compiler-inputs.ts";
 import {
+  DTS_PHASE_TIMINGS,
   emptyGenerationPhaseTimings,
   type GenerationPhaseTimings,
   type GenerationTimings,
@@ -259,6 +260,12 @@ export async function rebuildAllTypes(
             processMs: previous.processMs + timings.processMs,
           }
         : timings;
+      if (previous) {
+        for (const phase of DTS_PHASE_TIMINGS) {
+          const duration = sumOptional(previous[phase], timings[phase]);
+          if (duration !== undefined) generationTimings[phase] = duration;
+        }
+      }
     };
     const status = (
       state: RebuildAppStatus["status"],
@@ -319,6 +326,7 @@ export async function rebuildAllTypes(
           generation && compilerProcessMs !== undefined
             ? Math.max(0, generation.compileMs - compilerProcessMs)
             : undefined,
+        ...Object.fromEntries(DTS_PHASE_TIMINGS.map((phase) => [phase, generation?.[phase]])),
         zipPrepareMs: generation?.zipPrepareMs,
         zipPublishMs: generation?.zipPublishMs,
       });

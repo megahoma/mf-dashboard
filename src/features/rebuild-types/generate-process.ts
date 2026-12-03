@@ -4,6 +4,7 @@ import { isRecord } from "../../shared/lib/record.ts";
 import { DiagnosticError } from "../../shared/models/diagnostic-error.ts";
 import { LocatedError } from "../../shared/models/source-problem.ts";
 import { observeSdkWorker } from "./lib/compiler-problems.mts";
+import { observeDtsPhases } from "./lib/dts-phase-timings.ts";
 import { generateTypesOnDisk } from "./lib/generate-on-disk.ts";
 import { archiveVerificationLog } from "./lib/generated-zip.ts";
 import { claimPublication, PUBLICATION_FD } from "./lib/publication-lock.ts";
@@ -60,6 +61,7 @@ function finishPublication(error?: string, keepRecovery?: boolean): Promise<void
 async function generate(input: GenerationRequest & { captureDirectory?: string }) {
   process.setSourceMapsEnabled(true);
   const timings = emptyGenerationPhaseTimings();
+  const dtsObserver = input.profileGeneration ? observeDtsPhases(timings) : undefined;
   const progressPhases = Object.keys(timings);
   const progress = (activePhase?: keyof typeof timings) => {
     process.send!(
@@ -92,15 +94,18 @@ async function generate(input: GenerationRequest & { captureDirectory?: string }
       result: await generateTypesOnDisk(
         input,
         measure,
-        (durationMs) => {
-          timings.compilerProcessMs = (timings.compilerProcessMs ?? 0) + durationMs;
-          process.send!(
-            {
-              kind: "mf-dashboard.compiler-timing",
-              compilerProcessMs: timings.compilerProcessMs,
-            } satisfies GenerationMessage,
-            () => {},
-          );
+        {
+          recordProcessMs(durationMs) {
+            timings.compilerProcessMs = (timings.compilerProcessMs ?? 0) + durationMs;
+            process.send!(
+              {
+                kind: "mf-dashboard.compiler-timing",
+                compilerProcessMs: timings.compilerProcessMs,
+              } satisfies GenerationMessage,
+              () => {},
+            );
+          },
+          dtsProfile: dtsObserver,
         },
         registry,
         {
@@ -109,7 +114,7 @@ async function generate(input: GenerationRequest & { captureDirectory?: string }
           finish: finishPublication,
         },
         input.captureDirectory,
-        input.profileZipVerification
+        input.profileGeneration
           ? archiveVerificationLog((profile) => {
               process.send!(
                 { kind: "mf-dashboard.zip-verification", profile } satisfies GenerationMessage,
@@ -128,6 +133,8 @@ async function generate(input: GenerationRequest & { captureDirectory?: string }
       problems: error instanceof LocatedError ? error.problems : undefined,
       timings,
     };
+  } finally {
+    dtsObserver?.stop();
   }
   process.send!(reply, (error) => process.exit(error || "error" in reply ? 1 : 0));
 }

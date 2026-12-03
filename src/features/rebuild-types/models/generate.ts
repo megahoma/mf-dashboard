@@ -4,6 +4,7 @@ import type { DiagnosticDetails } from "../../../shared/models/diagnostic-error-
 import type { LogFields } from "../../../shared/models/logging.ts";
 import type { SourceProblem } from "../../../shared/models/source-problem.ts";
 import { cliDefaults } from "../config/generate.ts";
+import type { observeDtsPhases } from "../lib/dts-phase-timings.ts";
 import type {
   CacheBypass,
   CacheInputFailure,
@@ -104,7 +105,31 @@ export type LocalGenerationInput = GenerationInput & {
   cacheBypass?: CacheBypass;
 };
 
-export type GenerationPhaseTimings = {
+export const DTS_PHASE_TIMINGS = [
+  "dtsBeforeCompilerMs",
+  "dtsTsConfigBeforeCompilerMs",
+  "dtsDependencyScanBeforeCompilerMs",
+  "dtsRealpathBeforeCompilerMs",
+  "dtsRemoteTypesCopyMs",
+  "dtsDeclarationsMs",
+  "dtsCreateZipMs",
+  "dtsAfterZipMs",
+  "dtsZipToWorkerReplyMs",
+  "dtsTsConfigAfterZipMs",
+  "dtsDependencyScanAfterZipMs",
+  "dtsRealpathAfterZipMs",
+  "dtsApiTypesWriteMs",
+  "dtsCleanupMs",
+  "dtsAfterGenerateMs",
+] as const;
+export type DtsPhaseTimings = Partial<Record<(typeof DTS_PHASE_TIMINGS)[number], number>>;
+
+export type CompilerMeasurements = {
+  recordProcessMs(durationMs: number): void;
+  dtsProfile?: ReturnType<typeof observeDtsPhases>;
+};
+
+export type GenerationPhaseTimings = DtsPhaseTimings & {
   prepareMs: number;
   inputsMs: number;
   inputCompilerMs?: number;
@@ -147,7 +172,7 @@ export type LocalGenerationResult = LocalGeneratedZip & {
 };
 
 export type GenerationRequest = (GenerationInput | LocalGenerationInput) & {
-  profileZipVerification?: true;
+  profileGeneration?: true;
 };
 
 export type GenerationResult = {

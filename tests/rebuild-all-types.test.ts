@@ -6654,7 +6654,16 @@ test("the ZIP path follows a statically resolved bundler output", () => {
 });
 
 test("the built-in generator separates the DTS compiler process from plugin and ZIP work", async (t) => {
-  for (const mode of ["direct", "SDK worker", "unrelated command"]) {
+  for (const mode of [
+    "direct",
+    "SDK worker",
+    "unrelated command",
+    "frozen archive",
+    "frozen SDK builtins",
+    "frozen native realpath",
+    "failed archive",
+    "debug disabled",
+  ]) {
     await t.test(mode, async (t) => {
       const f = fixture(t);
       const { folder } = f.app("catalog", 4701);
@@ -6664,11 +6673,85 @@ test("the built-in generator separates the DTS compiler process from plugin and 
         `
 const { pluginModuleFederation } = require("@module-federation/rsbuild-plugin");
 module.exports = { plugins: [pluginModuleFederation({
-  name: "catalog", exposes: { "./index": "./index.ts" }, dts: { generateTypes: true }
+  name: "catalog", exposes: { "./index": "./index.ts" },
+  dts: { generateTypes: {
+    afterGenerate: Object.assign(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      require("node:fs").writeFileSync("after-generate", "");
+    }, { call: null })
+  } }
 })] };
 `,
       );
       const script = path.join(folder, "fork-generate-dts.cjs");
+      const sdk = path.join(
+        folder,
+        "node_modules/@module-federation/dts-plugin/dist/expose-rpc-fixture.cjs",
+      );
+      fs.mkdirSync(path.dirname(sdk), { recursive: true });
+      fs.writeFileSync(
+        sdk,
+        `
+const fs = require("node:fs/promises");
+const { realpathSync, writeFileSync } = require("node:fs");
+const AdmZip = require("adm-zip");
+const inspectTypes = () => {
+  if (${mode === "SDK worker" || mode === "frozen SDK builtins"}) {
+    const { execFileSync } = require("node:child_process");
+    for (const option of ["--showConfig", "--listFilesOnly"]) {
+      execFileSync(process.execPath, ["-e", "setTimeout(() => {}, 15)", "--", option]);
+    }
+  }
+  if (${mode !== "SDK worker"}) {
+    const appRequire = require("module").createRequire(require("node:path").resolve("package.json"));
+    const ts = appRequire("typescript");
+    ts.readConfigFile();
+    ts.parseJsonConfigFileContent();
+    ts.createProgram();
+  }
+  if (!realpathSync.native("index.ts").endsWith("index.ts")) throw new Error("Missing input");
+};
+module.exports = async (compile) => {
+  inspectTypes();
+  await fs.cp("index.ts", "copied-types");
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await compile();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const declarations = "dist/@mf-types";
+  await fs.mkdir(declarations, { recursive: true });
+  const archive = new AdmZip();
+  archive.addLocalFolder(declarations);
+  await archive.writeZipPromise("dist/@mf-types.zip");
+  writeFileSync("dist/@mf-types.d.ts", "export {};");
+  await fs.rm(declarations, { force: true, recursive: true });
+  await new Promise(resolve => setTimeout(resolve, 20));
+};
+module.exports.inspectTypes = inspectTypes;
+`,
+      );
+      fs.appendFileSync(
+        path.join(path.dirname(folder), "node_modules/adm-zip/index.js"),
+        `
+module.exports = class extends module.exports {
+  constructor(bytes) {
+    super(bytes ?? Buffer.alloc(0));
+    if (${mode === "frozen archive"} && bytes === undefined) {
+      this.addLocalFolder = this.addLocalFolder.bind(this);
+      this.writeZipPromise = this.writeZipPromise.bind(this);
+      Object.freeze(this);
+    }
+  }
+  addLocalFolder(folder) {
+    if (!fs.statSync(folder).isDirectory()) throw new Error("Missing declarations");
+  }
+  async writeZipPromise(file) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    if (${mode === "failed archive"}) throw new Error("Cannot write SDK ZIP");
+    fs.writeFileSync(file, Buffer.from([80, 75, 3, 4, 116]));
+  }
+};
+`,
+      );
       const project =
         mode === "unrelated command"
           ? "tsconfig.json"
@@ -6691,7 +6774,7 @@ module.exports = compile;
 if (require.main === module) {
   const releaseReply = new Promise(resolve => process.once("message", resolve));
   setTimeout(() => process.exit(1), 10000).unref();
-  Promise.all([compile(), releaseReply]).then(
+  Promise.all([require(${JSON.stringify(sdk)})(compile), releaseReply]).then(
     () => process.send({ done: true }, () => process.disconnect()),
     () => process.exit(1)
   );
@@ -6733,23 +6816,90 @@ if (${mode === "SDK worker"}) {
     });
   });
 } else {
-  await require(file)();
+  await require(${JSON.stringify(sdk)})(require(file));
 }
-await new Promise(resolve => setTimeout(resolve, 20));
-fs.mkdirSync("dist", { recursive: true });
-fs.writeFileSync("dist/@mf-types.zip", Buffer.from([80, 75, 3, 4, 116]));
+require(${JSON.stringify(sdk)}).inspectTypes();
+`,
+      );
+      fs.writeFileSync(
+        path.join(folder, "node_modules/typescript/index.js"),
+        `
+const slow = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 12);
+for (const name of ["readConfigFile", "parseJsonConfigFileContent", "createProgram"])
+  Object.defineProperty(exports, name, { get: () => slow });
+`,
+      );
+      fs.appendFileSync(
+        path.join(folder, "node_modules/@module-federation/dts-plugin/index.js"),
+        `
+if (${mode === "frozen SDK builtins"}) {
+  Object.freeze(require("node:fs"));
+  Object.freeze(require("node:fs/promises"));
+  Object.freeze(require("node:module"));
+  Object.defineProperty(require("node:child_process"), "execFileSync", {
+    configurable: false, writable: false
+  });
+}
+if (${mode === "frozen native realpath"}) Object.freeze(require("node:fs").realpathSync);
+require(${JSON.stringify(sdk)});
 `,
       );
       const app = readAppFolder(folder, "development", "catalog");
       assert.ok(app);
       const messages: string[] = [];
       const log = createLogger({
-        enabled: () => true,
+        enabled: (level) => mode !== "debug disabled" || level !== "debug",
         write: (_level, line) => messages.push(line),
       });
       const report = await rebuildAllTypes(f.context([app], { log, useBuildCache: false }));
+      const line = messages.find((message) => message.startsWith("types.rebuild.all.app")) ?? "";
+      const timing = (phase: string) => {
+        const match = new RegExp(`\\bdts${phase}Ms=(\\d+)`).exec(line);
+        assert.ok(match, line);
+        return Number(match[1]);
+      };
+      if (mode === "failed archive") {
+        assert.match(report.failed[0]?.reason ?? "", /Cannot write SDK ZIP/);
+        assert.deepEqual(report.rebuilt, []);
+        assert.ok(timing("BeforeCompiler") >= 20, line);
+        assert.ok(timing("CreateZip") >= 15, line);
+        assert.doesNotMatch(line, /\bdts(?:AfterZip|AfterGenerate|Cleanup|ApiTypesWrite)Ms=/);
+        return;
+      }
       assert.deepEqual(report.failed, []);
       assert.deepEqual(report.rebuilt, [app.name]);
+      assert.ok(fs.existsSync(path.join(folder, "after-generate")));
+      if (mode === "debug disabled") {
+        assert.doesNotMatch(line, /\bdts(?!PluginOther)\w+Ms=/);
+        return;
+      }
+      assert.ok(timing("AfterGenerate") >= 15, line);
+      if (mode === "frozen SDK builtins" || mode === "frozen native realpath") {
+        assert.ok(timing("BeforeCompiler") >= 20, line);
+        assert.ok(timing("AfterZip") >= 30, line);
+        assert.doesNotMatch(line, /\bdtsRealpath(?:BeforeCompiler|AfterZip)Ms=/);
+        if (mode === "frozen SDK builtins")
+          assert.doesNotMatch(
+            line,
+            /\bdts(?:(?:TsConfig|DependencyScan)(?:BeforeCompiler|AfterZip)|RemoteTypesCopy|ApiTypesWrite|Cleanup)Ms=/,
+          );
+        else {
+          timing("TsConfigBeforeCompiler");
+          timing("ApiTypesWrite");
+        }
+        return;
+      }
+      if (mode === "unrelated command") {
+        assert.doesNotMatch(
+          line,
+          /\bdts(?:TsConfigBeforeCompiler|DependencyScanBeforeCompiler|RealpathBeforeCompiler|RemoteTypesCopy)Ms=/,
+        );
+      } else {
+        assert.ok(timing("TsConfigBeforeCompiler") >= 10, line);
+        assert.ok(timing("DependencyScanBeforeCompiler") >= 10, line);
+        timing("RealpathBeforeCompiler");
+        timing("RemoteTypesCopy");
+      }
       const archiveProfile =
         messages.find((message) => message.startsWith("types.archive.verify.profile")) ?? "";
       assert.match(archiveProfile, /app=catalog indexRequested=false zipBytes=\d+/);
@@ -6758,16 +6908,44 @@ fs.writeFileSync("dist/@mf-types.zip", Buffer.from([80, 75, 3, 4, 116]));
       assert.match(archiveProfile, /\bfiles=1\b/);
       assert.match(archiveProfile, /\bcleanupMs=\d+/);
       assert.doesNotMatch(archiveProfile, /\b(?:readFilesMs|indexMs)=/);
-      const line = messages.find((message) => message.startsWith("types.rebuild.all.app")) ?? "";
       assert.match(line, /\bzipPrepareMs=\d+/);
       assert.doesNotMatch(line, /\bzipPublishMs=/);
+      if (mode === "frozen archive") {
+        assert.match(line, /\bcompilerProcessMs=[1-9]\d*/);
+        assert.ok(timing("BeforeCompiler") >= 20, line);
+        assert.doesNotMatch(
+          line,
+          /\bdts(?:Declarations|CreateZip|Cleanup|AfterZip|ApiTypesWrite|TsConfigAfterZip|DependencyScanAfterZip|RealpathAfterZip)Ms=/,
+        );
+        return;
+      }
+      assert.match(line, /\bdtsCleanupMs=\d+/);
+      timing("ApiTypesWrite");
+      assert.ok(timing("TsConfigAfterZip") >= 10, line);
+      assert.ok(timing("DependencyScanAfterZip") >= 10, line);
+      timing("RealpathAfterZip");
+      assert.ok(timing("AfterZip") >= 45, line);
+      if (mode === "SDK worker") {
+        const zipToWorkerReplyMs = timing("ZipToWorkerReply");
+        assert.ok(zipToWorkerReplyMs >= 15, line);
+        assert.ok(timing("AfterZip") + 2 >= zipToWorkerReplyMs + timing("AfterGenerate"), line);
+      } else assert.doesNotMatch(line, /\bdtsZipToWorkerReplyMs=/);
+      const dtsCreateZipMs = Number(/\bdtsCreateZipMs=(\d+)/.exec(line)?.[1]);
+      assert.ok(dtsCreateZipMs >= 15, line);
       if (mode === "unrelated command") {
-        assert.doesNotMatch(line, /\b(compilerProcessMs|dtsPluginOtherMs)=/);
+        assert.doesNotMatch(
+          line,
+          /\b(compilerProcessMs|dtsPluginOtherMs|dtsDeclarationsMs|dtsBeforeCompilerMs)=/,
+        );
       } else {
         const compileMs = Number(/\bcompileMs=(\d+)/.exec(line)?.[1]);
         const compilerProcessMs = Number(/\bcompilerProcessMs=(\d+)/.exec(line)?.[1]);
         const dtsPluginOtherMs = Number(/\bdtsPluginOtherMs=(\d+)/.exec(line)?.[1]);
+        const dtsDeclarationsMs = Number(/\bdtsDeclarationsMs=(\d+)/.exec(line)?.[1]);
         assert.ok(compilerProcessMs >= 25, line);
+        assert.ok(dtsDeclarationsMs >= 15, line);
+        assert.ok(timing("BeforeCompiler") >= 30, line);
+        assert.ok(dtsPluginOtherMs >= dtsDeclarationsMs + dtsCreateZipMs, line);
         if (mode === "SDK worker") {
           const workerCompilerMs = Number(
             fs.readFileSync(path.join(folder, "sdk-compiler-ms"), "utf8"),
