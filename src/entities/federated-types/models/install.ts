@@ -42,6 +42,7 @@ export type InstallTypesResult = {
 export type LocalTypesInstallTimings = {
   zipReadMs?: number;
   installedTreeMs?: number;
+  installedReadMs?: number;
   archiveCheckMs?: number;
   archiveWriteMs?: number;
 };

@@ -4,6 +4,7 @@ import {
   EMPTY_TYPES_FINGERPRINT,
   createLocalTypesInstallBatch,
   readInstalledEvidenceAsync,
+  readInstalledEvidenceForRetryAsync,
   sourceIdentityAsync,
   type LocalTypesInstallTimings,
 } from "../../../entities/federated-types/index.ts";
@@ -45,6 +46,7 @@ import { workspaceTypesPlan } from "./workspace-plan.ts";
 
 const operations = { generateLocalFederatedTypes, runRebuildCommand, installRemoteTypes };
 const CHANGED_CONFIG = "Sources or build configuration changed during type generation";
+const slowInstalledCheckMs = 1000;
 
 function manifestUnavailable(error: unknown): boolean {
   if (!(error instanceof DiagnosticError) || error.details.stage !== "manifest") return false;
@@ -175,7 +177,7 @@ export async function rebuildAllTypes(
   type PreparedDependencies = {
     dependencyHashes: Record<string, string>;
     inputsByLink: Map<(typeof order)[number]["links"][number], [string, string, string]>;
-    installedInputs: Map<string, string>;
+    installedInputs: Map<string, { fingerprint: string; slowCheck?: true }>;
     localArchives: Map<string, { zipHash: string; revision: string | null }>;
   };
 
@@ -351,7 +353,12 @@ export async function rebuildAllTypes(
         const readEvidence = () => readInstalledEvidenceAsync(destination, log, true, signal);
         const preparedInput = retry && inputsByLink.get(dependency);
         const evidence = preparedInput
-          ? await measured(readEvidence, (durationMs) => (phases.prepareMs += durationMs))
+          ? await measured(
+              installedInputs.get(destination)?.slowCheck
+                ? () => readInstalledEvidenceForRetryAsync(destination, log, signal)
+                : readEvidence,
+              (durationMs) => (phases.prepareMs += durationMs),
+            )
           : undefined;
         if (evidence && preparedInput) {
           const { filesFingerprint } = evidence;
@@ -421,7 +428,11 @@ export async function rebuildAllTypes(
           dependencyHashes[name] = installed.zipHash;
           // ZIP timestamps can change without changing the installed compiler inputs.
           inputsByLink.set(dependency, [remote.alias, "", installed.filesFingerprint]);
-          installedInputs.set(destination, installed.filesFingerprint);
+          installedInputs.set(destination, {
+            fingerprint: installed.filesFingerprint,
+            slowCheck:
+              (parallel && (timings.installedReadMs ?? 0) >= slowInstalledCheckMs) || undefined,
+          });
           if (installed.changed) recordInstall();
           if (
             installed.changed ||
@@ -494,7 +505,7 @@ export async function rebuildAllTypes(
           dirty = true;
         }
         inputsByLink.set(dependency, [remote.alias, url.href, fingerprint]);
-        installedInputs.set(destination, fingerprint);
+        installedInputs.set(destination, { fingerprint });
       }
       signal?.throwIfAborted();
       if (!generate) {
@@ -509,9 +520,9 @@ export async function rebuildAllTypes(
       const readSources = () =>
         sourceIdentityAsync(app.folder, app.tsconfig, app.typesFolder, log, signal);
       const verifyInstalledInputs = async (changedMessage: string) => {
-        for (const [destination, installedFingerprint] of installedInputs) {
+        for (const [destination, { fingerprint }] of installedInputs) {
           const evidence = await readInstalledEvidenceAsync(destination, log, true, signal);
-          if (evidence.filesFingerprint !== installedFingerprint) throw new Error(changedMessage);
+          if (evidence.filesFingerprint !== fingerprint) throw new Error(changedMessage);
         }
       };
       const { sources, inputs } = await measured(

@@ -7,6 +7,7 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import workerThreads, { type WorkerOptions } from "node:worker_threads";
 import {
   createConfirmationStore,
   createLocalTypesInstallBatch,
@@ -14,8 +15,10 @@ import {
   installTypesArchive,
   sourceIdentity,
   treeFingerprint,
+  type LocalTypesInstallTimings,
 } from "../src/entities/federated-types/index.ts";
 import { indexComparisonArchive } from "../src/entities/federated-types/lib/comparison-archive.ts";
+import { disposeEvidenceWorker } from "../src/entities/federated-types/lib/evidence-worker-client.mts";
 import {
   createProbeBook,
   discoverSource,
@@ -2580,7 +2583,7 @@ test("an exclusive retry restores only the missing dependency types", async (t) 
 });
 
 test("an exclusive retry validates installed types and the producer ZIP", async (t) => {
-  for (const [label, change, error, cancelRead] of [
+  for (const [label, change, error, cancelRead, longWorkerWait = true] of [
     [
       "changed installed types",
       ({ installed }: { installed: string }) =>
@@ -2597,6 +2600,7 @@ test("an exclusive retry validates installed types and the producer ZIP", async 
       ({ zipPath }: { zipPath: string }) => fs.utimesSync(zipPath, 0, 0),
       undefined,
     ],
+    ["unchanged types with a fast initial check", () => {}, undefined, undefined, false],
     [
       "cancelled retry ZIP read",
       ({ zipPath }: { zipPath: string }) => fs.utimesSync(zipPath, 0, 0),
@@ -2612,6 +2616,15 @@ test("an exclusive retry validates installed types and the producer ZIP", async 
       const zipPath = path.join(producer.folder, "dist/@mf-types.zip");
       const attempts: boolean[] = [];
       const controller = new AbortController();
+      const messages: string[] = [];
+      fs.mkdirSync(path.dirname(installed), { recursive: true });
+      fs.writeFileSync(installed, producer.name);
+      let now = 0;
+      t.mock.method(performance, "now", () => (now += longWorkerWait ? 1_100 : 1));
+      const log = createLogger({
+        enabled: () => true,
+        write: (_level, line) => messages.push(line),
+      });
       if (cancelRead) {
         const open = fs.promises.open;
         const openArchive = t.mock.method(
@@ -2641,6 +2654,7 @@ test("an exclusive retry validates installed types and the producer ZIP", async 
         f.context([producer, consumer], {
           buildConcurrency: 2,
           signal: controller.signal,
+          log,
           status(updates) {
             if (
               attempts.length &&
@@ -2672,8 +2686,189 @@ test("an exclusive retry validates installed types and the producer ZIP", async 
         retrySucceeded ? [producer.name, consumer.name] : [producer.name],
       );
       assert.deepEqual(result.failed, error ? [{ app: consumer.name, reason: error }] : []);
+      const pathSuffix = path.join(consumer.name, consumer.typesFolder, producer.name);
+      const retryEvents = messages.filter((line) => line.includes(pathSuffix));
+      if (retrySucceeded) {
+        assert.ok(!retryEvents.some((line) => line.includes("fingerprint.types.retry")));
+        assert.equal(
+          retryEvents.filter((line) => /fingerprint\.types\.miss .*fresh=true .*reads=1/.test(line))
+            .length,
+          3,
+        );
+        if (longWorkerWait) {
+          const profile = messages.find((line) =>
+            line.includes("types.rebuild.local-dependency.profile"),
+          );
+          assert.ok(profile);
+          const elapsed = Number(/installedTreeMs=(\d+)/.exec(profile)?.[1]);
+          const reads = Number(/installedReadMs=(\d+)/.exec(profile)?.[1]);
+          assert.ok(elapsed >= 1000 && reads < 1000, profile);
+        }
+      }
     });
   }
+});
+
+function preloadEvidenceWorker(t: TestContext, source: string): void {
+  const preload = `data:text/javascript,${encodeURIComponent(source)}`;
+  disposeEvidenceWorker();
+  const OriginalWorker = workerThreads.Worker;
+  const worker = t.mock.method(
+    workerThreads,
+    "Worker",
+    class extends OriginalWorker {
+      constructor(filename: string | URL, options?: WorkerOptions) {
+        super(
+          filename,
+          String(filename).endsWith("/evidence-worker.ts")
+            ? {
+                ...options,
+                execArgv: ["--experimental-strip-types", "--import", preload],
+              }
+            : options,
+        );
+      }
+    },
+  );
+  syncBuiltinESMExports();
+  t.after(() => {
+    disposeEvidenceWorker();
+    worker.mock.restore();
+    syncBuiltinESMExports();
+  });
+}
+
+test("both installed reads count toward the adaptive exclusive retry", async (t) => {
+  const f = fixture(t);
+  const producer = f.app("producer", 4501);
+  const dependency = remote(producer);
+  const secondAlias = remote(producer, "secondAlias");
+  const consumer = f.app("consumer", 4502, {
+    consumeTypes: true,
+    remotes: [dependency, secondAlias],
+  });
+  const destination = path.dirname(typeFile(consumer, producer.name));
+  const entries = Array.from({ length: 32 }, (_, i) => ({
+    file: `slow-type-${i}.d.ts`,
+    text: `export type Entry = ${i};`,
+  }));
+  const zipPath = path.join(producer.folder, "dist/@mf-types.zip");
+  const bytes = zipFixture(entries);
+  fs.mkdirSync(path.dirname(zipPath), { recursive: true });
+  fs.writeFileSync(zipPath, bytes);
+  const zipHash = createHash("sha256").update(bytes).digest("hex");
+  fs.writeFileSync(
+    path.join(path.dirname(producer.folder), "node_modules/adm-zip/index.js"),
+    `
+const fs = require("node:fs");
+const path = require("node:path");
+const entries = ${JSON.stringify(entries)};
+module.exports = class {
+  getEntries() { return entries.map(({ file }) => ({ entryName: file, isDirectory: false })); }
+  extractAllTo(dir) {
+    for (const { file, text } of entries) fs.writeFileSync(path.join(dir, file), text);
+  }
+};
+`,
+  );
+  for (const remote of consumer.remotes) {
+    const installed = path.dirname(typeFile(consumer, remote.alias));
+    fs.mkdirSync(installed, { recursive: true });
+    for (const { file, text } of entries) fs.writeFileSync(path.join(installed, file), text);
+    f.confirmations.saveInstall(
+      remoteLink(consumer.name, remote),
+      remote === dependency ? "stale-fingerprint" : treeFingerprint(installed, noLog, true),
+      zipHash,
+      false,
+    );
+  }
+
+  // The first pass is slow. The warmed second pass must still retain the first pass's timing.
+  preloadEvidenceWorker(
+    t,
+    `
+import fs from "node:fs";
+let targetReads = 0;
+let elapsed = 0;
+Object.defineProperty(performance, "now", { value: () => elapsed });
+const target = ${JSON.stringify(fs.realpathSync.native(destination) + path.sep)};
+const read = fs.readFileSync;
+fs.readFileSync = (file, ...args) => {
+  const bytes = read(file, ...args);
+  if (typeof file === "number") elapsed += 40;
+  else if (typeof file === "string" && file.startsWith(target))
+    elapsed += ++targetReads <= ${entries.length} ? 40 : 10;
+  return bytes;
+};
+`,
+  );
+
+  const messages: string[] = [];
+  const log = createLogger({ enabled: () => true, write: (_level, line) => messages.push(line) });
+  const attempts: boolean[] = [];
+  const generate = mockGeneration((folder) =>
+    writeZip(path.join(folder, "dist/@mf-types.zip"), "consumer"),
+  );
+  const result = await rebuildAllTypes(
+    f.context([producer, consumer], { buildConcurrency: 2, log }),
+    {
+      ...unused,
+      async generateLocalFederatedTypes(input) {
+        if (input.name === producer.name)
+          return {
+            zipPath,
+            zipHash,
+            current: true,
+            cacheReason: "cache-hit",
+            inputsFingerprint: input.workspaceFingerprint,
+          };
+        const parallel = input.parallel === true;
+        attempts.push(parallel);
+        if (parallel)
+          throw new DiagnosticError("needs exclusive output", {
+            stage: "generation",
+            reason: "parallel-output",
+          });
+        messages.push("exclusive generation started");
+        return generate(input);
+      },
+    },
+  );
+
+  assert.deepEqual(result.failed, []);
+  assert.deepEqual(result.rebuilt, [consumer.name]);
+  assert.deepEqual(result.current, [producer.name]);
+  assert.deepEqual(result.installed, []);
+  assert.deepEqual(attempts, [true, false]);
+  const profileIndex = messages.findIndex(
+    (line) =>
+      line.includes("types.rebuild.local-dependency.profile") &&
+      line.includes(`alias=${dependency.alias} `),
+  );
+  assert.ok(profileIndex >= 0);
+  const destinationSuffix = path.join(consumer.name, consumer.typesFolder, dependency.alias);
+  const isDestinationEvent = (line: string) => line.includes(destinationSuffix + " ");
+  const preparationReads = messages
+    .slice(0, profileIndex)
+    .filter(isDestinationEvent)
+    .filter((line) => /fingerprint\.types\.miss .*reads=32/.test(line))
+    .map((line) => Number(/readMs=(\d+)/.exec(line)?.[1]));
+  assert.deepEqual(preparationReads, [1280, 320]);
+  assert.match(messages[profileIndex], /installedReadMs=1600(?: |$)/);
+  const generation = messages.indexOf("exclusive generation started");
+  assert.ok(generation >= 0);
+  assert.ok(
+    messages
+      .slice(0, generation)
+      .filter(isDestinationEvent)
+      .some((line) => /fingerprint\.types\.retry .*reads=32 readConcurrency=4/.test(line)),
+  );
+  assert.ok(
+    messages
+      .slice(generation + 1)
+      .filter(isDestinationEvent)
+      .some((line) => /fingerprint\.types\.miss .*fresh=true .*reads=32/.test(line)),
+  );
 });
 
 test("an exclusive retry ties the producer ZIP revision to the opened archive", async (t) => {
@@ -3057,13 +3252,15 @@ test("changing ZIP metadata keeps a dependent's cache and updates its archive co
   assert.deepEqual(again.current, ["shared", "consumer"]);
   assert.deepEqual(again.installed, []);
   assert.equal(f.confirmations.generation("consumer")?.builtDependencyHashes.shared, after);
-  assert.ok(
-    messages.some((line) =>
-      /types\.rebuild\.local-dependency\.profile .*app=consumer .*zipChanged=true changed=false failed=false durationMs=\d+ zipReadMs=\d+ installedTreeMs=\d+ archiveCheckMs=\d+$/.test(
-        line,
-      ),
-    ),
+  const cachedInstall = messages.find(
+    (line) =>
+      line.startsWith("types.rebuild.local-dependency.profile") &&
+      line.includes("app=consumer ") &&
+      line.includes("zipChanged=true changed=false failed=false"),
   );
+  assert.ok(cachedInstall);
+  for (const phase of ["zipReadMs", "installedTreeMs", "installedReadMs", "archiveCheckMs"])
+    assert.match(cachedInstall, new RegExp("\\b" + phase + "=\\d+"));
   assert.equal(f.confirmations.generation("consumer")?.builtAt, consumerBuiltAt);
 });
 
@@ -3190,12 +3387,97 @@ test("the first local ZIP install extracts beside its destination", async (t) =>
 });
 
 test("a read-only destination can confirm a matching local ZIP", async (t) => {
+  for (const code of ["EACCES", "EROFS"]) {
+    await t.test(code, async (t) => {
+      const f = fixture(t);
+      const app = f.app("consumer", 4502);
+      const installed = typeFile(app, "library");
+      const destination = path.dirname(installed);
+      fs.mkdirSync(destination, { recursive: true });
+      fs.writeFileSync(installed, "keep");
+      preloadEvidenceWorker(
+        t,
+        `
+import fs from "node:fs";
+let elapsed = 0;
+const target = ${JSON.stringify(fs.realpathSync.native(installed))};
+Object.defineProperty(performance, "now", { value: () => elapsed });
+const read = fs.readFileSync;
+fs.readFileSync = (file, ...args) => {
+  const bytes = read(file, ...args);
+  if (file === target) elapsed += elapsed === 0 ? 100 : 1200;
+  return bytes;
+};
+`,
+      );
+      const denied = Object.assign(new Error("types parent is read-only"), { code });
+      const mkdtempSync = fs.mkdtempSync;
+      t.mock.method(fs, "mkdtempSync", (prefix: string) => {
+        if (path.basename(prefix) === ".install-") throw denied;
+        return mkdtempSync(prefix);
+      });
+      const zipPath = path.join(app.folder, "fixture.zip");
+      const messages: string[] = [];
+      const log = createLogger({
+        enabled: () => true,
+        write: (_level, line) => messages.push(line),
+      });
+      const install = (text: string, timings: LocalTypesInstallTimings) => {
+        const bytes = zipFixture([{ file: "index.d.ts", text }]);
+        fs.writeFileSync(zipPath, bytes);
+        return installLocalTypesArchive({
+          appDir: app.folder,
+          destination,
+          zipPath,
+          expectedZipHash: createHash("sha256").update(bytes).digest("hex"),
+          captureZipRevision: true,
+          log,
+          timings,
+        });
+      };
+      const timings: LocalTypesInstallTimings = {};
+      const matched = await install("keep", timings);
+      assert.equal(matched.changed, false);
+      assert.equal(matched.filesFingerprint, treeFingerprint(destination));
+      const readTimes = messages
+        .filter((line) => /fingerprint\.types\.miss .*reads=1/.test(line))
+        .map((line) => Number(/readMs=(\d+)/.exec(line)?.[1]));
+      assert.deepEqual(readTimes, [100, 1200]);
+      assert.equal(timings.installedReadMs, 1300);
+      await assert.rejects(install("different", {}), (error) => error === denied);
+      assert.equal(fs.readFileSync(installed, "utf8"), "keep");
+    });
+  }
+});
+
+test("a failed read-only ZIP comparison counts completed and failed file reads", async (t) => {
   const f = fixture(t);
   const app = f.app("consumer", 4502);
   const installed = typeFile(app, "library");
   const destination = path.dirname(installed);
   fs.mkdirSync(destination, { recursive: true });
   fs.writeFileSync(installed, "keep");
+  fs.writeFileSync(path.join(destination, "extra.d.ts"), "extra");
+  preloadEvidenceWorker(
+    t,
+    `
+import fs from "node:fs";
+import path from "node:path";
+let elapsed = 0;
+let reads = 0;
+const destination = ${JSON.stringify(fs.realpathSync.native(destination))};
+Object.defineProperty(performance, "now", { value: () => elapsed });
+const read = fs.readFileSync;
+fs.readFileSync = (file, ...args) => {
+  if (typeof file === "string" && path.dirname(file) === destination) {
+    reads += 1;
+    elapsed += reads <= 2 ? 100 : 600;
+    if (reads === 4) throw Object.assign(new Error("installed file read failed"), { code: "EIO" });
+  }
+  return read(file, ...args);
+};
+`,
+  );
   const denied = Object.assign(new Error("types parent is read-only"), { code: "EROFS" });
   const mkdtempSync = fs.mkdtempSync;
   t.mock.method(fs, "mkdtempSync", (prefix: string) => {
@@ -3203,21 +3485,24 @@ test("a read-only destination can confirm a matching local ZIP", async (t) => {
     return mkdtempSync(prefix);
   });
   const zipPath = path.join(app.folder, "fixture.zip");
-  const install = (text: string) => {
-    const bytes = zipFixture([{ file: "index.d.ts", text }]);
-    fs.writeFileSync(zipPath, bytes);
-    return installLocalTypesArchive({
-      appDir: app.folder,
-      destination,
+  const bytes = zipFixture([
+    { file: "index.d.ts", text: "keep" },
+    { file: "extra.d.ts", text: "extra" },
+  ]);
+  fs.writeFileSync(zipPath, bytes);
+  const timings: LocalTypesInstallTimings = {};
+  await assert.rejects(
+    installLocalTypesArchive({
       zipPath,
       expectedZipHash: createHash("sha256").update(bytes).digest("hex"),
-    });
-  };
-  const matched = await install("keep");
-  assert.equal(matched.changed, false);
-  assert.equal(matched.filesFingerprint, treeFingerprint(destination));
-  await assert.rejects(install("different"), (error) => error === denied);
-  assert.equal(fs.readFileSync(installed, "utf8"), "keep");
+      appDir: app.folder,
+      destination,
+      captureZipRevision: true,
+      timings,
+    }),
+    (error) => error === denied,
+  );
+  assert.equal(timings.installedReadMs, 1400);
 });
 
 test("read-only consumers reuse the same local ZIP index for filesystem aliases", async (t) => {

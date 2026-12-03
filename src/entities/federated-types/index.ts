@@ -24,6 +24,7 @@ export { treeFingerprint } from "./lib/tree-fingerprint.ts";
 export {
   disposeEvidenceWorker,
   readInstalledEvidenceAsync,
+  readInstalledEvidenceForRetryAsync,
   sourceContainsAsync,
   sourceIdentityForFileAsync,
   sourceIdentityAsync,

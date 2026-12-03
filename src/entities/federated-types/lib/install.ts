@@ -211,17 +211,24 @@ export async function installLocalTypesArchive(
     const producerIndex = archiveChecks?.producerIndex;
     const getIndex = (checkOnDemand: boolean) =>
       measure("archiveCheckMs", () => producerIndex?.(bytes, checkOnDemand, input.log));
+    const recordInstalledRead = (durationMs: number | undefined) => {
+      if (timings && durationMs !== undefined)
+        timings.installedReadMs = (timings.installedReadMs ?? 0) + durationMs;
+    };
     const readInstalled = (index?: ComparisonArchive) =>
-      measure("installedTreeMs", () =>
-        readInstalledEvidenceAsync(
+      measure("installedTreeMs", async () => {
+        const evidence = await readInstalledEvidenceAsync(
           target.path,
           input.log,
           true,
           input.signal,
           index,
           index && { confirmedFingerprint: input.confirmedFilesFingerprint },
-        ),
-      );
+          input.captureZipRevision || undefined,
+        );
+        recordInstalledRead(evidence.fileReadMs);
+        return evidence;
+      });
     let index = producerIndex
       ? await getIndex(
           !input.confirmedFilesFingerprint &&
@@ -276,6 +283,7 @@ export async function installLocalTypesArchive(
             { destination: target.path, signal: input.signal },
             { zipHash, archive },
             input.log,
+            input.captureZipRevision && timings ? recordInstalledRead : undefined,
           );
       }).catch(() => undefined);
       input.signal?.throwIfAborted();
@@ -484,6 +492,7 @@ async function compareArchive(
   input: Pick<InstallTypesInput, "destination" | "signal">,
   loaded: { zipHash: string; archive: ComparisonArchive },
   log: LogContext = noLog,
+  recordInstalledRead?: (durationMs: number | undefined) => void,
 ): Promise<ArchiveComparison> {
   const destination = path.resolve(input.destination);
   if (!fs.existsSync(destination) || !fs.statSync(destination).isDirectory()) {
@@ -498,7 +507,10 @@ async function compareArchive(
     true,
     input.signal,
     loaded.archive,
+    undefined,
+    recordInstalledRead && true,
   );
+  recordInstalledRead?.(installed.fileReadMs);
   const fingerprint = installed.filesFingerprint;
   if (fingerprint === filesFingerprint([]))
     throw new DiagnosticError("unzip: types directory is empty", {

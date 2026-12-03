@@ -14,7 +14,7 @@ import {
   matchesArchiveFiles,
 } from "./lib/comparison-archive.ts";
 import { resolveTypesPath, typesPathEscape, verifyOwnedTypesDirectory } from "./lib/destination.ts";
-import { readInstalledEvidence } from "./lib/observe.ts";
+import { readInstalledEvidence, readInstalledEvidenceForRetry } from "./lib/observe.ts";
 import { sourceContains, sourceIdentity } from "./lib/sources.ts";
 import type { EvidenceReply, EvidenceRequest } from "./models/evidence-worker-client.ts";
 
@@ -41,25 +41,34 @@ parentPort!.on("message", async (task: EvidenceRequest) => {
         reply.value = sourceContains(task.folder, task.tsconfig, task.typesFolder, task.file);
         break;
       case "installed": {
-        const { archive, destination, fresh, local } = task;
+        const { archive, destination, fresh, local, measureReads } = task;
         if (!archive || destination === null) {
-          reply.value = readInstalledEvidence(destination, log, fresh);
+          reply.value = readInstalledEvidence(destination, log, fresh, undefined, measureReads);
           break;
         }
         let matches = false;
         let matchesReadOnly: boolean | undefined;
-        const evidence = readInstalledEvidence(destination, log, fresh, (files, fingerprint) => {
-          if (!local) {
-            matches = matchesArchiveFiles(destination, files, archive);
-          } else if (fingerprint !== local.confirmedFingerprint) {
-            const compared = compareArchiveFiles(destination, files, archive, true);
-            matches = compared?.exact === true;
-            matchesReadOnly = compared !== undefined;
-          }
-        });
+        const evidence = readInstalledEvidence(
+          destination,
+          log,
+          fresh,
+          (files, fingerprint) => {
+            if (!local) {
+              matches = matchesArchiveFiles(destination, files, archive);
+            } else if (fingerprint !== local.confirmedFingerprint) {
+              const compared = compareArchiveFiles(destination, files, archive, true);
+              matches = compared?.exact === true;
+              matchesReadOnly = compared !== undefined;
+            }
+          },
+          measureReads,
+        );
         reply.value = { ...evidence, matches, ...(local && { matchesReadOnly }) };
         break;
       }
+      case "installed-retry":
+        reply.value = await readInstalledEvidenceForRetry(task.destination, log);
+        break;
       case "archive": {
         const { bytes, appDir, staging } = task;
         if (!staging) {

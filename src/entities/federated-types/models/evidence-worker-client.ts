@@ -26,7 +26,9 @@ export type EvidenceTask =
       fresh?: boolean;
       archive?: ComparisonArchive;
       local?: { confirmedFingerprint?: string };
+      measureReads?: true;
     }
+  | { kind: "installed-retry"; destination: string }
   | {
       kind: "archive";
       bytes: Uint8Array;

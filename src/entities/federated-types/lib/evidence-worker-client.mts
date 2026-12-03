@@ -170,8 +170,21 @@ export function readInstalledEvidenceAsync(
   signal?: AbortSignal,
   archive?: ComparisonArchive,
   local?: { confirmedFingerprint?: string },
+  measureReads?: true,
 ): Promise<InstalledEvidence & { matches?: boolean; matchesReadOnly?: boolean }> {
-  return runEvidenceTask({ kind: "installed", destination, fresh, archive, local }, log, signal);
+  return runEvidenceTask(
+    { kind: "installed", destination, fresh, archive, local, measureReads },
+    log,
+    signal,
+  );
+}
+
+export function readInstalledEvidenceForRetryAsync(
+  destination: string,
+  log: LogContext,
+  signal?: AbortSignal,
+): Promise<InstalledEvidence> {
+  return runEvidenceTask({ kind: "installed-retry", destination }, log, signal);
 }
 
 export function verifyGeneratedArchiveAsync(

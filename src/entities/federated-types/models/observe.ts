@@ -8,6 +8,7 @@ export type ProducerEvidence = {
 export type InstalledEvidence = {
   folderExists: boolean;
   filesFingerprint: string | null;
+  fileReadMs?: number;
 };
 
 export type LinkTypeObservation = {

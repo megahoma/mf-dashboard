@@ -11,32 +11,63 @@ import type {
 } from "../models/observe.ts";
 import { typesState } from "../models/state.ts";
 import { installedFreshness, sourceFreshness } from "./freshness.ts";
-import { treeFingerprint } from "./tree-fingerprint.ts";
+import { retryTreeFingerprint, treeFingerprint } from "./tree-fingerprint.ts";
 
 export function readInstalledEvidence(
   destination: string | null,
   log: LogContext = noLog,
   fresh = false,
   inspect?: Parameters<typeof treeFingerprint>[3],
+  measureReads?: true,
 ): InstalledEvidence {
-  let folderExists: boolean;
+  if (destination === null || !installedDirectoryExists(destination))
+    return { folderExists: false, filesFingerprint: null };
+  let fileReadMs: number | undefined;
+  let evidence: InstalledEvidence;
   try {
-    folderExists = destination != null && fs.statSync(destination).isDirectory();
+    const filesFingerprint = treeFingerprint(
+      destination,
+      log,
+      fresh,
+      inspect,
+      measureReads ? (durationMs) => (fileReadMs = Math.round(durationMs)) : undefined,
+    );
+    evidence = { folderExists: true, filesFingerprint };
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT")
-      return { folderExists: false, filesFingerprint: null };
+    evidence = installedReadFailed(destination, log, error);
+  }
+  return fileReadMs === undefined ? evidence : { ...evidence, fileReadMs };
+}
+
+export async function readInstalledEvidenceForRetry(
+  destination: string,
+  log: LogContext,
+): Promise<InstalledEvidence> {
+  if (!installedDirectoryExists(destination))
+    return { folderExists: false, filesFingerprint: null };
+  try {
+    return { folderExists: true, filesFingerprint: await retryTreeFingerprint(destination, log) };
+  } catch (error) {
+    return installedReadFailed(destination, log, error);
+  }
+}
+
+function installedDirectoryExists(destination: string): boolean {
+  try {
+    return fs.statSync(destination).isDirectory();
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
     throw error;
   }
-  if (!folderExists || destination == null) return { folderExists: false, filesFingerprint: null };
-  try {
-    return {
-      folderExists: true,
-      filesFingerprint: treeFingerprint(destination, log, fresh, inspect),
-    };
-  } catch (error) {
-    log.event("debug", "types.installed.read-failed", { path: destination, ...safeError(error) });
-    return { folderExists: true, filesFingerprint: "" };
-  }
+}
+
+function installedReadFailed(
+  destination: string,
+  log: LogContext,
+  error: unknown,
+): InstalledEvidence {
+  log.event("debug", "types.installed.read-failed", { path: destination, ...safeError(error) });
+  return { folderExists: true, filesFingerprint: "" };
 }
 
 export function describeLink(
