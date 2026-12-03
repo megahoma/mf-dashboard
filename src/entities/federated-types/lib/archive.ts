@@ -55,9 +55,14 @@ export async function verifyArchiveBytes<T>(
     track?.("tempDirMs");
     const staging = await mkdtemp(path.join(tmpdir(), "mf-install-check-"));
     try {
-      const files = readExtractedArchive(archive, staging, track);
+      const fileCount = extractCheckedTree(archive, staging, track);
+      if (!inspect) {
+        if (profile) profile.files = fileCount;
+        return undefined;
+      }
+      track?.("readFilesMs");
+      const files = readTree(staging);
       if (profile) profile.files = files.length;
-      if (!inspect) return undefined;
       track?.("indexMs");
       return await inspect(staging, files);
     } finally {
@@ -73,20 +78,19 @@ export async function verifyArchiveBytes<T>(
 }
 
 export function extractArchive(archive: ZipArchive, staging: string): string {
-  return filesFingerprint(readExtractedArchive(archive, staging));
+  extractCheckedTree(archive, staging);
+  return filesFingerprint(readTree(staging));
 }
 
-function readExtractedArchive(
+function extractCheckedTree(
   archive: ZipArchive,
   staging: string,
   track?: (phase: ArchiveVerifyPhase) => void,
-) {
+): number {
   track?.("extractMs");
   archive.extractTo(staging);
   track?.("treeCheckMs");
-  assertTreeInside(staging);
-  track?.("readFilesMs");
-  return readTree(staging);
+  return assertTreeInside(staging);
 }
 
 function openArchive(buffer: Buffer, appDir: string): ZipArchive {

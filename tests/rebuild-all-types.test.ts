@@ -17,6 +17,7 @@ import {
   treeFingerprint,
   type LocalTypesInstallTimings,
 } from "../src/entities/federated-types/index.ts";
+import { verifyArchiveBytes } from "../src/entities/federated-types/lib/archive.ts";
 import { indexComparisonArchive } from "../src/entities/federated-types/lib/comparison-archive.ts";
 import { disposeEvidenceWorker } from "../src/entities/federated-types/lib/evidence-worker-client.mts";
 import {
@@ -2171,6 +2172,33 @@ if (process.argv.includes("--showConfig")) {
   fs.rmdirSync(tempConfigDir);
   fs.symlinkSync(shared, tempConfigDir, process.platform === "win32" ? "junction" : "dir");
   await assert.rejects(generateLocalFederatedTypes(input), needsExclusive);
+});
+
+test("ZIP verification reads extracted file contents only when requested", async (t) => {
+  const { folder } = fixture(t).app("producer", 4501);
+  const text = "export type Value = string;";
+  const bytes = Buffer.concat([Buffer.from([80, 75, 3, 4]), Buffer.from(text)]);
+  const readFileSync = fs.readFileSync;
+  const extractedReads: string[] = [];
+  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof readFileSync>) => {
+    const [file] = args;
+    if (
+      typeof file === "string" &&
+      path.basename(file) === "index.d.ts" &&
+      path.basename(path.dirname(file)).startsWith("mf-install-check-")
+    )
+      extractedReads.push(file);
+    return Reflect.apply(readFileSync, fs, args);
+  });
+
+  assert.equal(await verifyArchiveBytes(bytes, folder), undefined);
+  assert.deepEqual(extractedReads, []);
+  const contents = await verifyArchiveBytes(bytes, folder, async (_folder, files) =>
+    files.map(({ name, bytes }) => [name, Buffer.from(bytes).toString("utf8")]),
+  );
+  assert.deepEqual(contents, [["index.d.ts", text]]);
+  assert.equal(extractedReads.length, 1);
+  assert.equal(fs.existsSync(path.dirname(extractedReads[0])), false);
 });
 
 test("a verified producer ZIP is compared without indexing it again for consumers", async (t) => {
@@ -6727,10 +6755,9 @@ fs.writeFileSync("dist/@mf-types.zip", Buffer.from([80, 75, 3, 4, 116]));
       assert.match(archiveProfile, /app=catalog indexRequested=false zipBytes=\d+/);
       assert.match(archiveProfile, /openMs=\d+ tempDirMs=\d+ extractMs=\d+/);
       assert.match(archiveProfile, /\btreeCheckMs=\d+/);
-      assert.match(archiveProfile, /\breadFilesMs=\d+/);
       assert.match(archiveProfile, /\bfiles=1\b/);
       assert.match(archiveProfile, /\bcleanupMs=\d+/);
-      assert.doesNotMatch(archiveProfile, /\bindexMs=/);
+      assert.doesNotMatch(archiveProfile, /\b(?:readFilesMs|indexMs)=/);
       const line = messages.find((message) => message.startsWith("types.rebuild.all.app")) ?? "";
       assert.match(line, /\bzipPrepareMs=\d+/);
       assert.doesNotMatch(line, /\bzipPublishMs=/);
