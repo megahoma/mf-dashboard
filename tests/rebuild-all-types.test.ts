@@ -4940,10 +4940,18 @@ test("bulk rebuild verifies installed dependencies again after type publication"
   const base = f.app("base", 4501);
   const catalog = f.app("catalog", 4502, { consumeTypes: true, remotes: [remote(base)] });
   const shop = f.app("shop", 4503, { consumeTypes: true, remotes: [remote(catalog)] });
+  const declaration = typeFile(catalog, base.name);
+  fs.mkdirSync(path.dirname(declaration), { recursive: true });
+  fs.writeFileSync(declaration, base.name);
+  const messages: string[] = [];
+  const log = createLogger({
+    enabled: () => true,
+    write: (_level, message) => messages.push(message),
+  }).operation("rebuild-all");
   const generate = mockGeneration((appDir) =>
     writeZip(path.join(appDir, "dist/@mf-types.zip"), path.basename(appDir)),
   );
-  const report = await rebuildAllTypes(f.context([shop, catalog, base]), {
+  const report = await rebuildAllTypes(f.context([shop, catalog, base], { log }), {
     ...unused,
     async generateLocalFederatedTypes(input, _timeout, _onFailure, _signal, beforePublish) {
       const archive = await generate(input);
@@ -4961,6 +4969,13 @@ test("bulk rebuild verifies installed dependencies again after type publication"
   assert.match(report.failed[0]?.reason ?? "", /Installed dependency types changed/);
   assert.equal(f.confirmations.generation(catalog.name), null);
   assert.equal(report.skipped[0]?.app, shop.name);
+  const profiles = messages.filter((line) => line.startsWith("fingerprint.types.miss "));
+  assert.equal(profiles.length, 3);
+  for (const [index, phase] of ["prepare", "before-publish", "after-generation"].entries()) {
+    assert.match(profiles[index], /operation=1 source=rebuild-all /);
+    assert.match(profiles[index], /scanMs=\d+ readMs=\d+ hashMs=\d+ /);
+    assert.match(profiles[index], new RegExp(`app=catalog alias=base phase=${phase}$`));
+  }
 });
 
 test("a missing manifest URL uses the ZIP of the named workspace dependency", async (t) => {

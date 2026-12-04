@@ -168,7 +168,7 @@ test("installed worker evidence detects preserved-mtime external edits and refus
   assert.equal((await readInstalledEvidenceAsync(path.dirname(file))).filesFingerprint, "");
 });
 
-test("installed evidence worker times file reads only with debug enabled", async (t) => {
+test("installed evidence worker times traversal, reads and hashing with debug enabled", async (t) => {
   const f = fixture(t);
   const file = f.write("types/index.d.ts", "type Value = 1;");
   const measurements: unknown[] = [];
@@ -178,18 +178,17 @@ test("installed evidence worker times file reads only with debug enabled", async
     event(_level, event, reported) {
       if (event !== "fingerprint.types.miss") return;
       const fields = typeof reported === "function" ? reported() : reported;
-      measurements.push(fields?.scanMs, fields?.readMs);
+      measurements.push(fields?.scanMs, fields?.readMs, fields?.hashMs);
     },
     operation: () => log,
   };
   const first = await readInstalledEvidenceAsync(path.dirname(file), log, true);
-  assert.deepEqual(measurements, [undefined, undefined]);
+  assert.deepEqual(measurements, [undefined, undefined, undefined]);
 
   debug = true;
   assert.deepEqual(await readInstalledEvidenceAsync(path.dirname(file), log, true), first);
-  assert.equal(measurements.length, 4);
-  assert.equal(typeof measurements[2], "number");
-  assert.equal(typeof measurements[3], "number");
+  assert.equal(measurements.length, 6);
+  for (const measurement of measurements.slice(3)) assert.equal(typeof measurement, "number");
 });
 
 test("one batch decodes each URL/hash once and compares every destination independently", async (t) => {

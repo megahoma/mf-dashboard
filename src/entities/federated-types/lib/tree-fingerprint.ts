@@ -164,7 +164,8 @@ export function treeFingerprint(
   measureReads?: (durationMs: number) => void,
 ): string {
   const root = path.resolve(dir);
-  const timed = measureReads !== undefined || log.enabled?.("debug") !== false;
+  const debug = log.enabled?.("debug") !== false;
+  const timed = measureReads !== undefined || debug;
   const started = timed ? performance.now() : 0;
   const hit = fresh || inspect ? undefined : cache.get(root);
   const rows: string[] = [];
@@ -178,6 +179,7 @@ export function treeFingerprint(
         reads: 0,
         scanMs: timed ? Math.round(performance.now() - started) : undefined,
         readMs: 0,
+        hashMs: debug ? 0 : undefined,
       });
       return hit.fingerprint;
     }
@@ -205,16 +207,19 @@ export function treeFingerprint(
     measureReads?.(readMs);
   }
   const stamp = rows.sort().join("\n");
-  const scanMs = timed ? Math.round(performance.now() - started - readMs) : undefined;
+  const hashStarted = timed ? performance.now() : undefined;
   const fingerprint = filesFingerprint(files);
+  const hashMs =
+    debug && hashStarted !== undefined ? Math.round(performance.now() - hashStarted) : undefined;
   inspect?.(files, fingerprint);
   log.event("debug", "fingerprint.types.miss", {
     path: root,
     fresh,
     scans: hit ? 2 : 1,
     reads: files.length,
-    scanMs,
+    scanMs: hashStarted === undefined ? undefined : Math.round(hashStarted - started - readMs),
     readMs: timed ? Math.round(readMs) : undefined,
+    hashMs,
   });
   cache.set(root, { stamp, fingerprint });
   return fingerprint;

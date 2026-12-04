@@ -18,9 +18,10 @@ import {
 import { noLog } from "../../../shared/config/logging.ts";
 import { errorMessage } from "../../../shared/lib/errors.ts";
 import { sha256 } from "../../../shared/lib/fingerprint.ts";
-import { safeError } from "../../../shared/lib/logging.ts";
+import { resolveLogFields, safeError } from "../../../shared/lib/logging.ts";
 import { readZipSnapshot } from "../../../shared/lib/zip.ts";
 import { DiagnosticError } from "../../../shared/models/diagnostic-error.ts";
+import type { LogContext } from "../../../shared/models/logging.ts";
 import { LocatedError } from "../../../shared/models/source-problem.ts";
 import { dependencyTypesTarget, installRemoteTypes } from "../../refetch-types/index.ts";
 import {
@@ -182,7 +183,7 @@ export async function rebuildAllTypes(
   type PreparedDependencies = {
     dependencyHashes: Record<string, string>;
     inputsByLink: Map<(typeof order)[number]["links"][number], [string, string, string]>;
-    installedInputs: Map<string, { fingerprint: string; slowCheck?: true }>;
+    installedInputs: Map<string, { alias: string; fingerprint: string; slowCheck?: true }>;
     localArchives: Map<string, { zipHash: string; revision: string | null }>;
   };
 
@@ -368,6 +369,25 @@ export async function rebuildAllTypes(
         );
       const { dependencyHashes, inputsByLink, installedInputs, localArchives } =
         preparedDependencies;
+      const installedTypesLog = (
+        alias: string,
+        phase: "prepare" | "exclusive-retry" | "before-publish" | "after-generation",
+      ): LogContext =>
+        log.enabled?.("debug") === false
+          ? log
+          : {
+              enabled: log.enabled?.bind(log),
+              operation: log.operation.bind(log),
+              event(level, event, fields) {
+                log.event(
+                  level,
+                  event,
+                  event.startsWith("fingerprint.types.")
+                    ? { ...resolveLogFields(fields), app: app.name, alias, phase }
+                    : fields,
+                );
+              },
+            };
       for (const dependency of links) {
         const { remote, url, producer, fallback } = dependency;
         signal?.throwIfAborted();
@@ -375,13 +395,18 @@ export async function rebuildAllTypes(
         const link: RemoteLink = remoteLink(app.name, remote);
         const resolveTarget = () => dependencyTypesTarget(app, remote, context.apps);
         const destination = resolveTarget();
-        const readEvidence = () => readInstalledEvidenceAsync(destination, log, true, signal);
+        const preparationLog = installedTypesLog(remote.alias, "prepare");
+        const readEvidence = () =>
+          readInstalledEvidenceAsync(destination, preparationLog, true, signal);
         const preparedInput = retry && inputsByLink.get(dependency);
         const evidence = preparedInput
           ? await measured(
-              installedInputs.get(destination)?.slowCheck
-                ? () => readInstalledEvidenceForRetryAsync(destination, log, signal)
-                : readEvidence,
+              () => {
+                const retryLog = installedTypesLog(remote.alias, "exclusive-retry");
+                return installedInputs.get(destination)?.slowCheck
+                  ? readInstalledEvidenceForRetryAsync(destination, retryLog, signal)
+                  : readInstalledEvidenceAsync(destination, retryLog, true, signal);
+              },
               (durationMs) => (phases.prepareMs += durationMs),
             )
           : undefined;
@@ -415,7 +440,7 @@ export async function rebuildAllTypes(
                 destination,
                 appDir: app.folder,
                 beforeReplace: resolveTarget,
-                log,
+                log: preparationLog,
                 timings,
                 captureZipRevision: parallel,
                 confirmedFilesFingerprint:
@@ -454,6 +479,7 @@ export async function rebuildAllTypes(
           // ZIP timestamps can change without changing the installed compiler inputs.
           inputsByLink.set(dependency, [remote.alias, "", installed.filesFingerprint]);
           installedInputs.set(destination, {
+            alias: remote.alias,
             fingerprint: installed.filesFingerprint,
             slowCheck:
               (parallel && (timings.installedReadMs ?? 0) >= slowInstalledCheckMs) || undefined,
@@ -530,7 +556,7 @@ export async function rebuildAllTypes(
           dirty = true;
         }
         inputsByLink.set(dependency, [remote.alias, url.href, fingerprint]);
-        installedInputs.set(destination, { fingerprint });
+        installedInputs.set(destination, { alias: remote.alias, fingerprint });
       }
       signal?.throwIfAborted();
       if (!generate) {
@@ -544,10 +570,16 @@ export async function rebuildAllTypes(
         inputsFingerprint(app, context, customZipPath, tsconfig, dependencyInputs);
       const readSources = () =>
         sourceIdentityAsync(app.folder, app.tsconfig, app.typesFolder, log, signal);
-      const verifyInstalledInputs = async (changedMessage: string) => {
-        for (const [destination, { fingerprint }] of installedInputs) {
-          const evidence = await readInstalledEvidenceAsync(destination, log, true, signal);
-          if (evidence.filesFingerprint !== fingerprint) throw new Error(changedMessage);
+      const verifyInstalledInputs = async (phase: "before-publish" | "after-generation") => {
+        for (const [destination, { alias, fingerprint }] of installedInputs) {
+          const evidence = await readInstalledEvidenceAsync(
+            destination,
+            installedTypesLog(alias, phase),
+            true,
+            signal,
+          );
+          if (evidence.filesFingerprint !== fingerprint)
+            throw new Error("Installed dependency types changed during type generation");
         }
       };
       const { sources, inputs } = await measured(
@@ -593,7 +625,7 @@ export async function rebuildAllTypes(
             )
               throw new Error(CHANGED_CONFIG);
             await verifyInstalledInputs(
-              "Installed dependency types changed during type generation",
+              phase === "verifyBeforePublishMs" ? "before-publish" : "after-generation",
             );
             await verifyConfig(app);
             signal?.throwIfAborted();
