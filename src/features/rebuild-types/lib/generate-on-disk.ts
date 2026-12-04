@@ -4,7 +4,9 @@ import { assertTreeInside } from "../../../entities/federated-types/lib/types-tr
 import { configFileStamp } from "../../../shared/lib/config-files-stamp.ts";
 import { pathIsInside } from "../../../shared/lib/paths.ts";
 import { DiagnosticError } from "../../../shared/models/diagnostic-error.ts";
+import type { LogContext } from "../../../shared/models/logging.ts";
 import type {
+  CompilerMeasurements,
   GenerationRequest,
   GenerationResult,
   MeasureGenerationPhase,
@@ -20,9 +22,11 @@ import { prepareGeneration } from "./load-project.ts";
 export async function generateTypesOnDisk(
   input: GenerationRequest,
   measure: MeasureGenerationPhase,
+  compiler: CompilerMeasurements,
   registry?: string,
   publication?: PublicationGate,
   captureDirectory?: string,
+  archiveLog?: LogContext,
 ): Promise<GenerationResult> {
   const readBuildConfig = () =>
     JSON.stringify([configFileStamp(input.configFile), rebuildConfigFingerprint(input)]);
@@ -33,9 +37,10 @@ export async function generateTypesOnDisk(
   };
   const { mfRequire, remote, compilerCwd, zipPath, port, generate } = await measure(
     "prepareMs",
-    () => prepareGeneration(input, captureDirectory, registry),
+    () => prepareGeneration(input, captureDirectory, registry, archiveLog),
   );
   const local = "workspaceFingerprint" in input;
+  const parallel = local && input.parallel === true;
   let staged: ReturnType<typeof stageTypesOutput>;
   let output: CompilerOutput | undefined;
   const verifyCompilerInputs = async () => {
@@ -63,11 +68,12 @@ export async function generateTypesOnDisk(
               publication,
             )),
         measure,
+        parallel,
       ),
     );
     if (staged && !output?.verifyResolution)
       throw new Error("Could not verify compiler inputs for type publication");
-    if (local && input.parallel) {
+    if (parallel) {
       try {
         if (remote?.afterGenerate) throw new Error("afterGenerate needs exclusive access");
         if (!output?.writePaths) throw new Error("Compiler write paths unavailable");
@@ -93,7 +99,7 @@ export async function generateTypesOnDisk(
         );
       }
     }
-    return generate(measure, output, staged);
+    return generate(measure, compiler, output, staged);
   };
   try {
     if (!local) {

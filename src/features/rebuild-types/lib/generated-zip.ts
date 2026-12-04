@@ -20,10 +20,13 @@ import {
 } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { fingerprintArchiveAsync } from "../../../entities/federated-types/lib/evidence-worker-client.mts";
+import { verifyGeneratedArchiveAsync } from "../../../entities/federated-types/lib/evidence-worker-client.mts";
+import { ARCHIVE_VERIFY_PROFILE_EVENT } from "../../../entities/federated-types/models/install.ts";
 import { sha256 } from "../../../shared/lib/fingerprint.ts";
 import { errorMessage } from "../../../shared/lib/errors.ts";
-import { hasZipPrefix } from "../../../shared/lib/zip.ts";
+import { resolveLogFields } from "../../../shared/lib/logging.ts";
+import { fileRevision, hasZipPrefix } from "../../../shared/lib/zip.ts";
+import type { LogContext, LogFields } from "../../../shared/models/logging.ts";
 import type {
   LocalGeneratedZip,
   MeasureGenerationPhase,
@@ -36,10 +39,6 @@ import {
   outputRecoveryPrefix,
   discardOutputRecovery,
 } from "./publication-lock.ts";
-
-function fileRevision({ ino, size, mtimeNs, ctimeNs }: BigIntStats): string {
-  return `${ino}:${size}:${mtimeNs}:${ctimeNs}`;
-}
 
 const apiReadFlags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
 
@@ -193,25 +192,51 @@ async function readApiTypesHash(file: string) {
   if (bytes && apiTypesRevision(file) === revision) return sha256(bytes);
 }
 
+export function archiveVerificationLog(record: (profile: LogFields) => void): LogContext {
+  const log: LogContext = {
+    enabled: (level) => level === "debug",
+    operation: () => log,
+    event(_level, event, fields) {
+      if (event !== ARCHIVE_VERIFY_PROFILE_EVENT) return;
+      const profile = resolveLogFields(fields);
+      if (profile) record(profile);
+    },
+  };
+  return log;
+}
+
 export async function readTypesZip(
   zipPath: string,
   verifyIn?: string,
+  buildArchiveIndex?: true,
+  archiveLog?: LogContext,
 ): Promise<LocalGeneratedZip | null> {
   if (zipRevision(zipPath) == null) return null;
   const bytes = await readFile(zipPath);
   if (!hasZipPrefix(bytes)) return null;
-  if (verifyIn) await fingerprintArchiveAsync(bytes, verifyIn);
-  return { zipPath, zipHash: sha256(bytes) };
+  const archiveIndex = verifyIn
+    ? await verifyGeneratedArchiveAsync(
+        bytes,
+        verifyIn,
+        buildArchiveIndex,
+        archiveLog,
+        undefined,
+        archiveLog && true,
+      )
+    : undefined;
+  return { zipPath, zipHash: sha256(bytes), ...(archiveIndex && { archiveIndex }) };
 }
 
 export async function generatedZip(
   zipPath: string,
   before: string | null,
   appDir: string,
+  buildArchiveIndex?: true,
+  archiveLog?: LogContext,
 ): Promise<LocalGeneratedZip> {
   if (before !== null && before === zipRevision(zipPath))
     throw new Error(`generation did not write the types ZIP: ${zipPath}`);
-  const zip = await readTypesZip(zipPath, appDir);
+  const zip = await readTypesZip(zipPath, appDir, buildArchiveIndex, archiveLog);
   if (!zip) throw new Error(`generated types ZIP is missing or invalid: ${zipPath}`);
   return zip;
 }
@@ -360,8 +385,18 @@ export function stageTypesOutput(
           );
         }
       },
-      async preparePublication(measure: MeasureGenerationPhase): Promise<PreparedGeneratedZip> {
-        const { zipHash } = await generatedZip(staged.zipTypesPath, null, appDir);
+      async preparePublication(
+        measure: MeasureGenerationPhase,
+        buildArchiveIndex?: true,
+        archiveLog?: LogContext,
+      ): Promise<PreparedGeneratedZip> {
+        const generated = await generatedZip(
+          staged.zipTypesPath,
+          null,
+          appDir,
+          buildArchiveIndex,
+          archiveLog,
+        );
         const apiHash = apiPath ? await readApiTypesHash(staged.apiTypesPath) : undefined;
         if (apiPath && !apiHash)
           throw new Error(`generated API declaration is missing or unreadable: ${apiPath}`);
@@ -380,10 +415,11 @@ export function stageTypesOutput(
             throw cause;
           }
         }
-        return { zipPath, zipHash, publish };
+        return { ...generated, zipPath, publish };
         async function publish(verifyInputs: () => Promise<void>): Promise<LocalGeneratedZip> {
           await publication?.request();
-          const checkApi = () => measure("zipMs", async () => verifyOriginalApi());
+          const checkApi = () =>
+            measure("zipMs", () => measure("zipPrepareMs", async () => verifyOriginalApi()));
           let checked = await checkApi();
           while (true) {
             // A reread of the declaration can outlast the parent's installed-types check.
@@ -407,21 +443,23 @@ export function stageTypesOutput(
               throw new Error("Types output changed during generation");
             checked = updated;
           }
-          return measure("zipMs", async () => {
-            if (publication && !publication.claim()) {
-              await publication.finish();
-              throw new Error("Type publication was cancelled");
-            }
-            let failure: string | undefined;
-            try {
-              return replaceOutputs();
-            } catch (error) {
-              failure = errorMessage(error);
-              throw error;
-            } finally {
-              await publication?.finish(failure, keepRecovery);
-            }
-          });
+          return measure("zipMs", () =>
+            measure("zipPublishMs", async () => {
+              if (publication && !publication.claim()) {
+                await publication.finish();
+                throw new Error("Type publication was cancelled");
+              }
+              let failure: string | undefined;
+              try {
+                return replaceOutputs();
+              } catch (error) {
+                failure = errorMessage(error);
+                throw error;
+              } finally {
+                await publication?.finish(failure, keepRecovery);
+              }
+            }),
+          );
         }
         function replacePair(
           first: readonly [stagedPath: string, livePath: string],
@@ -468,7 +506,7 @@ export function stageTypesOutput(
               replacePair(zip, api, zipBackup, parkZip);
             }
           }
-          return { zipPath, zipHash };
+          return { ...generated, zipPath };
         }
       },
     };

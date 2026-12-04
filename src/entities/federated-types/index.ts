@@ -4,6 +4,7 @@ export {
   compareInstalledArchive,
   confirmInstalledArchive,
   createArchiveComparisonBatch,
+  createLocalTypesInstallBatch,
   installLocalTypesArchive,
   installTypesArchive,
   publishedArchiveMatchesLocal,
@@ -23,6 +24,7 @@ export { treeFingerprint } from "./lib/tree-fingerprint.ts";
 export {
   disposeEvidenceWorker,
   readInstalledEvidenceAsync,
+  readInstalledEvidenceForRetryAsync,
   sourceContainsAsync,
   sourceIdentityForFileAsync,
   sourceIdentityAsync,

@@ -42,6 +42,7 @@ export type InstallTypesResult = {
 export type LocalTypesInstallTimings = {
   zipReadMs?: number;
   installedTreeMs?: number;
+  installedReadMs?: number;
   archiveCheckMs?: number;
   archiveWriteMs?: number;
 };
@@ -50,8 +51,32 @@ export type ComparisonArchive = {
   fileCount: number;
   contentHash: string;
   entryIndex: Uint8Array<SharedArrayBuffer>;
+  portablePaths?: true;
+};
+
+export const MAX_ENCODED_ARCHIVE_INDEX_LENGTH = 8 * 1024 * 1024;
+
+export type EncodedArchiveIndex = Pick<ComparisonArchive, "fileCount" | "contentHash"> & {
+  entryIndex: string;
 };
 
 export type ArchiveComparison = InstallTypesResult & {
   matches: boolean;
+};
+
+export const ARCHIVE_VERIFY_PROFILE_EVENT = "types.archive.verify.profile";
+export const ARCHIVE_VERIFY_PHASES = [
+  "openMs",
+  "tempDirMs",
+  "extractMs",
+  "treeCheckMs",
+  "readFilesMs",
+  "indexMs",
+  "cleanupMs",
+] as const;
+export type ArchiveVerifyPhase = (typeof ARCHIVE_VERIFY_PHASES)[number];
+export type ArchiveVerifyProfile = Partial<Record<ArchiveVerifyPhase, number>> & {
+  indexRequested: boolean;
+  zipBytes: number;
+  files?: number;
 };

@@ -2,16 +2,24 @@ import childProcess, {
   type ExecFileOptionsWithStringEncoding,
   type ForkOptions,
 } from "node:child_process";
-import { statSync } from "node:fs";
+import { statSync, writeSync } from "node:fs";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
+import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify, stripVTControlCharacters } from "node:util";
 import { errorMessage } from "../../../shared/lib/errors.ts";
 import { LocatedError, type SourceProblem } from "../../../shared/models/source-problem.ts";
+import type { CompilerMeasurements } from "../models/generate.ts";
+import { observeDtsPhases } from "./dts-phase-timings.ts";
 
 export const COMPILER_OUTPUT_LIMIT = 1024 * 1024;
 const SDK_WORKER = /^fork-generate-dts\.[cm]?js$/;
 const OBSERVE_SDK_WORKER = "MF_DASHBOARD_OBSERVE_SDK_COMPILER";
+const PROFILE_SDK_PHASES = "MF_DASHBOARD_PROFILE_SDK_PHASES";
+const PROFILE_SDK_READ_OVERLAP = "MF_DASHBOARD_PROFILE_SDK_READ_OVERLAP";
+const SDK_COMPILER_PROJECT =
+  /[\\/]node_modules[\\/]\.federation[\\/]tsconfig\.[0-9a-f]{32}\.json$/i;
 
 export function compilerProblems(output: string, cwd: string): SourceProblem[] {
   const problems = new Map<string, SourceProblem>();
@@ -25,8 +33,7 @@ export function compilerProblems(output: string, cwd: string): SourceProblem[] {
     const [, name, line, column, code, message] = match;
     const file = path.resolve(cwd, name);
     // The SDK can report the same option error in the source and its generated project file.
-    if (/[\\/]node_modules[\\/]\.federation[\\/]tsconfig\.[0-9a-f]{32}\.json$/i.test(file))
-      continue;
+    if (SDK_COMPILER_PROJECT.test(file)) continue;
     try {
       if (!statSync(file, { throwIfNoEntry: false })?.isFile()) continue;
     } catch {
@@ -46,16 +53,40 @@ export function compilerProblems(output: string, cwd: string): SourceProblem[] {
   return [...problems.values()];
 }
 
-function observeCompilerFailures(receive: (problems: SourceProblem[]) => void): () => void {
+function observeCompiler(
+  receive: (problems: SourceProblem[]) => void,
+  recordCompilerProcessMs: CompilerMeasurements["recordProcessMs"],
+  dtsProfile?: CompilerMeasurements["dtsProfile"],
+): () => void {
   // The SDK wraps execFile failures and drops their output. Capture it in the per-app process.
   const original = childProcess.execFile;
   const run = promisify(original);
   const wrapped = original.bind(childProcess) as typeof original;
   Object.defineProperty(wrapped, promisify.custom, {
     value: (file: string, args: string[], options: ExecFileOptionsWithStringEncoding) => {
+      const project = Array.isArray(args) ? args.lastIndexOf("--project") : -1;
+      const started =
+        project >= 0 && SDK_COMPILER_PROJECT.test(args[project + 1] ?? "")
+          ? performance.now()
+          : undefined;
+      if (started !== undefined) dtsProfile?.compilerStarted();
       const execution = run(file, args, options);
-      if (!Array.isArray(args) || !args.includes("--project")) return execution;
-      const observed = execution.catch((error: unknown) => {
+      if (project < 0) return execution;
+      const timed =
+        started === undefined
+          ? execution
+          : execution.then(
+              (result) => {
+                dtsProfile?.compilerFinished();
+                recordCompilerProcessMs(Math.round(performance.now() - started));
+                return result;
+              },
+              (error: unknown) => {
+                recordCompilerProcessMs(Math.round(performance.now() - started));
+                throw error;
+              },
+            );
+      const observed = timed.catch((error: unknown) => {
         const cwd = options?.cwd;
         const failure = error as { stdout?: unknown; stderr?: unknown } | null;
         const output = [failure?.stdout, failure?.stderr]
@@ -80,32 +111,71 @@ function observeCompilerFailures(receive: (problems: SourceProblem[]) => void): 
 }
 
 export function observeSdkWorker(): boolean {
+  const timingFd = Number(process.env[OBSERVE_SDK_WORKER]);
   if (
-    process.env[OBSERVE_SDK_WORKER] !== "1" ||
+    !Number.isSafeInteger(timingFd) ||
+    timingFd < 3 ||
     !SDK_WORKER.test(path.basename(process.argv[1] ?? "")) ||
     !process.send
   )
     return false;
   let problems: SourceProblem[] | undefined;
-  observeCompilerFailures((errors) => {
-    problems = errors;
-  });
+  let compilerProcessMs: number | undefined;
+  const dtsObserver =
+    process.env[PROFILE_SDK_PHASES] === "1"
+      ? observeDtsPhases({}, process.env[PROFILE_SDK_READ_OVERLAP] === "1")
+      : undefined;
+  dtsObserver?.start();
+  observeCompiler(
+    (errors) => {
+      problems = errors;
+    },
+    (durationMs) => {
+      compilerProcessMs = (compilerProcessMs ?? 0) + durationMs;
+      try {
+        writeSync(timingFd, `${compilerProcessMs}\n`);
+      } catch {
+        // The SDK reply can still carry the timing if the pipe is unavailable.
+      }
+    },
+    dtsObserver,
+  );
   const send = process.send;
   process.send = ((message: unknown, ...args: unknown[]) => {
     const reply =
-      problems && message && typeof message === "object"
-        ? { ...message, mfDashboardCompilerProblems: problems }
+      (problems || compilerProcessMs !== undefined || dtsObserver) &&
+      message &&
+      typeof message === "object"
+        ? {
+            ...message,
+            ...(problems && { mfDashboardCompilerProblems: problems }),
+            ...(compilerProcessMs !== undefined && {
+              mfDashboardCompilerProcessMs: compilerProcessMs,
+            }),
+            ...(dtsObserver && {
+              mfDashboardDtsPhases: dtsObserver.timings,
+              mfDashboardDtsMarkers: dtsObserver.markers,
+              mfDashboardDtsReads: dtsObserver.readProfile(),
+            }),
+          }
         : message;
     return Reflect.apply(send, process, [reply, ...args]);
   }) as typeof send;
   return true;
 }
 
-export async function captureCompilerProblems<T>(work: () => Promise<T>): Promise<T> {
+export async function captureCompilerProblems<T>(
+  compiler: CompilerMeasurements,
+  work: () => Promise<T>,
+): Promise<T> {
   let problems: SourceProblem[] = [];
-  const stop = observeCompilerFailures((errors) => {
-    problems = errors;
-  });
+  const stop = observeCompiler(
+    (errors) => {
+      problems = errors;
+    },
+    compiler.recordProcessMs,
+    compiler.dtsProfile,
+  );
   const fork = childProcess.fork;
   // The SDK can put compilation in another child. Decorate its existing IPC reply so its RPC protocol stays intact.
   childProcess.fork = ((
@@ -121,16 +191,65 @@ export async function captureCompilerProblems<T>(work: () => Promise<T>): Promis
       typeof __dirname === "string"
         ? pathToFileURL(path.join(__dirname, "generate-process.js"))
         : new URL("../generate-process.ts", import.meta.url);
+    const inherited = settings?.stdio;
+    const stream =
+      typeof inherited === "string" ? inherited : settings?.silent ? "pipe" : "inherit";
+    const stdio = Array.isArray(inherited)
+      ? [...inherited]
+      : [stream, stream, stream, "ipc" as const];
+    // The SDK consumes the first IPC message as its RPC reply.
+    const timingFd = Math.max(stdio.length, 3);
+    stdio[timingFd] = "pipe";
     const child = fork(module, argv, {
       ...settings,
+      stdio,
       execArgv: [...(settings?.execArgv ?? process.execArgv), "--import", observer.href],
-      env: { ...(settings?.env ?? process.env), [OBSERVE_SDK_WORKER]: "1" },
+      env: {
+        ...(settings?.env ?? process.env),
+        [OBSERVE_SDK_WORKER]: String(timingFd),
+        [PROFILE_SDK_PHASES]: compiler.dtsProfile ? "1" : "0",
+        [PROFILE_SDK_READ_OVERLAP]: compiler.dtsProfile?.profileReadOverlap ? "1" : "0",
+      },
     });
-    child.prependListener(
+    let reportedMs: number | undefined;
+    const reportTiming = (durationMs: unknown) => {
+      if (
+        typeof durationMs === "number" &&
+        Number.isSafeInteger(durationMs) &&
+        durationMs >= 0 &&
+        (reportedMs === undefined || durationMs > reportedMs)
+      ) {
+        compiler.recordProcessMs(durationMs - (reportedMs ?? 0));
+        reportedMs = durationMs;
+      }
+    };
+    const timings = child.stdio[timingFd];
+    if (timings && "read" in timings) {
+      const lines = createInterface({ input: timings });
+      lines.on("line", (line) => {
+        if (/^\d+$/.test(line)) reportTiming(Number(line));
+      });
+      lines.on("error", () => lines.close());
+    }
+    child.prependOnceListener(
       "message",
-      (message: { mfDashboardCompilerProblems?: SourceProblem[] } | null) => {
+      (
+        message: {
+          mfDashboardCompilerProblems?: SourceProblem[];
+          mfDashboardCompilerProcessMs?: number;
+          mfDashboardDtsPhases?: unknown;
+          mfDashboardDtsMarkers?: unknown;
+          mfDashboardDtsReads?: unknown;
+        } | null,
+      ) => {
         if (message?.mfDashboardCompilerProblems?.length)
           problems = message.mfDashboardCompilerProblems;
+        reportTiming(message?.mfDashboardCompilerProcessMs);
+        compiler.dtsProfile?.workerReply(
+          message?.mfDashboardDtsPhases,
+          message?.mfDashboardDtsMarkers,
+          message?.mfDashboardDtsReads,
+        );
       },
     );
     return child;

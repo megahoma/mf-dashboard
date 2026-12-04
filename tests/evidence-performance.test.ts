@@ -4,6 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { after, type TestContext } from "node:test";
+import { serialize } from "node:v8";
+import { Worker } from "node:worker_threads";
+import { fromBufferPromise } from "yauzl";
 import {
   createArchiveComparisonBatch,
   createConfirmationStore,
@@ -15,9 +18,12 @@ import {
   type InstalledEvidence,
 } from "../src/entities/federated-types/index.ts";
 import {
+  decodeVerifiedArchiveIndex,
   indexComparisonArchive,
+  indexVerifiedArchive,
   matchesArchiveFiles,
 } from "../src/entities/federated-types/lib/comparison-archive.ts";
+import { indexLocalArchiveAsync } from "../src/entities/federated-types/lib/evidence-worker-client.mts";
 import { readTree } from "../src/entities/federated-types/lib/types-tree.ts";
 import {
   createProbeBook,
@@ -160,6 +166,29 @@ test("installed worker evidence detects preserved-mtime external edits and refus
   );
   fs.symlinkSync(file, path.join(path.dirname(file), "linked.d.ts"));
   assert.equal((await readInstalledEvidenceAsync(path.dirname(file))).filesFingerprint, "");
+});
+
+test("installed evidence worker times traversal, reads and hashing with debug enabled", async (t) => {
+  const f = fixture(t);
+  const file = f.write("types/index.d.ts", "type Value = 1;");
+  const measurements: unknown[] = [];
+  let debug = false;
+  const log: LogContext = {
+    enabled: () => debug,
+    event(_level, event, reported) {
+      if (event !== "fingerprint.types.miss") return;
+      const fields = typeof reported === "function" ? reported() : reported;
+      measurements.push(fields?.scanMs, fields?.readMs, fields?.hashMs);
+    },
+    operation: () => log,
+  };
+  const first = await readInstalledEvidenceAsync(path.dirname(file), log, true);
+  assert.deepEqual(measurements, [undefined, undefined, undefined]);
+
+  debug = true;
+  assert.deepEqual(await readInstalledEvidenceAsync(path.dirname(file), log, true), first);
+  assert.equal(measurements.length, 6);
+  for (const measurement of measurements.slice(3)) assert.equal(typeof measurement, "number");
 });
 
 test("one batch decodes each URL/hash once and compares every destination independently", async (t) => {
@@ -330,6 +359,143 @@ test("archive comparison bounds the total number of ZIP extra fields", async (t)
     verify(f.archive([record, ...directories])),
     /ZIP exceeds extra field limit/,
   );
+});
+
+test("the producer indexes verified files without opening compressed streams again", async (t) => {
+  const f = fixture(t);
+  const text = "export type Value = string;";
+  const file = f.write("types/index.d.ts", text);
+  const bytes = zipFixture([{ file: "types/index.d.ts", text, deflate: true }]);
+  const expected = await indexComparisonArchive(bytes, true);
+  const archive = await fromBufferPromise(bytes, {
+    decodeStrings: false,
+    validateEntrySizes: true,
+  });
+  archive.close();
+  const stream = t.mock.method(
+    Object.getPrototypeOf(archive) as typeof archive,
+    "openReadStreamPromise",
+    () => {
+      throw new Error("producer ZIP should already be extracted");
+    },
+  );
+  const index = await indexVerifiedArchive(bytes, f.root, readTree(f.root));
+  assert.deepEqual(index, {
+    fileCount: expected.fileCount,
+    contentHash: expected.contentHash,
+    entryIndex: Buffer.from(expected.entryIndex).toString("base64"),
+  });
+  assert.ok(index && decodeVerifiedArchiveIndex(index));
+  fs.writeFileSync(file, "export type Value = number;");
+  assert.equal(await indexVerifiedArchive(bytes, f.root, readTree(f.root)), undefined);
+  assert.equal(stream.mock.callCount(), 0);
+});
+
+test("producer index decoding rejects incomplete entries and invalid paths", async () => {
+  const archive = await indexComparisonArchive(
+    zipFixture([{ file: "index.d.ts", text: "type A = 1;" }]),
+    true,
+  );
+  const encode = (content: unknown) => ({
+    fileCount: 1,
+    contentHash: archive.contentHash,
+    entryIndex: serialize(content).toString("base64"),
+  });
+  const incomplete = { entries: new Map(), directories: [] };
+  assert.equal(decodeVerifiedArchiveIndex(encode(incomplete)), undefined);
+  const escaped = {
+    entries: new Map([["index.d.ts", archive.contentHash]]),
+    directories: ["../extra"],
+  };
+  assert.equal(decodeVerifiedArchiveIndex(encode(escaped)), undefined);
+  assert.equal(
+    decodeVerifiedArchiveIndex({ ...encode(incomplete), entryIndex: "eA==" }),
+    undefined,
+  );
+});
+
+test("the reusable ZIP index identifies ordinary paths without treating aliases as portable", async () => {
+  const files = [
+    { file: "@repo/Types/", text: "" },
+    { file: "@repo/Types/first.d.ts", text: "type First = true;" },
+    { file: "@repo/Types/second.d.ts", text: "type Second = false;" },
+  ];
+  const index = await indexComparisonArchive(zipFixture(files), true);
+  assert.equal(index.fileCount, 2);
+  assert.equal(index.portablePaths, true);
+  files[2].file = "@repo/types/second.d.ts";
+  const withAlias = await indexComparisonArchive(zipFixture(files), true);
+  assert.equal(withAlias.fileCount, 2);
+  assert.equal(withAlias.portablePaths, undefined);
+  files[2].file = "@repo/Types/second.d.ts\n";
+  assert.equal((await indexComparisonArchive(zipFixture(files), true)).portablePaths, undefined);
+});
+
+test("the reusable ZIP index checks component lengths even inside empty directories", async () => {
+  const files = [
+    { file: "index.d.ts", text: "type Value = true;" },
+    { file: `extra/${"x".repeat(255)}/`, text: "" },
+  ];
+  assert.equal((await indexComparisonArchive(zipFixture(files), true)).portablePaths, true);
+  files[1].file = `extra/${"x".repeat(256)}/`;
+  const index = await indexComparisonArchive(zipFixture(files), true);
+  assert.equal(index.fileCount, 1);
+  assert.equal(index.portablePaths, undefined);
+});
+
+test("portable ZIP comparison leaves missing explicit directories for extraction", async (t) => {
+  const f = fixture(t);
+  const text = "type Value = true;";
+  f.write("index.d.ts", text);
+  const files = readTree(f.root);
+  const archive = (directory: string) =>
+    zipFixture([
+      { file: "index.d.ts", text },
+      { file: `${directory}/`, text: "" },
+    ]);
+  const long = await indexComparisonArchive(
+    archive(`extra/${`${"x".repeat(215)}/`.repeat(6)}leaf`),
+    true,
+  );
+  assert.equal(long.portablePaths, true);
+  assert.equal(matchesArchiveFiles(f.root, files, long), false);
+  assert.equal(matchesArchiveFiles(f.root, files, { ...long, portablePaths: undefined }), true);
+
+  const short = await indexComparisonArchive(archive("extra/empty"), true);
+  fs.mkdirSync(path.join(f.root, "extra/empty"), { recursive: true });
+  assert.equal(matchesArchiveFiles(f.root, files, short), true);
+});
+
+test("the reusable ZIP index bounds the number of distinct path components", async () => {
+  const files = Array.from({ length: 500 }, (_, index) => ({
+    file: `${index}/${"nested/".repeat(200)}index.d.ts`,
+    text: "type Value = true;",
+  }));
+  const index = await indexComparisonArchive(zipFixture(files), true);
+  assert.equal(index.fileCount, files.length);
+  assert.equal(index.portablePaths, undefined);
+});
+
+test("cancelling local ZIP indexing stops its worker", async (t) => {
+  const controller = new AbortController();
+  const cancelled = new Error("cancelled");
+  const postMessage = Worker.prototype.postMessage;
+  const post = t.mock.method(
+    Worker.prototype,
+    "postMessage",
+    function (this: Worker, task: unknown) {
+      postMessage.call(this, task);
+      controller.abort(cancelled);
+    },
+  );
+  const bytes = zipFixture([{ file: "index.d.ts", text: "type Value = true;" }]);
+  await assert.rejects(
+    indexLocalArchiveAsync(bytes, undefined, controller.signal),
+    (error) => error === cancelled,
+  );
+  const worker = post.mock.calls[0]?.this;
+  assert.ok(worker instanceof Worker);
+  assert.equal(worker.threadId, -1);
 });
 
 test("archive comparison checks the same central filename as installation", async (t) => {

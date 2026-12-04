@@ -2,9 +2,18 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { filesFingerprint } from "../../../shared/lib/fingerprint.ts";
 import { DiagnosticError } from "../../../shared/models/diagnostic-error.ts";
-import type { AdmZipFile, ZipArchive, ZipEntry } from "../models/install.ts";
+import type { LogContext } from "../../../shared/models/logging.ts";
+import {
+  ARCHIVE_VERIFY_PROFILE_EVENT,
+  type AdmZipFile,
+  type ArchiveVerifyPhase,
+  type ArchiveVerifyProfile,
+  type ZipArchive,
+  type ZipEntry,
+} from "../models/install.ts";
 import { assertTreeInside, readTree } from "./types-tree.ts";
 
 export function checkedArchive(buffer: Buffer, appDir: string): ZipArchive {
@@ -19,24 +28,69 @@ export function checkedArchive(buffer: Buffer, appDir: string): ZipArchive {
   }
 }
 
-export async function fingerprintArchiveBytes(bytes: Uint8Array, appDir: string): Promise<string> {
-  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  return fingerprintArchive(checkedArchive(buffer, appDir));
-}
-
-export async function fingerprintArchive(archive: ZipArchive): Promise<string> {
-  const staging = await mkdtemp(path.join(tmpdir(), "mf-install-check-"));
+export async function verifyArchiveBytes<T>(
+  bytes: Uint8Array,
+  appDir: string,
+  inspect?: (folder: string, files: ReturnType<typeof readTree>) => Promise<T>,
+  log?: LogContext,
+): Promise<T | undefined> {
+  const profile: ArchiveVerifyProfile | undefined =
+    log?.enabled?.("debug") === true
+      ? { indexRequested: inspect !== undefined, zipBytes: bytes.byteLength }
+      : undefined;
+  let phase: ArchiveVerifyPhase | undefined;
+  let started = 0;
+  const track =
+    profile &&
+    ((next?: ArchiveVerifyPhase) => {
+      const now = performance.now();
+      if (phase) profile[phase] = Math.round(now - started);
+      phase = next;
+      started = now;
+    });
   try {
-    return extractArchive(archive, staging);
+    track?.("openMs");
+    const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const archive = checkedArchive(buffer, appDir);
+    track?.("tempDirMs");
+    const staging = await mkdtemp(path.join(tmpdir(), "mf-install-check-"));
+    try {
+      const fileCount = extractCheckedTree(archive, staging, track);
+      if (!inspect) {
+        if (profile) profile.files = fileCount;
+        return undefined;
+      }
+      track?.("readFilesMs");
+      const files = readTree(staging);
+      if (profile) profile.files = files.length;
+      track?.("indexMs");
+      return await inspect(staging, files);
+    } finally {
+      track?.("cleanupMs");
+      await rm(staging, { recursive: true, force: true }).catch(() => undefined);
+    }
   } finally {
-    await rm(staging, { recursive: true, force: true }).catch(() => undefined);
+    if (profile) {
+      track?.();
+      log?.event("debug", ARCHIVE_VERIFY_PROFILE_EVENT, profile);
+    }
   }
 }
 
 export function extractArchive(archive: ZipArchive, staging: string): string {
-  archive.extractTo(staging);
-  assertTreeInside(staging);
+  extractCheckedTree(archive, staging);
   return filesFingerprint(readTree(staging));
+}
+
+function extractCheckedTree(
+  archive: ZipArchive,
+  staging: string,
+  track?: (phase: ArchiveVerifyPhase) => void,
+): number {
+  track?.("extractMs");
+  archive.extractTo(staging);
+  track?.("treeCheckMs");
+  return assertTreeInside(staging);
 }
 
 function openArchive(buffer: Buffer, appDir: string): ZipArchive {

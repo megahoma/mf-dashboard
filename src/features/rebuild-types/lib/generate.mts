@@ -5,6 +5,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
+import {
+  ARCHIVE_VERIFY_PHASES,
+  ARCHIVE_VERIFY_PROFILE_EVENT,
+  MAX_ENCODED_ARCHIVE_INDEX_LENGTH,
+} from "../../../entities/federated-types/models/install.ts";
 import { hashManifestZip } from "../../../entities/microfrontend/index.ts";
 import { errorMessage } from "../../../shared/lib/errors.ts";
 import { createSerialQueue } from "../../../shared/lib/queue.ts";
@@ -12,10 +17,12 @@ import { isRecord } from "../../../shared/lib/record.ts";
 import { stopProcessTree } from "../../../shared/lib/shell.ts";
 import { localManifestUrl } from "../../../shared/lib/urls.ts";
 import { DiagnosticError } from "../../../shared/models/diagnostic-error.ts";
+import type { LogContext } from "../../../shared/models/logging.ts";
 import { LocatedError } from "../../../shared/models/source-problem.ts";
 import { REBUILD_TIMEOUT_MS } from "../config/command.ts";
 import { REBUILD_HINT } from "../config/generate.ts";
 import {
+  DTS_PHASE_TIMINGS,
   emptyGenerationPhaseTimings,
   GENERATION_REGISTRY_ENV,
   type GeneratedZip,
@@ -31,6 +38,7 @@ import {
   type LocalGenerationResult,
   type PublicationDecision,
 } from "../models/generate.ts";
+import { readDtsReadProfile } from "./dts-read-overlap.ts";
 import {
   OUTPUT_RECOVERY_RECORD,
   outputRecoveryPrefix,
@@ -48,6 +56,23 @@ function isDuration(value: unknown): value is number {
 function isGenerationMessage(value: unknown): value is GenerationMessage {
   if (!isRecord(value)) return false;
   const { kind, timings, activePhase, result, error } = value;
+  if (kind === "mf-dashboard.zip-verification") {
+    const { profile } = value;
+    return (
+      isRecord(profile) &&
+      typeof profile.indexRequested === "boolean" &&
+      isDuration(profile.zipBytes) &&
+      Object.entries(profile).every(
+        ([key, value]) =>
+          key === "indexRequested" ||
+          ((key === "zipBytes" ||
+            key === "files" ||
+            ARCHIVE_VERIFY_PHASES.some((phase) => phase === key)) &&
+            isDuration(value)),
+      )
+    );
+  }
+  if (kind === "mf-dashboard.compiler-timing") return isDuration(value.compilerProcessMs);
   if (kind === "mf-dashboard.before-publish") return isDuration(value.requestId);
   if (kind === "mf-dashboard.publication-finished")
     return (
@@ -69,10 +94,22 @@ function isGenerationMessage(value: unknown): value is GenerationMessage {
       (value.problems === undefined || Array.isArray(value.problems))
     );
   if (!isRecord(result) || !isRecord(result.archive)) return false;
-  const { zipPath, zipHash, inputsFingerprint, current, cacheReason, cacheDetail } = result.archive;
+  const { zipPath, zipHash, archiveIndex, inputsFingerprint, current, cacheReason, cacheDetail } =
+    result.archive;
   return (
     typeof zipPath === "string" &&
     typeof zipHash === "string" &&
+    (archiveIndex === undefined ||
+      (isRecord(archiveIndex) &&
+        isDuration(archiveIndex.fileCount) &&
+        archiveIndex.fileCount > 0 &&
+        typeof archiveIndex.contentHash === "string" &&
+        /^[0-9a-f]{64}$/.test(archiveIndex.contentHash) &&
+        typeof archiveIndex.entryIndex === "string" &&
+        archiveIndex.entryIndex.length > 0 &&
+        archiveIndex.entryIndex.length <= MAX_ENCODED_ARCHIVE_INDEX_LENGTH &&
+        archiveIndex.entryIndex.length % 4 === 0 &&
+        /^[A-Za-z0-9+/]+={0,2}$/.test(archiveIndex.entryIndex))) &&
     (typeof inputsFingerprint === "string" || inputsFingerprint === null) &&
     typeof current === "boolean" &&
     (typeof cacheReason === "string" || cacheReason === undefined) &&
@@ -87,6 +124,7 @@ export function generateLocalFederatedTypes(
   onFailureTimings?: (timings: GenerationTimings) => void,
   signal?: AbortSignal,
   beforePublish?: () => Promise<void>,
+  archiveLog?: LogContext,
 ): Promise<LocalGenerationResult> {
   const queuedAt = performance.now();
   const run = async () => {
@@ -105,6 +143,7 @@ export function generateLocalFederatedTypes(
         (value) => (phases = value),
         signal,
         beforePublish,
+        archiveLog,
       );
       return { ...archive, timings: timings() };
     } catch (error) {
@@ -121,6 +160,7 @@ function runGenerationProcess(
   onTimings?: (timings: GenerationProcessTimings) => void,
   signal?: AbortSignal,
   beforePublish?: () => Promise<void>,
+  archiveLog?: LogContext,
 ): Promise<GenerationResult> {
   const startedAt = performance.now();
   let firstMessageAt: number | undefined;
@@ -129,6 +169,7 @@ function runGenerationProcess(
   let cleanupStartedAt: number | undefined;
   let progress: GenerationProgress = { timings: emptyGenerationPhaseTimings() };
   let progressReceivedAt = 0;
+  let reportedCompilerProcessMs: number | undefined;
   let timedOutAt: number | undefined;
   let safeToClean = true;
   const registry = mkdtempSync(path.join(tmpdir(), "mf-generation-"));
@@ -255,10 +296,19 @@ function runGenerationProcess(
       );
     };
     child.on("message", (message: unknown) => {
-      if ((timedOutAt !== undefined && !deferredStop) || reply || !isGenerationMessage(message))
+      if (reply || !isGenerationMessage(message)) return;
+      if (message.kind === "mf-dashboard.compiler-timing") {
+        reportedCompilerProcessMs = Math.max(
+          reportedCompilerProcessMs ?? 0,
+          message.compilerProcessMs,
+        );
         return;
+      }
+      if (timedOutAt !== undefined && !deferredStop) return;
       firstMessageAt ??= performance.now();
-      if (message.kind === "mf-dashboard.before-publish") {
+      if (message.kind === "mf-dashboard.zip-verification") {
+        archiveLog?.event("debug", ARCHIVE_VERIFY_PROFILE_EVENT, message.profile);
+      } else if (message.kind === "mf-dashboard.before-publish") {
         const { requestId } = message;
         if (verificationPending || publicationFinished || requestId !== lastPublicationDecision + 1)
           return;
@@ -303,10 +353,14 @@ function runGenerationProcess(
           );
       } else if (code === 0 && reply) {
         if (deferredStop) reject(deferredStop.reason);
-        else resolve(reply.result);
+        else {
+          const profile = input.profileReadOverlap && readDtsReadProfile(reply.dtsReadProfile);
+          if (profile) reply.result.archive.dtsReadProfile = profile;
+          resolve(reply.result);
+        }
       } else reject(new Error(`Type generator exited (${signal ?? code})`));
     });
-    child.send({ ...input, captureDirectory }, (error) => {
+    child.send({ ...input, captureDirectory, profileGeneration: archiveLog && true }, (error) => {
       if (error && timedOutAt === undefined) {
         clean();
         child.kill();
@@ -331,17 +385,26 @@ function runGenerationProcess(
         prepareMs,
         inputsMs,
         compileMs,
+        compilerProcessMs: completedCompilerProcessMs,
         zipMs,
+        zipPrepareMs,
+        zipPublishMs,
         inputCompilerMs,
         inputHashMs,
         inputRuntimeMs,
         stagedCleanupMs,
       } = progress.timings;
+      const compilerProcessMs = isDuration(completedCompilerProcessMs)
+        ? completedCompilerProcessMs
+        : reportedCompilerProcessMs;
       const timings: GenerationProcessTimings = {
         prepareMs,
         inputsMs,
         compileMs,
         zipMs,
+        ...(isDuration(compilerProcessMs) && { compilerProcessMs }),
+        ...(isDuration(zipPrepareMs) && { zipPrepareMs }),
+        ...(isDuration(zipPublishMs) && { zipPublishMs }),
         ...(isDuration(inputCompilerMs) && { inputCompilerMs }),
         ...(isDuration(inputHashMs) && { inputHashMs }),
         ...(isDuration(inputRuntimeMs) && { inputRuntimeMs }),
@@ -355,6 +418,10 @@ function runGenerationProcess(
             : Math.round(performance.now() - cleanupStartedAt),
       };
       const { activePhase } = progress;
+      for (const phase of DTS_PHASE_TIMINGS) {
+        const duration = progress.timings[phase];
+        if (isDuration(duration)) timings[phase] = duration;
+      }
       if (activePhase) {
         const elapsed = Math.round(
           (timedOutAt ?? cleanupStartedAt ?? performance.now()) - progressReceivedAt,

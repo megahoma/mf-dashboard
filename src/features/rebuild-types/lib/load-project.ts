@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { errorMessage } from "../../../shared/lib/errors.ts";
 import { pathIsInside } from "../../../shared/lib/paths.ts";
+import type { LogContext } from "../../../shared/models/logging.ts";
 import { LocatedError, type SourceProblem } from "../../../shared/models/source-problem.ts";
 import { captureCompilerProblems } from "./compiler-problems.mts";
 import type { StaticConfigValue } from "../../../entities/microfrontend/index.ts";
@@ -17,23 +18,26 @@ import {
   REBUILD_HINT,
 } from "../config/generate.ts";
 import type {
+  CompilerMeasurements,
   DtsApi,
+  DtsManagerOptions,
   GenerationInput,
   MeasureGenerationPhase,
   MfOptions,
   PreparedGeneratedZip,
   RsbuildConfigExport,
 } from "../models/generate.ts";
-import type { CompilerOutput } from "../models/compiler-inputs.ts";
+import type { CompilerOutput, CompilerRemoteOptions } from "../models/compiler-inputs.ts";
 import { generatedZip, type stageTypesOutput, zipRevision } from "./generated-zip.ts";
 
 export async function prepareGeneration(
   input: GenerationInput,
   captureDirectory?: string,
   registry?: string,
+  archiveLog?: LogContext,
 ) {
   try {
-    return await prepare(input, captureDirectory, registry);
+    return await prepare(input, captureDirectory, registry, archiveLog);
   } catch (error) {
     const message = errorMessage(error);
     const stack = error instanceof Error ? (error.stack ?? "") : "";
@@ -75,7 +79,12 @@ export async function prepareGeneration(
   }
 }
 
-async function prepare(input: GenerationInput, captureDirectory?: string, registry?: string) {
+async function prepare(
+  input: GenerationInput,
+  captureDirectory?: string,
+  registry?: string,
+  archiveLog?: LogContext,
+) {
   const loaded =
     input.bundler === "rslib"
       ? await loadStaticProject(input)
@@ -132,17 +141,43 @@ async function prepare(input: GenerationInput, captureDirectory?: string, regist
     compilerCwd: configuredDts?.cwd,
     generate(
       measure: MeasureGenerationPhase,
+      compiler: CompilerMeasurements,
       inputs?: CompilerOutput,
       staged?: ReturnType<typeof stageTypesOutput>,
     ): Promise<PreparedGeneratedZip> {
-      return captureCompilerProblems(async () => {
+      const runSdk = (options: DtsManagerOptions) => {
+        const { dtsProfile } = compiler;
+        const remote = options.remote;
+        const afterGenerate = remote?.afterGenerate;
+        const generateFromCore = dtsCoreGenerator(mfRequire, remote);
+        const profiled =
+          dtsProfile && remote && afterGenerate
+            ? {
+                ...options,
+                remote: {
+                  ...remote,
+                  afterGenerate(this: unknown, info: unknown) {
+                    return dtsProfile.afterGenerate(() =>
+                      Reflect.apply(afterGenerate, this, [info]),
+                    );
+                  },
+                },
+              }
+            : options;
+        return measure("compileMs", async () => {
+          dtsProfile?.start();
+          try {
+            if (generateFromCore) await generateFromCore(options);
+            else await dts.generateTypesAPI({ dtsManagerOptions: profiled });
+          } finally {
+            dtsProfile?.finish();
+          }
+        });
+      };
+      return captureCompilerProblems(compiler, async () => {
         if (staged) {
           try {
-            await measure("compileMs", () =>
-              dts.generateTypesAPI({
-                dtsManagerOptions: { ...dtsManagerOptions, remote: staged.options },
-              }),
-            );
+            await runSdk({ ...dtsManagerOptions, remote: staged.options });
           } catch (error) {
             const sdkRequire = createRequire(mfRequire.resolve("@module-federation/dts-plugin"));
             const { TEMP_DIR } = sdkRequire("@module-federation/sdk") as { TEMP_DIR: string };
@@ -156,7 +191,11 @@ async function prepare(input: GenerationInput, captureDirectory?: string, regist
               ),
             );
           }
-          return measure("zipMs", () => staged.preparePublication(measure));
+          return measure("zipMs", () =>
+            measure("zipPrepareMs", () =>
+              staged.preparePublication(measure, input.buildArchiveIndex, archiveLog),
+            ),
+          );
         }
         if (apiPath) {
           const stat = lstatSync(apiPath, { throwIfNoEntry: false });
@@ -180,17 +219,21 @@ async function prepare(input: GenerationInput, captureDirectory?: string, regist
                 },
               }
             : dtsManagerOptions;
-          await measure("compileMs", () => dts.generateTypesAPI({ dtsManagerOptions: options }));
+          await runSdk(options);
         } finally {
           if (build) rmSync(build, { recursive: true, force: true });
         }
-        return measure("zipMs", () => generatedZip(zipPath, before, input.appDir));
+        return measure("zipMs", () =>
+          measure("zipPrepareMs", () =>
+            generatedZip(zipPath, before, input.appDir, input.buildArchiveIndex, archiveLog),
+          ),
+        );
       });
     },
   };
 }
 
-export function assertCanGenerate(dtsManagerOptions: unknown): void {
+export function assertCanGenerate(dtsManagerOptions: unknown): asserts dtsManagerOptions {
   if (!dtsManagerOptions) {
     throw new Error(
       `Module Federation 2.9.1 cannot generate federated types for this config. ${REBUILD_HINT}`,
@@ -370,6 +413,24 @@ function loadDts(appDir: string) {
     throw new Error(`Module Federation 2.9.1 dts API cannot generate types. ${REBUILD_HINT}`);
   }
   return { dts: dts as DtsApi, mfRequire };
+}
+
+function dtsCoreGenerator(mfRequire: NodeJS.Require, remote?: CompilerRemoteOptions) {
+  if (!remote || remote.afterGenerate || remote.implementation) return;
+  type Generate = (options: DtsManagerOptions) => Promise<void>;
+  try {
+    // The high-level SDK resolves the project again to compute the arguments for afterGenerate.
+    const core = mfRequire("@module-federation/dts-plugin/core") as {
+      generateTypes?: Generate;
+      generateTypesInChildProcess?: Generate;
+    } | null;
+    const generate = remote.compileInChildProcess
+      ? core?.generateTypesInChildProcess
+      : core?.generateTypes;
+    return typeof generate === "function" ? generate : undefined;
+  } catch {
+    // Older SDKs can still provide the high-level entry point.
+  }
 }
 
 function typesFolderOf(mf: MfOptions): string {
