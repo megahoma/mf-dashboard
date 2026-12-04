@@ -38,6 +38,7 @@ import {
   type LocalGenerationResult,
   type PublicationDecision,
 } from "../models/generate.ts";
+import { readDtsReadProfile } from "./dts-read-overlap.ts";
 import {
   OUTPUT_RECOVERY_RECORD,
   outputRecoveryPrefix,
@@ -352,7 +353,11 @@ function runGenerationProcess(
           );
       } else if (code === 0 && reply) {
         if (deferredStop) reject(deferredStop.reason);
-        else resolve(reply.result);
+        else {
+          const profile = input.profileReadOverlap && readDtsReadProfile(reply.dtsReadProfile);
+          if (profile) reply.result.archive.dtsReadProfile = profile;
+          resolve(reply.result);
+        }
       } else reject(new Error(`Type generator exited (${signal ?? code})`));
     });
     child.send({ ...input, captureDirectory, profileGeneration: archiveLog && true }, (error) => {

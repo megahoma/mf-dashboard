@@ -61,7 +61,9 @@ function finishPublication(error?: string, keepRecovery?: boolean): Promise<void
 async function generate(input: GenerationRequest & { captureDirectory?: string }) {
   process.setSourceMapsEnabled(true);
   const timings = emptyGenerationPhaseTimings();
-  const dtsObserver = input.profileGeneration ? observeDtsPhases(timings) : undefined;
+  const dtsObserver = input.profileGeneration
+    ? observeDtsPhases(timings, input.profileReadOverlap)
+    : undefined;
   const progressPhases = Object.keys(timings);
   const progress = (activePhase?: keyof typeof timings) => {
     process.send!(
@@ -124,6 +126,7 @@ async function generate(input: GenerationRequest & { captureDirectory?: string }
           : undefined,
       ),
       timings,
+      dtsReadProfile: dtsObserver?.readProfile(),
     };
   } catch (error) {
     reply = {

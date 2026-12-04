@@ -6741,6 +6741,7 @@ test("the built-in generator separates the DTS compiler process from plugin and 
     "frozen archive",
     "frozen SDK builtins",
     "frozen native realpath",
+    "frozen TypeScript sys",
     "failed archive",
     "debug disabled",
   ]) {
@@ -6775,24 +6776,28 @@ module.exports = { plugins: [pluginModuleFederation({
 const fs = require("node:fs/promises");
 const { realpathSync, writeFileSync } = require("node:fs");
 const AdmZip = require("adm-zip");
-const inspectTypes = () => {
+const inspectTypes = (checkFailure = false) => {
   if (${mode === "SDK worker" || mode === "frozen SDK builtins"}) {
     const { execFileSync } = require("node:child_process");
     for (const option of ["--showConfig", "--listFilesOnly"]) {
       execFileSync(process.execPath, ["-e", "setTimeout(() => {}, 15)", "--", option]);
     }
   }
-  if (${mode !== "SDK worker"}) {
-    const appRequire = require("module").createRequire(require("node:path").resolve("package.json"));
-    const ts = appRequire("typescript");
-    ts.readConfigFile();
-    ts.parseJsonConfigFileContent();
-    ts.createProgram();
+  const appRequire = require("module").createRequire(require("node:path").resolve("package.json"));
+  const ts = appRequire("typescript");
+  ts.readConfigFile();
+  ts.parseJsonConfigFileContent();
+  const { readFile } = ts.sys;
+  if (checkFailure) {
+    require("node:assert/strict").throws(() => ts.createProgram(true), /fixture scan failed/);
+    if (ts.sys.readFile !== readFile) throw new Error("System method was not restored on failure");
   }
+  ts.createProgram();
+  if (ts.sys.readFile !== readFile) throw new Error("System method was not restored on success");
   if (!realpathSync.native("index.ts").endsWith("index.ts")) throw new Error("Missing input");
 };
 module.exports = async (compile) => {
-  inspectTypes();
+  inspectTypes(${mode === "direct"});
   await fs.cp("index.ts", "copied-types");
   await new Promise(resolve => setTimeout(resolve, 20));
   await compile();
@@ -6904,9 +6909,31 @@ require(${JSON.stringify(sdk)}).inspectTypes();
       fs.writeFileSync(
         path.join(folder, "node_modules/typescript/index.js"),
         `
-const slow = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 12);
-for (const name of ["readConfigFile", "parseJsonConfigFileContent", "createProgram"])
+const slow = (ms = 12) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+for (const name of ["readConfigFile", "parseJsonConfigFileContent"])
   Object.defineProperty(exports, name, { get: () => slow });
+const sys = {
+  readFile(file, encoding) {
+    if (this !== sys || encoding !== "utf8") throw new Error("Invalid readFile call");
+    slow(3);
+    return file;
+  },
+  directoryExists(dir) {
+    if (this !== sys) throw new Error("Invalid directoryExists call");
+    slow(3);
+    return dir !== "unresolved";
+  },
+};
+exports.sys = ${mode === "frozen TypeScript sys"} ? Object.freeze(sys) : sys;
+Object.defineProperty(exports, "createProgram", {
+  get: () => (fail) => {
+    for (const file of ["first.d.ts", "first.d.ts", "second.d.ts"])
+      if (sys.readFile(file, "utf8") !== file) throw new Error("Invalid readFile result");
+    for (const dir of ["types", "unresolved", "unresolved"])
+      if (sys.directoryExists(dir) !== (dir === "types")) throw new Error("Invalid directoryExists result");
+    if (fail) throw new Error("fixture scan failed");
+  },
+});
 `,
       );
       fs.appendFileSync(
@@ -6933,11 +6960,59 @@ require(${JSON.stringify(sdk)});
       });
       const report = await rebuildAllTypes(f.context([app], { log, useBuildCache: false }));
       const line = messages.find((message) => message.startsWith("types.rebuild.all.app")) ?? "";
-      const timing = (phase: string) => {
-        const match = new RegExp(`\\bdts${phase}Ms=(\\d+)`).exec(line);
+      const overlap = messages.find((message) =>
+        message.startsWith("types.rebuild.dts.read-overlap "),
+      );
+      const overlapCategories = messages.filter((message) =>
+        message.startsWith("types.rebuild.dts.read-overlap.category "),
+      );
+      if (mode === "direct" || mode === "SDK worker") {
+        assert.match(overlap ?? "", /apps=1 reads=2 distinctPaths=2 sharedPaths=0 repeatedReads=0/);
+        assert.equal(overlapCategories.length, 3);
+        for (const category of ["node_modules", "source", "@mf-types"])
+          assert.ok(
+            overlapCategories.some((line) =>
+              line.includes(
+                `category=${category} sharedPaths=0 repeatedReads=0 repeatedReadMs=0 matchingReads=0 matchingReadMs=0 changedReads=0 changedReadMs=0`,
+              ),
+            ),
+          );
+      }
+      if (["debug disabled", "unrelated command", "frozen TypeScript sys"].includes(mode)) {
+        assert.equal(overlap, undefined);
+        assert.deepEqual(overlapCategories, []);
+      }
+      const metric = (name: string) => {
+        const match = new RegExp(`\\bdts${name}=(\\d+)`).exec(line);
         assert.ok(match, line);
         return Number(match[1]);
       };
+      const timing = (phase: string) => metric(`${phase}Ms`);
+      if (["debug disabled", "unrelated command", "frozen SDK builtins"].includes(mode)) {
+        assert.doesNotMatch(line, /\bdts(?:CreateProgram|ListFilesOnly)\w+=/);
+      } else {
+        const programs = mode === "direct" ? 2 : 1;
+        const cli = mode === "SDK worker";
+        assert.equal(metric("CreateProgramCalls"), programs);
+        const programMs = timing("CreateProgram");
+        assert.ok(programMs >= programs * 10, line);
+        if (cli) assert.equal(metric("ListFilesOnlyCalls"), 1);
+        else assert.doesNotMatch(line, /\bdtsListFilesOnly/);
+        const listMs = cli ? timing("ListFilesOnly") : 0;
+        if (cli) assert.ok(listMs >= 10, line);
+        assert.ok(Math.abs(timing("DependencyScanBeforeCompiler") - programMs - listMs) <= 1, line);
+        if (mode === "frozen TypeScript sys") {
+          assert.doesNotMatch(line, /\bdtsCreateProgram(?:ReadFile|DirectoryExists)\w+=/);
+        } else {
+          for (const method of ["ReadFile", "DirectoryExists"]) {
+            assert.equal(metric(`CreateProgram${method}UniquePaths`), 2 * programs);
+            assert.equal(metric(`CreateProgram${method}RepeatedCalls`), programs);
+            assert.ok(timing(`CreateProgram${method}Unique`) >= 4 * programs, line);
+            assert.ok(timing(`CreateProgram${method}Repeated`) >= 2 * programs, line);
+          }
+          assert.doesNotMatch(line, /first\.d\.ts|second\.d\.ts|unresolved/);
+        }
+      }
       if (mode === "failed archive") {
         assert.match(report.failed[0]?.reason ?? "", /Cannot write SDK ZIP/);
         assert.deepEqual(report.rebuilt, []);

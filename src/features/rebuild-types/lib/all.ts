@@ -41,6 +41,7 @@ import {
   type MeasureGenerationPhase,
 } from "../models/generate.ts";
 import { runRebuildCommand } from "./command.ts";
+import { createDtsReadOverlap } from "./dts-read-overlap.ts";
 import { generateLocalFederatedTypes } from "./generate.mts";
 import { archiveVerificationLog, generatedZip, zipRevision } from "./generated-zip.ts";
 import { inputsFingerprint, rebuildConfigFingerprint } from "./inputs-fingerprint.ts";
@@ -85,6 +86,8 @@ export async function rebuildAllTypes(
   );
   const { confirmations } = context;
   const log = context.log ?? noLog;
+  const readOverlap =
+    !context.target && log.enabled?.("debug") ? createDtsReadOverlap() : undefined;
   const report = context.report ?? createRebuildAllReport();
   const localConsumers = new Map<string, number>();
   const counted = new Set<string>();
@@ -637,6 +640,7 @@ export async function rebuildAllTypes(
             : undefined,
         cacheBypass,
         buildArchiveIndex,
+        ...(readOverlap && { profileReadOverlap: true }),
         ...(parallel && { parallel }),
       };
       let result: LocalGenerationResult;
@@ -744,6 +748,7 @@ export async function rebuildAllTypes(
         return;
       }
       report.rebuilt.push(app.name);
+      if (result.dtsReadProfile) readOverlap?.addApp(result.dtsReadProfile);
       outcome = "rebuilt";
       status("rebuilt", archive);
     } catch (error) {
@@ -826,6 +831,12 @@ export async function rebuildAllTypes(
     }
   }
   if (interruption) throw interruption.error;
+  const overlap = readOverlap?.result();
+  if (overlap) {
+    log.event("debug", "types.rebuild.dts.read-overlap", overlap.summary);
+    for (const category of overlap.categories)
+      log.event("debug", "types.rebuild.dts.read-overlap.category", category);
+  }
   return report;
 }
 

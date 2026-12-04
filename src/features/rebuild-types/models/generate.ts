@@ -5,6 +5,7 @@ import type { LogFields } from "../../../shared/models/logging.ts";
 import type { SourceProblem } from "../../../shared/models/source-problem.ts";
 import { cliDefaults } from "../config/generate.ts";
 import type { observeDtsPhases } from "../lib/dts-phase-timings.ts";
+import type { DtsReadProfile } from "../lib/dts-read-overlap.ts";
 import type {
   CacheBypass,
   CacheInputFailure,
@@ -98,6 +99,7 @@ export type GenerationInput = {
   allowLocalEnv?: boolean;
   configDirectory?: ConfigDirectory;
   buildArchiveIndex?: true;
+  profileReadOverlap?: true;
 };
 
 export type LocalGenerationInput = GenerationInput & {
@@ -107,10 +109,42 @@ export type LocalGenerationInput = GenerationInput & {
   cacheBypass?: CacheBypass;
 };
 
+export const DTS_PROGRAM_IO_OPERATIONS = [
+  "fileExists",
+  "readFile",
+  "directoryExists",
+  "readDirectory",
+  "getDirectories",
+  "realpath",
+] as const;
+const dtsProgramIoMetrics = ["UniquePaths", "RepeatedCalls", "UniqueMs", "RepeatedMs"] as const;
+type DtsProgramIoOperation = (typeof DTS_PROGRAM_IO_OPERATIONS)[number];
+type DtsProgramIoMetric = (typeof dtsProgramIoMetrics)[number];
+
+export function dtsProgramIoField(
+  operation: DtsProgramIoOperation,
+  metric: DtsProgramIoMetric,
+): `dtsCreateProgram${Capitalize<DtsProgramIoOperation>}${DtsProgramIoMetric}` {
+  const name =
+    `${operation[0].toUpperCase()}${operation.slice(1)}` as Capitalize<DtsProgramIoOperation>;
+  return `dtsCreateProgram${name}${metric}`;
+}
+
+export const DTS_DEPENDENCY_SCAN_DIAGNOSTICS = [
+  "dtsCreateProgramMs",
+  "dtsCreateProgramCalls",
+  "dtsListFilesOnlyMs",
+  "dtsListFilesOnlyCalls",
+  ...DTS_PROGRAM_IO_OPERATIONS.flatMap((operation) =>
+    dtsProgramIoMetrics.map((metric) => dtsProgramIoField(operation, metric)),
+  ),
+] as const;
+
 export const DTS_PHASE_TIMINGS = [
   "dtsBeforeCompilerMs",
   "dtsTsConfigBeforeCompilerMs",
   "dtsDependencyScanBeforeCompilerMs",
+  ...DTS_DEPENDENCY_SCAN_DIAGNOSTICS,
   "dtsRealpathBeforeCompilerMs",
   "dtsRemoteTypesCopyMs",
   "dtsDeclarationsMs",
@@ -171,6 +205,7 @@ export type LocalGenerationResult = LocalGeneratedZip & {
   cacheReason?: CacheReason;
   cacheDetail?: CacheInputFailure;
   timings?: GenerationTimings;
+  dtsReadProfile?: DtsReadProfile;
 };
 
 export type GenerationRequest = (GenerationInput | LocalGenerationInput) & {
@@ -188,7 +223,7 @@ export type GenerationProgress = {
 };
 
 export type GenerationReply = (
-  | { result: GenerationResult }
+  | { result: GenerationResult; dtsReadProfile?: DtsReadProfile }
   | {
       error: string;
       details?: DiagnosticDetails;

@@ -1,7 +1,14 @@
 import Module from "node:module";
 import { performance } from "node:perf_hooks";
 import { isRecord } from "../../../shared/lib/record.ts";
-import { DTS_PHASE_TIMINGS, type DtsPhaseTimings } from "../models/generate.ts";
+import {
+  DTS_DEPENDENCY_SCAN_DIAGNOSTICS,
+  DTS_PHASE_TIMINGS,
+  DTS_PROGRAM_IO_OPERATIONS,
+  dtsProgramIoField,
+  type DtsPhaseTimings,
+} from "../models/generate.ts";
+import { createDtsReadProfile } from "./dts-read-overlap.ts";
 
 const SDK_IMPLEMENTATION =
   /[\\/]@module-federation[\\/]dts-plugin[\\/]dist[\\/]expose-rpc(?:-[^\\/]+)?\.[cm]?js$/;
@@ -36,7 +43,8 @@ function replaceableZipMethod<Key extends keyof ZipBuilder>(
   }
 }
 
-export function observeDtsPhases(timings: DtsPhaseTimings) {
+export function observeDtsPhases(timings: DtsPhaseTimings, profileReadOverlap = false) {
+  const readProfile = profileReadOverlap ? createDtsReadProfile() : undefined;
   // The host and the SDK worker share this monotonic clock.
   const now = () => Math.floor(Number(process.hrtime.bigint()) / 1e6);
   const markers: { compilerStartedAt?: number; zipFinishedAt?: number } = {};
@@ -45,12 +53,14 @@ export function observeDtsPhases(timings: DtsPhaseTimings) {
   let archivedFolder: string | undefined;
   let apiTypesFile: string | undefined;
   const fractionalMs: DtsPhaseTimings = {};
-  const add = (phase: keyof DtsPhaseTimings, since: number) => {
-    const elapsed = performance.now() - since + (fractionalMs[phase] ?? 0);
+  const addDuration = (phase: keyof DtsPhaseTimings, duration: number) => {
+    const elapsed = duration + (fractionalMs[phase] ?? 0);
     const rounded = Math.round(elapsed);
     fractionalMs[phase] = elapsed - rounded;
     timings[phase] = (timings[phase] ?? 0) + rounded;
   };
+  const add = (phase: keyof DtsPhaseTimings, since: number) =>
+    addDuration(phase, performance.now() - since);
   const prepPhase = (kind: "TsConfig" | "DependencyScan" | "Realpath") => {
     if (startedAt === undefined) return;
     if (markers.zipFinishedAt !== undefined) return `dts${kind}AfterZipMs` as const;
@@ -65,6 +75,77 @@ export function observeDtsPhases(timings: DtsPhaseTimings) {
       add(phase, since);
     }
   };
+  const measureDependencyScan = <T>(
+    source: "dtsCreateProgram" | "dtsListFilesOnly",
+    run: () => T,
+    typescript?: Record<string, unknown>,
+  ): T => {
+    const phase = prepPhase("DependencyScan");
+    if (phase !== "dtsDependencyScanBeforeCompilerMs") return measureSync(phase, run);
+    const measured = () => {
+      const since = performance.now();
+      try {
+        return run();
+      } finally {
+        const duration = performance.now() - since;
+        addDuration(phase, duration);
+        addDuration(`${source}Ms`, duration);
+        const calls = `${source}Calls` as const;
+        timings[calls] = (timings[calls] ?? 0) + 1;
+      }
+    };
+    const sys = typescript?.sys;
+    if (!isRecord(sys)) return measured();
+
+    // The SDK uses the default compiler host. Observe its system methods only during this call.
+    const restore: [string, PropertyDescriptor][] = [];
+    try {
+      for (const operation of DTS_PROGRAM_IO_OPERATIONS) {
+        const descriptor = Object.getOwnPropertyDescriptor(sys, operation);
+        if (
+          !descriptor ||
+          typeof descriptor.value !== "function" ||
+          (!descriptor.configurable && !descriptor.writable)
+        )
+          continue;
+        const original = descriptor.value as (...args: unknown[]) => unknown;
+        const paths = new Set<string>();
+        const uniqueCalls = dtsProgramIoField(operation, "UniquePaths");
+        const repeatedCalls = dtsProgramIoField(operation, "RepeatedCalls");
+        const uniqueMs = dtsProgramIoField(operation, "UniqueMs");
+        const repeatedMs = dtsProgramIoField(operation, "RepeatedMs");
+        Object.defineProperty(sys, operation, {
+          ...descriptor,
+          value: function (this: unknown, ...args: unknown[]) {
+            const path = args[0];
+            if (typeof path !== "string") return Reflect.apply(original, this, args);
+            timings[repeatedCalls] ??= 0;
+            timings[repeatedMs] ??= 0;
+            const repeated = paths.has(path);
+            if (!repeated) paths.add(path);
+            const calls = repeated ? repeatedCalls : uniqueCalls;
+            timings[calls] = (timings[calls] ?? 0) + 1;
+            const since = performance.now();
+            let result: unknown;
+            try {
+              result = Reflect.apply(original, this, args);
+              return result;
+            } finally {
+              const duration = performance.now() - since;
+              addDuration(repeated ? repeatedMs : uniqueMs, duration);
+              if (operation === "readFile" && typeof result === "string")
+                readProfile?.record(path, result, duration);
+            }
+          },
+        });
+        restore.push([operation, descriptor]);
+      }
+      return measured();
+    } finally {
+      for (const [operation, descriptor] of restore)
+        Object.defineProperty(sys, operation, descriptor);
+    }
+  };
   const observeTypeScript = (dependency: unknown) => {
     if (!isRecord(dependency)) return dependency;
     // TypeScript 5 exposes these methods through read-only getters.
@@ -77,8 +158,12 @@ export function observeDtsPhases(timings: DtsPhaseTimings) {
       const method = dependency[key];
       if (typeof method === "function") {
         Object.defineProperty(observed, key, {
-          value: (...args: unknown[]) =>
-            measureSync(prepPhase(kind), () => Reflect.apply(method, dependency, args)),
+          value: (...args: unknown[]) => {
+            const run = () => Reflect.apply(method, dependency, args);
+            return key === "createProgram"
+              ? measureDependencyScan("dtsCreateProgram", run, dependency)
+              : measureSync(prepPhase(kind), run);
+          },
         });
       }
     }
@@ -119,9 +204,10 @@ export function observeDtsPhases(timings: DtsPhaseTimings) {
                   ? "DependencyScan"
                   : undefined
               : undefined;
-            return measureSync(kind && prepPhase(kind), () =>
-              Reflect.apply(target.execFileSync, target, args),
-            );
+            const run = () => Reflect.apply(target.execFileSync, target, args);
+            return kind === "DependencyScan"
+              ? measureDependencyScan("dtsListFilesOnly", run)
+              : measureSync(kind && prepPhase(kind), run);
           };
         },
       });
@@ -242,6 +328,9 @@ export function observeDtsPhases(timings: DtsPhaseTimings) {
   return {
     timings,
     markers,
+    profileReadOverlap,
+    readProfile: () =>
+      markers.compilerStartedAt === undefined ? undefined : readProfile?.result(),
     start() {
       startedAt = now();
     },
@@ -259,8 +348,9 @@ export function observeDtsPhases(timings: DtsPhaseTimings) {
         add("dtsAfterGenerateMs", since);
       }
     },
-    workerReply(phases: unknown, workerMarkers: unknown) {
+    workerReply(phases: unknown, workerMarkers: unknown, workerReads?: unknown) {
       if (startedAt === undefined) return;
+      readProfile?.merge(workerReads);
       if (isRecord(phases)) {
         for (const phase of DTS_PHASE_TIMINGS) {
           const value = phases[phase];
@@ -292,6 +382,7 @@ export function observeDtsPhases(timings: DtsPhaseTimings) {
       else {
         delete timings.dtsTsConfigBeforeCompilerMs;
         delete timings.dtsDependencyScanBeforeCompilerMs;
+        for (const phase of DTS_DEPENDENCY_SCAN_DIAGNOSTICS) delete timings[phase];
         delete timings.dtsRealpathBeforeCompilerMs;
         delete timings.dtsRemoteTypesCopyMs;
       }

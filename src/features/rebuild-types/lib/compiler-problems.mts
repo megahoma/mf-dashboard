@@ -17,6 +17,7 @@ export const COMPILER_OUTPUT_LIMIT = 1024 * 1024;
 const SDK_WORKER = /^fork-generate-dts\.[cm]?js$/;
 const OBSERVE_SDK_WORKER = "MF_DASHBOARD_OBSERVE_SDK_COMPILER";
 const PROFILE_SDK_PHASES = "MF_DASHBOARD_PROFILE_SDK_PHASES";
+const PROFILE_SDK_READ_OVERLAP = "MF_DASHBOARD_PROFILE_SDK_READ_OVERLAP";
 const SDK_COMPILER_PROJECT =
   /[\\/]node_modules[\\/]\.federation[\\/]tsconfig\.[0-9a-f]{32}\.json$/i;
 
@@ -120,7 +121,10 @@ export function observeSdkWorker(): boolean {
     return false;
   let problems: SourceProblem[] | undefined;
   let compilerProcessMs: number | undefined;
-  const dtsObserver = process.env[PROFILE_SDK_PHASES] === "1" ? observeDtsPhases({}) : undefined;
+  const dtsObserver =
+    process.env[PROFILE_SDK_PHASES] === "1"
+      ? observeDtsPhases({}, process.env[PROFILE_SDK_READ_OVERLAP] === "1")
+      : undefined;
   dtsObserver?.start();
   observeCompiler(
     (errors) => {
@@ -151,6 +155,7 @@ export function observeSdkWorker(): boolean {
             ...(dtsObserver && {
               mfDashboardDtsPhases: dtsObserver.timings,
               mfDashboardDtsMarkers: dtsObserver.markers,
+              mfDashboardDtsReads: dtsObserver.readProfile(),
             }),
           }
         : message;
@@ -203,6 +208,7 @@ export async function captureCompilerProblems<T>(
         ...(settings?.env ?? process.env),
         [OBSERVE_SDK_WORKER]: String(timingFd),
         [PROFILE_SDK_PHASES]: compiler.dtsProfile ? "1" : "0",
+        [PROFILE_SDK_READ_OVERLAP]: compiler.dtsProfile?.profileReadOverlap ? "1" : "0",
       },
     });
     let reportedMs: number | undefined;
@@ -233,6 +239,7 @@ export async function captureCompilerProblems<T>(
           mfDashboardCompilerProcessMs?: number;
           mfDashboardDtsPhases?: unknown;
           mfDashboardDtsMarkers?: unknown;
+          mfDashboardDtsReads?: unknown;
         } | null,
       ) => {
         if (message?.mfDashboardCompilerProblems?.length)
@@ -241,6 +248,7 @@ export async function captureCompilerProblems<T>(
         compiler.dtsProfile?.workerReply(
           message?.mfDashboardDtsPhases,
           message?.mfDashboardDtsMarkers,
+          message?.mfDashboardDtsReads,
         );
       },
     );
