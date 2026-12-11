@@ -28,7 +28,12 @@ import type {
   RsbuildConfigExport,
 } from "../models/generate.ts";
 import type { CompilerOutput, CompilerRemoteOptions } from "../models/compiler-inputs.ts";
-import { generatedZip, type stageTypesOutput, zipRevision } from "./generated-zip.ts";
+import {
+  generatedZip,
+  repairCompilerReplay,
+  type stageTypesOutput,
+  zipRevision,
+} from "./generated-zip.ts";
 
 export async function prepareGeneration(
   input: GenerationInput,
@@ -145,7 +150,10 @@ async function prepare(
       inputs?: CompilerOutput,
       staged?: ReturnType<typeof stageTypesOutput>,
     ): Promise<PreparedGeneratedZip> {
+      const emitConfig = inputs?.emitConfig;
       const runSdk = (options: DtsManagerOptions) => {
+        if (emitConfig)
+          options = { ...options, remote: { ...options.remote, tsConfigPath: emitConfig.path } };
         const { dtsProfile } = compiler;
         const remote = options.remote;
         const afterGenerate = remote?.afterGenerate;
@@ -189,6 +197,7 @@ async function prepare(
                 "node_modules",
                 TEMP_DIR,
               ),
+              emitConfig?.path,
             );
           }
           return measure("zipMs", () =>
@@ -220,6 +229,16 @@ async function prepare(
               }
             : dtsManagerOptions;
           await runSdk(options);
+        } catch (error) {
+          if (emitConfig)
+            throw repairCompilerReplay(
+              error,
+              emitConfig.compilerDirectory,
+              emitConfig.path,
+              emitConfig.original,
+              false,
+            );
+          throw error;
         } finally {
           if (build) rmSync(build, { recursive: true, force: true });
         }

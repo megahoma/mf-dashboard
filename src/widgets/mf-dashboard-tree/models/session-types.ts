@@ -172,4 +172,6 @@ export type WorkspaceSettings = DashboardSettings & {
   typesAutoCheck: boolean;
   buildConcurrency: number;
   useBuildCache: boolean;
+  experimentalTsPatchCache: boolean;
+  experimentalTspcApi: boolean;
 };

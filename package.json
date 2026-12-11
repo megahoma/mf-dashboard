@@ -1327,6 +1327,16 @@
           "default": true,
           "description": "%configuration.types.useBuildCache%"
         },
+        "mf-dashboard.types.experimentalTsPatchCache": {
+          "type": "boolean",
+          "default": false,
+          "description": "%configuration.types.experimentalTsPatchCache%"
+        },
+        "mf-dashboard.types.experimentalTspcApi": {
+          "type": "boolean",
+          "default": false,
+          "description": "%configuration.types.experimentalTspcApi%"
+        },
         "mf-dashboard.types.autoCheck": {
           "type": "boolean",
           "default": false,

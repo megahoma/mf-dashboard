@@ -241,6 +241,55 @@ export async function generatedZip(
   return zip;
 }
 
+export function repairCompilerReplay(
+  error: unknown,
+  configDirectory: string,
+  tsConfigPath: string,
+  originalConfig: string,
+  staged: boolean,
+): unknown {
+  const message = errorMessage(error);
+  const args = /^args: (.+)$/m.exec(message)?.[1];
+  if (!message.includes("#TYPE-001") || !args) return error;
+  try {
+    const command = (JSON.parse(args) as { cmd?: string }).cmd;
+    const argument = command?.match(/ --project (.+)$/)?.[1];
+    if (!argument) throw new Error("Compiler project path unavailable");
+    const file = argument.startsWith('"') ? String(JSON.parse(argument)) : argument;
+    if (
+      !path.isAbsolute(file) ||
+      realpathSync.native(path.dirname(file)) !== realpathSync.native(configDirectory) ||
+      !/^tsconfig\.[a-f\d]{32}\.json$/.test(path.basename(file))
+    )
+      throw new Error("Unexpected compiler project path");
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("Unexpected compiler project file");
+    const config = JSON.parse(readFileSync(file, "utf8"));
+    if (config.extends !== tsConfigPath) throw new Error("Unexpected compiler project base");
+    config.extends = originalConfig;
+    // Replay diagnostics without putting new files in the removed staging tree.
+    if (staged) {
+      const outDir = `${file}.output`;
+      Object.assign(config.compilerOptions, {
+        outDir,
+        declarationDir: outDir,
+        tsBuildInfoFile: `${file}.tsbuildinfo`,
+      });
+    }
+    writeFileSync(file, JSON.stringify(config));
+    return error;
+  } catch {
+    return new Error(
+      message
+        .split(/\r?\n/)
+        .filter((line) => !line.startsWith("args: "))
+        .join("\n")
+        .replace(" Execute the below cmd to reproduce and fix the error.", ""),
+      { cause: error },
+    );
+  }
+}
+
 export function stageTypesOutput(
   remote: CompilerRemoteOptions,
   zipPath: string,
@@ -344,46 +393,8 @@ export function stageTypesOutput(
       directory,
       options,
       dispose,
-      repairReplay(error: unknown, configDirectory: string): unknown {
-        const message = errorMessage(error);
-        const args = /^args: (.+)$/m.exec(message)?.[1];
-        if (!message.includes("#TYPE-001") || !args) return error;
-        try {
-          const command = (JSON.parse(args) as { cmd?: string }).cmd;
-          const argument = command?.match(/ --project (.+)$/)?.[1];
-          if (!argument) throw new Error("Compiler project path unavailable");
-          const file = argument.startsWith('"') ? String(JSON.parse(argument)) : argument;
-          if (
-            !path.isAbsolute(file) ||
-            realpathSync.native(path.dirname(file)) !== realpathSync.native(configDirectory) ||
-            !/^tsconfig\.[a-f\d]{32}\.json$/.test(path.basename(file))
-          )
-            throw new Error("Unexpected compiler project path");
-          const stat = lstatSync(file);
-          if (!stat.isFile() || stat.nlink !== 1)
-            throw new Error("Unexpected compiler project file");
-          const config = JSON.parse(readFileSync(file, "utf8"));
-          if (config.extends !== tsConfigPath) throw new Error("Unexpected compiler project base");
-          config.extends = originalConfig;
-          // Replay diagnostics without putting new files in the removed staging tree.
-          const outDir = `${file}.output`;
-          Object.assign(config.compilerOptions, {
-            outDir,
-            declarationDir: outDir,
-            tsBuildInfoFile: `${file}.tsbuildinfo`,
-          });
-          writeFileSync(file, JSON.stringify(config));
-          return error;
-        } catch {
-          return new Error(
-            message
-              .split(/\r?\n/)
-              .filter((line) => !line.startsWith("args: "))
-              .join("\n")
-              .replace(" Execute the below cmd to reproduce and fix the error.", ""),
-            { cause: error },
-          );
-        }
+      repairReplay(error: unknown, configDirectory: string, emitPath = tsConfigPath): unknown {
+        return repairCompilerReplay(error, configDirectory, emitPath, originalConfig, true);
       },
       async preparePublication(
         measure: MeasureGenerationPhase,

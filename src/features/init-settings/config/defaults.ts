@@ -8,6 +8,8 @@ export const WORKSPACE_DEFAULTS = {
   "mf-dashboard.types.autoCheck": false,
   "mf-dashboard.types.buildConcurrency": 1,
   "mf-dashboard.types.useBuildCache": true,
+  "mf-dashboard.types.experimentalTsPatchCache": false,
+  "mf-dashboard.types.experimentalTspcApi": false,
   "mf-dashboard.terminal.reveal": true,
   "mf-dashboard.commands.rebuildTypes": "",
   "mf-dashboard.commands.refetchTypes": "",

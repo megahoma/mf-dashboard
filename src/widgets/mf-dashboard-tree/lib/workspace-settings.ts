@@ -40,6 +40,12 @@ export function readWorkspaceSettings(): WorkspaceSettings {
     useBuildCache:
       config.get<boolean>("types.useBuildCache") ??
       WORKSPACE_DEFAULTS["mf-dashboard.types.useBuildCache"],
+    experimentalTsPatchCache:
+      config.get<boolean>("types.experimentalTsPatchCache") ??
+      WORKSPACE_DEFAULTS["mf-dashboard.types.experimentalTsPatchCache"],
+    experimentalTspcApi:
+      (config.get<boolean>("types.experimentalTspcApi") ??
+        WORKSPACE_DEFAULTS["mf-dashboard.types.experimentalTspcApi"]) === true,
     typesSettleMs: finiteNumber(
       config.get("typesSettleMs"),
       WORKSPACE_DEFAULTS["mf-dashboard.typesSettleMs"],

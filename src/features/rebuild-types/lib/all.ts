@@ -1,5 +1,8 @@
 import { lstatSync, realpathSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import {
   EMPTY_TYPES_FINGERPRINT,
   createLocalTypesInstallBatch,
@@ -8,7 +11,6 @@ import {
   sourceIdentityAsync,
   type LocalTypesInstallTimings,
 } from "../../../entities/federated-types/index.ts";
-import { ARCHIVE_VERIFY_PROFILE_EVENT } from "../../../entities/federated-types/models/install.ts";
 import {
   readModeEnv,
   remoteLink,
@@ -20,7 +22,7 @@ import { errorMessage } from "../../../shared/lib/errors.ts";
 import { sha256 } from "../../../shared/lib/fingerprint.ts";
 import { resolveLogFields, safeError } from "../../../shared/lib/logging.ts";
 import { readZipSnapshot } from "../../../shared/lib/zip.ts";
-import { DiagnosticError } from "../../../shared/models/diagnostic-error.ts";
+import { DiagnosticError, diagnosticFields } from "../../../shared/models/diagnostic-error.ts";
 import type { LogContext } from "../../../shared/models/logging.ts";
 import { LocatedError } from "../../../shared/models/source-problem.ts";
 import { dependencyTypesTarget, installRemoteTypes } from "../../refetch-types/index.ts";
@@ -42,9 +44,10 @@ import {
   type MeasureGenerationPhase,
 } from "../models/generate.ts";
 import { runRebuildCommand } from "./command.ts";
+import { usesTsPatch } from "./compiler-inputs.ts";
 import { createDtsReadOverlap } from "./dts-read-overlap.ts";
 import { generateLocalFederatedTypes } from "./generate.mts";
-import { archiveVerificationLog, generatedZip, zipRevision } from "./generated-zip.ts";
+import { generatedZip, zipRevision } from "./generated-zip.ts";
 import { inputsFingerprint, rebuildConfigFingerprint } from "./inputs-fingerprint.ts";
 import { workspaceTypesPlan } from "./workspace-plan.ts";
 
@@ -149,7 +152,11 @@ export async function rebuildAllTypes(
     if (snapshot !== current) throw new Error(CHANGED_CONFIG);
   };
   let dirty = false;
-  const concurrency = buildConcurrency(context, order);
+  const { concurrency, serialReason } = buildConcurrency(context, order);
+  const experimentalTsPatchCache = context.experimentalTsPatchCache === true;
+  const experimentalTspcApi = context.experimentalTspcApi === true;
+  let tsPatchCacheRoot: string | undefined;
+  const buildsStarted = performance.now();
   log.event("info", "types.rebuild.all.plan", {
     apps: order.length,
     cycles: cycles.size,
@@ -157,7 +164,11 @@ export async function rebuildAllTypes(
     durationMs: Date.now() - planStarted,
     target: context.target,
     concurrency,
+    requestedConcurrency: context.buildConcurrency ?? 1,
+    serialReason,
     useBuildCache: context.useBuildCache !== false,
+    experimentalTsPatchCache,
+    experimentalTspcApi,
   });
   const started = new Set<string>();
   let nextIndex = 0;
@@ -177,7 +188,8 @@ export async function rebuildAllTypes(
       context.status?.([{ app: name, settingsKey: app.settingsKey, status: "queued" }]);
     }
     if (!cycles.has(name)) for (const dependency of dependencies) await build(dependency);
-    await buildReady(node);
+    const retry = await buildReady(node);
+    if (retry) await buildReady(node, false, retry);
   }
 
   type PreparedDependencies = {
@@ -208,9 +220,15 @@ export async function rebuildAllTypes(
     node: (typeof order)[number],
     parallel = false,
     retry?: BuildRetry,
+    exclusiveSlot?: true,
   ): Promise<BuildRetry | void> {
     signal?.throwIfAborted();
     const { app, generate, links, dependencies } = node;
+    const isolated =
+      parallel ||
+      (!retry &&
+        tsPatchCacheRoot !== undefined &&
+        usesTsPatch({ compilerInstance: app.compilerInstance ?? undefined }));
     const index = retry?.index ?? nextIndex++;
     const total = planned.size;
     const installedAliases = retry?.installedAliases ?? [];
@@ -251,6 +269,7 @@ export async function rebuildAllTypes(
             inputCompilerMs: (previous.inputCompilerMs ?? 0) + (timings.inputCompilerMs ?? 0),
             inputHashMs: (previous.inputHashMs ?? 0) + (timings.inputHashMs ?? 0),
             inputRuntimeMs: (previous.inputRuntimeMs ?? 0) + (timings.inputRuntimeMs ?? 0),
+            inputSdkConfigMs: sumOptional(previous.inputSdkConfigMs, timings.inputSdkConfigMs),
             compileMs: previous.compileMs + timings.compileMs,
             compilerProcessMs: sumOptional(previous.compilerProcessMs, timings.compilerProcessMs),
             zipMs: previous.zipMs + timings.zipMs,
@@ -321,6 +340,7 @@ export async function rebuildAllTypes(
         inputCompilerMs: generation?.inputCompilerMs,
         inputHashMs: generation?.inputHashMs,
         inputRuntimeMs: generation?.inputRuntimeMs,
+        inputSdkConfigMs: generation?.inputSdkConfigMs,
         stagedCleanupMs: generation?.stagedCleanupMs,
         workerStartupMs: generationTimings?.workerStartupMs,
         workerExitMs: generationTimings?.workerExitMs,
@@ -442,7 +462,7 @@ export async function rebuildAllTypes(
                 beforeReplace: resolveTarget,
                 log: preparationLog,
                 timings,
-                captureZipRevision: parallel,
+                captureZipRevision: isolated,
                 confirmedFilesFingerprint:
                   sameRemote && previous.zipHash === zip.zipHash
                     ? previous.filesFingerprint
@@ -452,7 +472,7 @@ export async function rebuildAllTypes(
               zip,
             );
             if (isShared(name)) delete zip.archiveIndex;
-            if (parallel)
+            if (isolated)
               localArchives.set(zip.zipPath, {
                 zipHash: installed.zipHash,
                 revision: installed.zipRevision ?? null,
@@ -648,9 +668,11 @@ export async function rebuildAllTypes(
       const archiveLog =
         log.enabled?.("debug") === false
           ? undefined
-          : archiveVerificationLog((profile) => {
-              log.event("debug", ARCHIVE_VERIFY_PROFILE_EVENT, { app: app.name, ...profile });
-            });
+          : ({
+              ...log,
+              event: (level, event, fields) =>
+                log.event(level, event, { app: app.name, ...resolveLogFields(fields) }),
+            } satisfies LogContext);
       const generation: LocalGenerationInput = {
         appDir: app.folder,
         name: app.name,
@@ -672,11 +694,29 @@ export async function rebuildAllTypes(
             : undefined,
         cacheBypass,
         buildArchiveIndex,
+        experimentalTspcApi,
         ...(readOverlap && { profileReadOverlap: true }),
-        ...(parallel && { parallel }),
+        ...(isolated && { parallel: true }),
+        ...(isolated && tsPatchCacheRoot && { tsPatchCacheRoot }),
+        ...(exclusiveSlot && { exclusiveSlot }),
       };
-      let result: LocalGenerationResult;
+      let result: LocalGenerationResult | undefined;
       const generateStarted = Date.now();
+      const attemptStarted = performance.now();
+      const mode = retry
+        ? "exclusive-retry"
+        : exclusiveSlot
+          ? "exclusive"
+          : parallel
+            ? "parallel"
+            : isolated
+              ? "isolated-serial"
+              : "serial";
+      const attempt = { app: app.name, mode };
+      log.event("debug", "types.rebuild.all.generation.started", {
+        ...attempt,
+        elapsedMs: Math.round(attemptStarted - buildsStarted),
+      });
       try {
         if (customZipPath !== null) {
           const timings = (commandTimings = emptyGenerationPhaseTimings());
@@ -710,6 +750,14 @@ export async function rebuildAllTypes(
         }
       } finally {
         phases.generateMs += Date.now() - generateStarted;
+        const finished = performance.now();
+        log.event("debug", "types.rebuild.all.generation.finished", {
+          ...attempt,
+          elapsedMs: Math.round(finished - buildsStarted),
+          durationMs: Math.round(finished - attemptStarted),
+          succeeded: result !== undefined,
+          cached: result?.current,
+        });
         context.typesDirectoryChanged?.(app.name);
       }
       const { current, timings } = result;
@@ -791,15 +839,22 @@ export async function rebuildAllTypes(
       }
       if (
         !signal?.aborted &&
-        parallel &&
+        isolated &&
         generationAttempted &&
         error instanceof DiagnosticError &&
         error.details.reason === "parallel-output"
       ) {
         const durationMs = buildDuration();
+        const { parallelCheck, exitCode, errorCode, npxReplyLines, npxEndLine } =
+          diagnosticFields(error);
         log.event("debug", "types.rebuild.all.exclusive", {
           app: app.name,
           reason: "parallel-output",
+          check: parallelCheck,
+          exitCode,
+          errorCode,
+          npxReplyLines,
+          npxEndLine,
         });
         // Keep the first attempt's timings if the build is cancelled while waiting to retry.
         status("queued");
@@ -829,16 +884,51 @@ export async function rebuildAllTypes(
   }
   let interruption: { error: unknown } | undefined;
   try {
+    if (
+      experimentalTsPatchCache &&
+      !context.rebuildCommand.trim() &&
+      order.filter(
+        ({ app, generate }) =>
+          generate && usesTsPatch({ compilerInstance: app.compilerInstance ?? undefined }),
+      ).length > 1
+    ) {
+      try {
+        const startedAt = performance.now();
+        tsPatchCacheRoot = await mkdtemp(path.join(tmpdir(), "mf-tspc-cache-"));
+        log.event("debug", "types.rebuild.tspc-cache.batch", {
+          action: "opened",
+          durationMs: Math.round(performance.now() - startedAt),
+        });
+      } catch {
+        log.event("debug", "types.rebuild.tspc-cache.batch", {
+          action: "fallback",
+          reason: "cache-directory-unavailable",
+        });
+      }
+    }
     if (concurrency === 1) {
       for (const { app } of order) await build(app.name);
     } else {
       const run = buildQueue(concurrency);
       const builds = new Map<string, Promise<void>>();
+      const roots = order.filter(({ dependencies }) => dependencies.length === 0);
+      const producers = new Set(order.flatMap(({ dependencies }) => dependencies));
+      const sinks = order.filter(({ app }) => !producers.has(app.name));
       for (const node of order) {
         const dependencies = cycles.has(node.app.name) ? [] : node.dependencies;
         const ready = Promise.all(dependencies.map((name) => builds.get(name)));
         const result = ready.then(async () => {
-          const retry = await run(() => buildReady(node, true));
+          // A sole root or sink in this DAG cannot be ready alongside another job.
+          const exclusiveSlot =
+            cycles.size === 0 &&
+            conflicts.size === 0 &&
+            node.app.compilerInstance === "tspc" &&
+            ((roots.length === 1 && roots[0] === node) ||
+              (sinks.length === 1 && sinks[0] === node));
+          const retry = await run(
+            () => buildReady(node, true, undefined, exclusiveSlot || undefined),
+            exclusiveSlot ? concurrency : 1,
+          );
           if (retry) await run(() => buildReady(node, false, retry), concurrency);
         });
         builds.set(node.app.name, result);
@@ -852,6 +942,21 @@ export async function rebuildAllTypes(
   } catch (error) {
     if (!signal?.aborted) throw error;
     if (error !== signal.reason) interruption = { error };
+  } finally {
+    if (tsPatchCacheRoot) {
+      const startedAt = performance.now();
+      await rm(tsPatchCacheRoot, { recursive: true, force: true }).then(
+        () =>
+          log.event("debug", "types.rebuild.tspc-cache.batch", {
+            action: "cleaned",
+            durationMs: Math.round(performance.now() - startedAt),
+          }),
+        () =>
+          log.event("debug", "types.rebuild.tspc-cache.batch", {
+            action: "cleanup-failed",
+          }),
+      );
+    }
   }
   context.onFinishing?.();
   if (dirty) {
@@ -875,17 +980,16 @@ export async function rebuildAllTypes(
 function buildConcurrency(
   context: RebuildAllContext,
   order: ReturnType<typeof workspaceTypesPlan>["order"],
-): number {
+) {
   const limit = context.buildConcurrency ?? 1;
+  if (!Number.isSafeInteger(limit) || limit <= 1)
+    return { concurrency: 1, serialReason: "concurrency-setting" };
+  if (order.length < 2) return { concurrency: 1, serialReason: "fewer-than-two-apps" };
   // Shell commands can write outside their app, and a manifest fallback can introduce another dependency.
-  if (
-    !Number.isSafeInteger(limit) ||
-    limit <= 1 ||
-    context.rebuildCommand.trim() ||
-    context.refetchCommand.trim() ||
-    order.some(({ links }) => links.some(({ fallback }) => fallback !== undefined))
-  )
-    return 1;
+  if (context.rebuildCommand.trim() || context.refetchCommand.trim())
+    return { concurrency: 1, serialReason: "custom-command" };
+  if (order.some(({ links }) => links.some(({ fallback }) => fallback !== undefined)))
+    return { concurrency: 1, serialReason: "manifest-fallback" };
   try {
     const roots = order
       .map(({ app }) => {
@@ -894,11 +998,12 @@ function buildConcurrency(
         return key.endsWith(path.sep) ? key : key + path.sep;
       })
       .sort();
-    if (roots.some((root, index) => index > 0 && root.startsWith(roots[index - 1]))) return 1;
+    if (roots.some((root, index) => index > 0 && root.startsWith(roots[index - 1])))
+      return { concurrency: 1, serialReason: "overlapping-apps" };
   } catch {
-    return 1;
+    return { concurrency: 1, serialReason: "unresolved-app-path" };
   }
-  return Math.max(1, Math.min(limit, order.length));
+  return { concurrency: Math.min(limit, order.length) };
 }
 
 function buildQueue(limit: number) {

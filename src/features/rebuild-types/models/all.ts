@@ -11,6 +11,8 @@ export type RebuildAllContext = {
   target?: string;
   buildConcurrency?: number;
   useBuildCache?: boolean;
+  experimentalTsPatchCache?: boolean;
+  experimentalTspcApi?: boolean;
   confirmations: ConfirmationStore;
   envMode: string;
   rebuildCommand: string;

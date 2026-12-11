@@ -51,7 +51,11 @@ export async function listCacheInputs(
         mapComponentsToExpose: Record<string, string>;
       };
     };
-    const { tsConfig, mapComponentsToExpose } = retrieveRemoteConfig(remote);
+    const { tsConfig, mapComponentsToExpose } = await measure(
+      "inputSdkConfigMs",
+      async () => retrieveRemoteConfig(remote),
+      "cache-sdk-config",
+    );
     const sdkRequire = createRequire(mfRequire.resolve("@module-federation/dts-plugin"));
     const { TEMP_DIR } = sdkRequire("@module-federation/sdk") as { TEMP_DIR: string };
     detail = "compiler-unavailable";
@@ -78,13 +82,24 @@ export async function listCacheInputs(
     let files: string[];
     try {
       detail = "compiler-failed";
-      const { stdout } = await measure("inputCompilerMs", () =>
-        run(process.execPath, [tsc, "--listFilesOnly", "--pretty", "false", "--project", file], {
-          cwd,
-          encoding: "utf8",
-          timeout: 60_000,
-          maxBuffer: 16 * 1024 * 1024,
-        }),
+      const { stdout } = await measure(
+        "inputCompilerMs",
+        () =>
+          run(
+            process.execPath,
+            [
+              tsc,
+              "--listFilesOnly",
+              "--generateTrace",
+              "null",
+              "--pretty",
+              "false",
+              "--project",
+              file,
+            ],
+            { cwd, encoding: "utf8", timeout: 60_000, maxBuffer: 16 * 1024 * 1024 },
+          ),
+        "--listFilesOnly",
       );
       files = stdout.split(/\r?\n/).filter(Boolean);
       detail = "temporary-config-failed";
@@ -118,8 +133,15 @@ export async function rebuildLocalArchive(
   verifyCompilerInputs?: () => Promise<void>,
 ): Promise<LocalGenerationResult> {
   const fingerprintInputs = (value: CompilerInputs) =>
-    measure("inputsMs", () =>
-      measure("inputHashMs", () => compilerInputsFingerprint(input.workspaceFingerprint, value)),
+    measure(
+      "inputsMs",
+      () =>
+        measure(
+          "inputHashMs",
+          () => compilerInputsFingerprint(input.workspaceFingerprint, value),
+          "hash-files",
+        ),
+      "fingerprint",
     );
   const fingerprint = inputs ? await fingerprintInputs(inputs) : null;
   const { confirmed, cacheBypass } = input;

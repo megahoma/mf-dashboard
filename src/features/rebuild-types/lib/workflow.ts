@@ -8,9 +8,10 @@ import {
   type LocalApp,
 } from "../../../entities/microfrontend/index.ts";
 import { noLog } from "../../../shared/config/logging.ts";
-import { safeError } from "../../../shared/lib/logging.ts";
+import { resolveLogFields, safeError } from "../../../shared/lib/logging.ts";
 import { runShell } from "../../../shared/lib/shell.ts";
 import { localManifestUrl } from "../../../shared/lib/urls.ts";
+import type { LogContext } from "../../../shared/models/logging.ts";
 import { resolveManifestPath } from "../../init-settings/index.ts";
 import { installRemoteTypes } from "../../refetch-types/index.ts";
 import type { RebuildContext } from "../models/workflow.ts";
@@ -252,6 +253,14 @@ export async function rebuildTypes(
           })
         ).zipHash;
       } else {
+        const archiveLog: LogContext | undefined =
+          log.enabled?.("debug") === false
+            ? undefined
+            : {
+                ...log,
+                event: (level, event, fields) =>
+                  log.event(level, event, { app: app.name, ...resolveLogFields(fields) }),
+              };
         ({ zipHash, zipPath } = await operations.generateFederatedTypes(
           {
             appDir: app.folder,
@@ -261,11 +270,13 @@ export async function rebuildTypes(
             configDependencies: app.configDependencies,
             ...(app.bundler && { bundler: app.bundler }),
             ...(app.launchEnvironment ?? { envMode: context.settings.envMode }),
+            experimentalTspcApi: context.experimentalTspcApi,
             port: app.port,
             manifestPath,
           },
           signal,
           verifySources,
+          archiveLog,
         ));
       }
     } finally {

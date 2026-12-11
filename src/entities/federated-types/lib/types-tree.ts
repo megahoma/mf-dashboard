@@ -4,7 +4,7 @@ import { pathIsInside } from "../../../shared/lib/paths.ts";
 
 export function assertTreeInside(root: string, { rejectHardLinks = false } = {}): number {
   if (fs.lstatSync(root).isSymbolicLink()) throw new Error("unzip: symlink types directory");
-  const realRoot = fs.realpathSync(root);
+  const realRoot = fs.realpathSync.native(root);
   let files = 0;
   const walk = (dir: string) => {
     for (const name of fs.readdirSync(dir)) {
@@ -12,7 +12,7 @@ export function assertTreeInside(root: string, { rejectHardLinks = false } = {})
       const stat = fs.lstatSync(full);
       if (stat.isSymbolicLink()) throw new Error(`unzip: symlink ${name}`);
       if (rejectHardLinks && stat.isFile() && stat.nlink > 1) throw new Error(`hard link ${name}`);
-      if (!pathIsInside(realRoot, fs.realpathSync(full))) {
+      if (!pathIsInside(realRoot, fs.realpathSync.native(full))) {
         throw new Error(`unzip: entry escapes ${name}`);
       }
       if (stat.isDirectory()) walk(full);

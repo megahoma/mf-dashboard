@@ -24,7 +24,7 @@ import {
   matchesArchiveFiles,
 } from "../src/entities/federated-types/lib/comparison-archive.ts";
 import { indexLocalArchiveAsync } from "../src/entities/federated-types/lib/evidence-worker-client.mts";
-import { readTree } from "../src/entities/federated-types/lib/types-tree.ts";
+import { assertTreeInside, readTree } from "../src/entities/federated-types/lib/types-tree.ts";
 import {
   createProbeBook,
   linkProbeId,
@@ -272,6 +272,24 @@ test("archive batch retains failures and a new batch permits retry", async (t) =
     true,
     "the next refresh retries failed archive evidence",
   );
+});
+
+test("archive tree validation resolves a linked parent and rejects linked entries", (t) => {
+  const f = fixture(t);
+  const file = f.write("parent/types/index.d.ts", "type A = 1;");
+  const alias = path.join(f.root, "alias");
+  fs.symlinkSync(path.join(f.root, "parent"), alias, "junction");
+  const types = path.join(alias, "types");
+  const options = { rejectHardLinks: true };
+  assert.equal(assertTreeInside(types, options), 1);
+
+  const duplicate = path.join(types, "duplicate.d.ts");
+  fs.linkSync(file, duplicate);
+  assert.throws(() => assertTreeInside(types, options), /hard link/);
+  fs.unlinkSync(duplicate);
+
+  fs.symlinkSync(f.root, path.join(types, "outside"), "junction");
+  assert.throws(() => assertTreeInside(types, options), /symlink outside/);
 });
 
 test("archive comparison rejects corrupt entries and oversized expansion", async (t) => {

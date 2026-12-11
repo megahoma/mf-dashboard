@@ -13,6 +13,8 @@ export type WorkspaceDefaults = {
   "mf-dashboard.types.autoCheck": boolean;
   "mf-dashboard.types.buildConcurrency": number;
   "mf-dashboard.types.useBuildCache": boolean;
+  "mf-dashboard.types.experimentalTsPatchCache": boolean;
+  "mf-dashboard.types.experimentalTspcApi": boolean;
   "mf-dashboard.terminal.reveal": boolean;
   "mf-dashboard.commands.rebuildTypes": string;
   "mf-dashboard.commands.refetchTypes": string;

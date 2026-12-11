@@ -11,6 +11,8 @@ import type {
   CacheInputFailure,
   CacheReason,
   CompilerRemoteOptions,
+  TspcApiDecision,
+  TspcApiProcessFailure,
 } from "./compiler-inputs.ts";
 
 export const GENERATION_REGISTRY_ENV = "MF_DASHBOARD_GENERATION_REGISTRY";
@@ -100,10 +102,13 @@ export type GenerationInput = {
   configDirectory?: ConfigDirectory;
   buildArchiveIndex?: true;
   profileReadOverlap?: true;
+  experimentalTspcApi?: boolean;
 };
 
 export type LocalGenerationInput = GenerationInput & {
   parallel?: boolean;
+  exclusiveSlot?: true;
+  tsPatchCacheRoot?: string;
   workspaceFingerprint: string;
   confirmed?: LocalGeneratedZip & { inputsFingerprint: string };
   cacheBypass?: CacheBypass;
@@ -162,6 +167,8 @@ export type DtsPhaseTimings = Partial<Record<(typeof DTS_PHASE_TIMINGS)[number],
 
 export type CompilerMeasurements = {
   recordProcessMs(durationMs: number): void;
+  recordTsPatchCache?(profile: LogFields): void;
+  recordTspcApi?(decision: TspcApiDecision, failure?: TspcApiProcessFailure): void;
   dtsProfile?: ReturnType<typeof observeDtsPhases>;
 };
 
@@ -171,6 +178,7 @@ export type GenerationPhaseTimings = DtsPhaseTimings & {
   inputCompilerMs?: number;
   inputHashMs?: number;
   inputRuntimeMs?: number;
+  inputSdkConfigMs?: number;
   compileMs: number;
   compilerProcessMs?: number;
   zipMs: number;
@@ -186,6 +194,7 @@ export function emptyGenerationPhaseTimings(): GenerationPhaseTimings {
 export type MeasureGenerationPhase = <T>(
   phase: keyof GenerationPhaseTimings,
   work: () => Promise<T>,
+  operation?: string,
 ) => Promise<T>;
 
 export type GenerationProcessTimings = GenerationPhaseTimings & {
@@ -234,7 +243,24 @@ export type GenerationReply = (
 export type GenerationMessage =
   | GenerationReply
   | ({ kind: "mf-dashboard.generation-progress" } & GenerationProgress)
+  | {
+      kind: "mf-dashboard.input-timing";
+      phase: string;
+      operation: string;
+      startMs: number;
+      endMs: number;
+      succeeded: boolean;
+    }
   | { kind: "mf-dashboard.zip-verification"; profile: LogFields }
+  | { kind: "mf-dashboard.ts-patch-cache"; profile: LogFields }
+  | {
+      kind: "mf-dashboard.tspc-api";
+      decision: TspcApiDecision;
+      failure?: TspcApiProcessFailure;
+      settingEnabled: boolean;
+      workerEnvPresent: boolean;
+      workerEnabled: boolean;
+    }
   | { kind: "mf-dashboard.compiler-timing"; compilerProcessMs: number }
   | { kind: "mf-dashboard.before-publish"; requestId: number }
   | { kind: "mf-dashboard.publication-finished"; error?: string; keepRecovery?: boolean };
