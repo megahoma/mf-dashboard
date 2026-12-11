@@ -98,7 +98,7 @@ type LocalArchiveChecks = {
     checkOnDemand: boolean,
     log?: LogContext,
   ) => Promise<ComparisonArchive | undefined>;
-  indexArchive: LocalArchiveIndex;
+  indexArchive?: LocalArchiveIndex;
 };
 
 export function createLocalTypesInstallBatch(signal?: AbortSignal, workspace?: ConfirmationStore) {
@@ -123,42 +123,52 @@ export function createLocalTypesInstallBatch(signal?: AbortSignal, workspace?: C
     shared: boolean,
     producer?: { appDir: string; archiveIndex?: EncodedArchiveIndex; checkOnDemand?: true },
   ) => {
-    const producerIndex: LocalArchiveChecks["producerIndex"] =
-      shared && producer
-        ? async (bytes, checkOnDemand, log) => {
-            const key = `${producer.appDir}\0${input.expectedZipHash}`;
-            let pending = producerIndexes.get(key);
-            const known = pending ? undefined : workspaceIndexes.get(key);
-            if (known) {
-              pending = Promise.resolve(known);
-              producerIndexes.set(key, pending);
-            }
-            if (!pending && (producer.archiveIndex || (checkOnDemand && producer.checkOnDemand))) {
-              pending = (async () => {
-                const encoded =
-                  producer.archiveIndex ??
-                  (await verifyGeneratedArchiveAsync(bytes, producer.appDir, true, log, signal));
-                const index = encoded && decodeVerifiedArchiveIndex(encoded);
-                if (index) {
-                  // Each decoded index can occupy several MiB. Keep the last few per workspace.
-                  if (workspaceIndexes.size >= 4)
-                    workspaceIndexes.delete(workspaceIndexes.keys().next().value!);
-                  workspaceIndexes.set(key, index);
-                }
-                return index;
-              })().catch(() => {
-                signal?.throwIfAborted();
-                return undefined;
-              });
-              producerIndexes.set(key, pending);
-            }
-            return pending;
+    if (!shared) {
+      const index = producer?.archiveIndex;
+      return installLocalTypesArchive(
+        { ...input, signal },
+        index ? { producerIndex: async () => decodeVerifiedArchiveIndex(index) } : undefined,
+      );
+    }
+    const producerIndex: LocalArchiveChecks["producerIndex"] = producer
+      ? async (bytes, checkOnDemand, log) => {
+          const key = `${producer.appDir}\0${input.expectedZipHash}`;
+          let pending = producerIndexes.get(key);
+          const known = pending ? undefined : workspaceIndexes.get(key);
+          if (known) {
+            pending = Promise.resolve(known);
+            producerIndexes.set(key, pending);
           }
-        : undefined;
-    return installLocalTypesArchive(
-      { ...input, signal },
-      shared ? { producerIndex, indexArchive } : undefined,
-    );
+          if (!pending && (producer.archiveIndex || (checkOnDemand && producer.checkOnDemand))) {
+            pending = (async () => {
+              const encoded =
+                producer.archiveIndex ??
+                (await verifyGeneratedArchiveAsync(
+                  bytes,
+                  producer.appDir,
+                  true,
+                  log,
+                  signal,
+                  log?.enabled?.("debug") || undefined,
+                ));
+              const index = encoded && decodeVerifiedArchiveIndex(encoded);
+              if (index) {
+                // Each decoded index can occupy several MiB. Keep the last few per workspace.
+                if (workspaceIndexes.size >= 4)
+                  workspaceIndexes.delete(workspaceIndexes.keys().next().value!);
+                workspaceIndexes.set(key, index);
+              }
+              return index;
+            })().catch(() => {
+              signal?.throwIfAborted();
+              return undefined;
+            });
+            producerIndexes.set(key, pending);
+          }
+          return pending;
+        }
+      : undefined;
+    return installLocalTypesArchive({ ...input, signal }, { producerIndex, indexArchive });
   };
 }
 
@@ -271,7 +281,7 @@ export async function installLocalTypesArchive(
         return { ...archive, filesFingerprint: fingerprint, changed: false };
       }
       const compared = await measure("archiveCheckMs", async () => {
-        const archive = archiveChecks
+        const archive = archiveChecks?.indexArchive
           ? await archiveChecks.indexArchive(bytes, zipHash, input.log)
           : await runEvidenceTask<ComparisonArchive>(
               { kind: "archive-comparison", bytes },

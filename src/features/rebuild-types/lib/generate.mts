@@ -96,8 +96,12 @@ function isGenerationMessage(value: unknown): value is GenerationMessage {
       Object.entries(profile).every(
         ([key, value]) =>
           key === "indexRequested" ||
+          (key === "indexBuilt" && typeof value === "boolean") ||
+          (key === "indexSkipReason" &&
+            (value === "file-count-limit" || value === "expanded-size-limit")) ||
           ((key === "zipBytes" ||
             key === "files" ||
+            key === "indexBuildMs" ||
             ARCHIVE_VERIFY_PHASES.some((phase) => phase === key)) &&
             isDuration(value)),
       )

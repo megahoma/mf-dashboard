@@ -55,6 +55,8 @@ export type ComparisonArchive = {
 };
 
 export const MAX_ENCODED_ARCHIVE_INDEX_LENGTH = 8 * 1024 * 1024;
+export const MAX_ARCHIVE_INDEX_ENTRIES = 20_000;
+export const MAX_ARCHIVE_INDEX_EXPANDED_BYTES = 128 * 1024 * 1024;
 
 export type EncodedArchiveIndex = Pick<ComparisonArchive, "fileCount" | "contentHash"> & {
   entryIndex: string;
@@ -77,6 +79,9 @@ export const ARCHIVE_VERIFY_PHASES = [
 export type ArchiveVerifyPhase = (typeof ARCHIVE_VERIFY_PHASES)[number];
 export type ArchiveVerifyProfile = Partial<Record<ArchiveVerifyPhase, number>> & {
   indexRequested: boolean;
+  indexBuilt?: boolean;
+  indexBuildMs?: number;
+  indexSkipReason?: "file-count-limit" | "expanded-size-limit";
   zipBytes: number;
   files?: number;
 };

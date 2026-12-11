@@ -8,6 +8,8 @@ import { DiagnosticError } from "../../../shared/models/diagnostic-error.ts";
 import type { LogContext } from "../../../shared/models/logging.ts";
 import {
   ARCHIVE_VERIFY_PROFILE_EVENT,
+  MAX_ARCHIVE_INDEX_ENTRIES,
+  MAX_ARCHIVE_INDEX_EXPANDED_BYTES,
   type AdmZipFile,
   type ArchiveVerifyPhase,
   type ArchiveVerifyProfile,
@@ -33,6 +35,7 @@ export async function verifyArchiveBytes<T>(
   appDir: string,
   inspect?: (folder: string, files: ReturnType<typeof readTree>) => Promise<T>,
   log?: LogContext,
+  allowIndexFallback = false,
 ): Promise<T | undefined> {
   const profile: ArchiveVerifyProfile | undefined =
     log?.enabled?.("debug") === true
@@ -55,16 +58,43 @@ export async function verifyArchiveBytes<T>(
     track?.("tempDirMs");
     const staging = await mkdtemp(path.join(tmpdir(), "mf-install-check-"));
     try {
-      const fileCount = extractCheckedTree(archive, staging, track);
+      let expandedBytes = 0;
+      const onFileSize =
+        inspect && allowIndexFallback
+          ? (size: number) => {
+              expandedBytes += size;
+            }
+          : undefined;
+      const fileCount = extractCheckedTree(archive, staging, track, onFileSize);
       if (!inspect) {
         if (profile) profile.files = fileCount;
         return undefined;
       }
-      track?.("readFilesMs");
-      const files = readTree(staging);
-      if (profile) profile.files = files.length;
-      track?.("indexMs");
-      return await inspect(staging, files);
+      const tooManyFiles = fileCount > MAX_ARCHIVE_INDEX_ENTRIES;
+      if (
+        allowIndexFallback &&
+        (tooManyFiles || expandedBytes > MAX_ARCHIVE_INDEX_EXPANDED_BYTES)
+      ) {
+        if (profile) {
+          profile.files = fileCount;
+          profile.indexBuilt = false;
+          profile.indexSkipReason = tooManyFiles ? "file-count-limit" : "expanded-size-limit";
+        }
+        return undefined;
+      }
+      try {
+        track?.("readFilesMs");
+        const files = readTree(staging);
+        if (profile) profile.files = files.length;
+        track?.("indexMs");
+        const index = await inspect(staging, files);
+        if (profile) profile.indexBuilt = index !== undefined;
+        return index;
+      } catch (error) {
+        // Extraction and the tree checks have already passed.
+        if (!allowIndexFallback) throw error;
+        if (profile) profile.files ??= fileCount;
+      }
     } finally {
       track?.("cleanupMs");
       await rm(staging, { recursive: true, force: true }).catch(() => undefined);
@@ -72,6 +102,10 @@ export async function verifyArchiveBytes<T>(
   } finally {
     if (profile) {
       track?.();
+      if (profile.readFilesMs !== undefined) {
+        profile.indexBuilt ??= false;
+        profile.indexBuildMs = profile.readFilesMs + (profile.indexMs ?? 0);
+      }
       log?.event("debug", ARCHIVE_VERIFY_PROFILE_EVENT, profile);
     }
   }
@@ -86,11 +120,12 @@ function extractCheckedTree(
   archive: ZipArchive,
   staging: string,
   track?: (phase: ArchiveVerifyPhase) => void,
+  onFileSize?: (size: number) => void,
 ): number {
   track?.("extractMs");
   archive.extractTo(staging);
   track?.("treeCheckMs");
-  return assertTreeInside(staging);
+  return assertTreeInside(staging, { onFileSize });
 }
 
 function openArchive(buffer: Buffer, appDir: string): ZipArchive {

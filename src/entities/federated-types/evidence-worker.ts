@@ -79,6 +79,7 @@ parentPort!.on("message", async (task: EvidenceRequest) => {
               ? (folder, files) => indexVerifiedArchive(bytes, folder, files)
               : undefined,
             task.profileVerification ? log : undefined,
+            task.buildIndex === true,
           );
           break;
         }

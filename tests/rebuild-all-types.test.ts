@@ -22,6 +22,10 @@ import { verifyArchiveBytes } from "../src/entities/federated-types/lib/archive.
 import { indexComparisonArchive } from "../src/entities/federated-types/lib/comparison-archive.ts";
 import { disposeEvidenceWorker } from "../src/entities/federated-types/lib/evidence-worker-client.mts";
 import {
+  MAX_ARCHIVE_INDEX_ENTRIES,
+  MAX_ARCHIVE_INDEX_EXPANDED_BYTES,
+} from "../src/entities/federated-types/models/install.ts";
+import {
   createProbeBook,
   discoverSource,
   putLinkResult,
@@ -3233,6 +3237,127 @@ test("ZIP verification reads extracted file contents only when requested", async
   assert.deepEqual(contents, [["index.d.ts", text]]);
   assert.equal(extractedReads.length, 1);
   assert.equal(fs.existsSync(path.dirname(extractedReads[0])), false);
+
+  const profiles: string[] = [];
+  const log = createLogger({ enabled: () => true, write: (_level, line) => profiles.push(line) });
+  const noIndex = async () => {
+    throw new Error("fixture index unavailable");
+  };
+  assert.equal(await verifyArchiveBytes(bytes, folder, noIndex, log, true), undefined);
+  assert.match(profiles[0] ?? "", /\bindexBuilt=false indexBuildMs=\d+$/);
+  await assert.rejects(verifyArchiveBytes(bytes, folder, noIndex), /fixture index unavailable/);
+});
+
+for (const reason of ["file-count-limit", "expanded-size-limit"] as const) {
+  test(`ZIP verification skips optional index reads at the ${reason}`, async (t) => {
+    const { folder } = fixture(t).app("producer", 4501);
+    const decoder = path.join(path.dirname(folder), "node_modules/adm-zip/index.js");
+    fs.appendFileSync(
+      decoder,
+      `
+const extract = module.exports.prototype.extractAllTo;
+module.exports.prototype.extractAllTo = function (dir) {
+  extract.call(this, dir);
+  fs.writeFileSync(path.join(dir, "second.d.ts"), this.content);
+};
+`,
+    );
+    const isStaging = (file: unknown): file is string =>
+      typeof file === "string" && path.basename(file).startsWith("mf-install-check-");
+    if (reason === "file-count-limit") {
+      const readDirectory = fs.readdirSync;
+      t.mock.method(fs, "readdirSync", (...args: Parameters<typeof readDirectory>) =>
+        isStaging(args[0])
+          ? Array<string>(MAX_ARCHIVE_INDEX_ENTRIES + 1).fill("index.d.ts")
+          : Reflect.apply(readDirectory, fs, args),
+      );
+    } else {
+      const stat = fs.lstatSync;
+      t.mock.method(fs, "lstatSync", (...args: Parameters<typeof stat>) => {
+        const info = Reflect.apply(stat, fs, args);
+        if (info && typeof args[0] === "string" && isStaging(path.dirname(args[0]))) {
+          info.size = MAX_ARCHIVE_INDEX_EXPANDED_BYTES / 2 + 1;
+        }
+        return info;
+      });
+    }
+    const readFile = fs.readFileSync;
+    const stageReads: string[] = [];
+    t.mock.method(fs, "readFileSync", (...args: Parameters<typeof readFile>) => {
+      if (typeof args[0] === "string" && isStaging(path.dirname(args[0]))) {
+        stageReads.push(args[0]);
+      }
+      return Reflect.apply(readFile, fs, args);
+    });
+    const profiles: string[] = [];
+    const log = createLogger({ enabled: () => true, write: (_level, line) => profiles.push(line) });
+    let inspected = false;
+    const bytes = Buffer.concat([Buffer.from([80, 75, 3, 4]), Buffer.from("export {};")]);
+    const index = await verifyArchiveBytes(
+      bytes,
+      folder,
+      async () => {
+        inspected = true;
+      },
+      log,
+      true,
+    );
+    assert.equal(index, undefined);
+    assert.equal(inspected, false);
+    assert.deepEqual(stageReads, []);
+    assert.match(profiles[0] ?? "", new RegExp(`\\bindexBuilt=false indexSkipReason=${reason}\\b`));
+    assert.doesNotMatch(profiles[0] ?? "", /\breadFilesMs=/);
+  });
+}
+
+test("an on-demand index for a cached producer ZIP logs the skip and falls back to installation", async (t) => {
+  const f = fixture(t);
+  const producer = f.app("producer", 4501);
+  const consumer = f.app("consumer", 4502);
+  const decoder = path.join(path.dirname(producer.folder), "node_modules/adm-zip/index.js");
+  fs.appendFileSync(
+    decoder,
+    `
+const extract = module.exports.prototype.extractAllTo;
+module.exports.prototype.extractAllTo = function (dir) {
+  extract.call(this, dir);
+  if (path.basename(dir).startsWith("mf-install-check-")) {
+    fs.truncateSync(path.join(dir, "index.d.ts"), ${MAX_ARCHIVE_INDEX_EXPANDED_BYTES + 1});
+  }
+};
+`,
+  );
+  const declaration = "export type Value = number;";
+  const { zipPath, zipHash } = writeZip(
+    path.join(producer.folder, "dist/@mf-types.zip"),
+    declaration,
+  );
+  const file = typeFile(consumer, producer.name);
+  const destination = path.dirname(file);
+  fs.mkdirSync(destination, { recursive: true });
+  fs.writeFileSync(file, "previous declaration");
+
+  const messages: string[] = [];
+  const log = createLogger({
+    enabled: (level) => level === "debug",
+    write: (_level, line) => messages.push(line),
+  });
+  const install = createLocalTypesInstallBatch();
+  const input = { zipPath, expectedZipHash: zipHash, appDir: consumer.folder, destination, log };
+  const cached = { appDir: producer.folder, checkOnDemand: true } as const;
+  await assert.rejects(
+    install({ ...input, expectedZipHash: "0".repeat(64) }, true, cached),
+    /ZIP changed/,
+  );
+  assert.equal(fs.readFileSync(file, "utf8"), "previous declaration");
+
+  const result = await install(input, true, cached);
+  assert.equal(result.changed, true);
+  assert.equal(result.zipHash, zipHash);
+  assert.equal(fs.readFileSync(file, "utf8"), declaration);
+  const [profile] = messages.filter((line) => line.startsWith("types.archive.verify.profile "));
+  assert.match(profile ?? "", /\bindexBuilt=false indexSkipReason=expanded-size-limit\b/);
+  assert.doesNotMatch(profile ?? "", /\breadFilesMs=/);
 });
 
 test("a verified producer ZIP is compared without indexing it again for consumers", async (t) => {
@@ -3301,6 +3426,24 @@ fs.copyFileSync(${JSON.stringify(sourceArchive)}, "dist/@mf-types.zip");`,
       return generateLocalFederatedTypes(...args);
     },
   };
+  const singleConsumer = await rebuildAllTypes(
+    f.context([producer, first], { buildConcurrency: 2, useBuildCache: false, log }),
+    io,
+  );
+  assert.deepEqual(singleConsumer.failed, []);
+  assert.deepEqual(singleConsumer.installed, []);
+  assert.deepEqual(singleConsumer.rebuilt, [producer.name, first.name]);
+  assert.ok(producerIndexRequests.length > 0 && producerIndexRequests.every(Boolean));
+  assert.equal(fs.readFileSync(extractions, "utf8"), "p");
+  assert.ok(
+    messages.some((line) =>
+      /app=producer indexRequested=true .*\bindexBuilt=true\b.*\bindexBuildMs=\d+/.test(line),
+    ),
+  );
+  fs.writeFileSync(extractions, "");
+  messages.length = 0;
+  producerIndexRequests.length = 0;
+
   const context = f.context(apps, { buildConcurrency: 2, useBuildCache: false, log });
   context.confirmations.saveInstall(
     remoteLink(first.name, remote(producer)),
@@ -3325,7 +3468,7 @@ fs.copyFileSync(${JSON.stringify(sourceArchive)}, "dist/@mf-types.zip");`,
   assert.match(producerProfile ?? "", /extractMs=\d+ treeCheckMs=\d+/);
   assert.match(producerProfile ?? "", /\bfiles=1\b/);
   assert.match(producerProfile ?? "", /\breadFilesMs=\d+/);
-  assert.match(producerProfile ?? "", /indexMs=\d+ cleanupMs=\d+/);
+  assert.match(producerProfile ?? "", /\bindexMs=\d+\b.*\bcleanupMs=\d+\b/);
   for (const app of consumers) {
     assert.deepEqual(fs.readdirSync(destination(app)), ["index.d.ts"]);
     assert.equal(fs.readFileSync(typeFile(app, producer.name), "utf8"), current);
@@ -3438,8 +3581,8 @@ fs.copyFileSync(${JSON.stringify(sourceArchive)}, "dist/@mf-types.zip");`,
   );
   assert.deepEqual(reachable.failed, []);
   assert.deepEqual(reachable.rebuilt.sort(), [first.name, producer.name].sort());
-  assert.equal(producerIndexRequests.at(-1), undefined);
-  assert.equal(fs.readFileSync(extractions, "utf8"), "pc");
+  assert.equal(producerIndexRequests.at(-1), true);
+  assert.equal(fs.readFileSync(extractions, "utf8"), "p");
 
   fs.writeFileSync(extractions, "");
   const withFallback = await rebuildAllTypes(
@@ -3457,7 +3600,7 @@ fs.copyFileSync(${JSON.stringify(sourceArchive)}, "dist/@mf-types.zip");`,
   );
   assert.deepEqual(withFallback.failed, []);
   assert.deepEqual(withFallback.installed, []);
-  assert.equal(fs.readFileSync(extractions, "utf8"), "pccc");
+  assert.equal(fs.readFileSync(extractions, "utf8"), "pcc");
 });
 
 test("a sole tspc producer and consumer get exclusive slots around parallel siblings", async (t) => {

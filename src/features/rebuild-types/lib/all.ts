@@ -471,7 +471,7 @@ export async function rebuildAllTypes(
               isShared(name),
               zip,
             );
-            if (isShared(name)) delete zip.archiveIndex;
+            delete zip.archiveIndex;
             if (isolated)
               localArchives.set(zip.zipPath, {
                 zipHash: installed.zipHash,
@@ -664,7 +664,7 @@ export async function rebuildAllTypes(
             : previous && previous.sourceFingerprint !== sources.fingerprint
               ? "source-changed"
               : undefined;
-      const buildArchiveIndex = isShared(app.name) || undefined;
+      const buildArchiveIndex = localConsumers.has(app.name) || undefined;
       const archiveLog =
         log.enabled?.("debug") === false
           ? undefined
