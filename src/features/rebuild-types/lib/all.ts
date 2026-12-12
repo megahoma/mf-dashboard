@@ -292,7 +292,10 @@ export async function rebuildAllTypes(
     };
     const status = (
       state: RebuildAppStatus["status"],
-      details?: Pick<RebuildAppStatus, "reason" | "problems" | "builtAt" | "cacheReason">,
+      details?: Pick<
+        RebuildAppStatus,
+        "reason" | "problems" | "builtAt" | "cacheReason" | "cacheDetail"
+      >,
     ) => {
       if (!context.status) return;
       const generation = generationTimings ?? commandTimings;
@@ -820,7 +823,11 @@ export async function rebuildAllTypes(
         );
         dirty = true;
       }
-      const archive = { builtAt, ...(cacheReason && { cacheReason }) };
+      const archive = {
+        builtAt,
+        ...(cacheReason && { cacheReason }),
+        ...(cacheDetail && { cacheDetail }),
+      };
       if (current) {
         report.current.push(app.name);
         outcome = "cached";

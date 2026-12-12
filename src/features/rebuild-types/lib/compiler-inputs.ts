@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { constants, lstatSync, realpathSync } from "node:fs";
+import { constants, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { access, mkdir, mkdtemp, open, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
+import { parse as parseJsonc, type ParseError } from "jsonc-parser";
 import { resolveTypesPath } from "../../../entities/federated-types/lib/destination.ts";
 import { sha256 } from "../../../shared/lib/fingerprint.ts";
 import { pathIsInside } from "../../../shared/lib/paths.ts";
@@ -16,13 +17,19 @@ import {
   type CompilerInputs,
   type CompilerOutput,
   type CompilerRemoteOptions,
+  type SdkBuildInfoBypass,
   type TspcApiDecision,
   type TspcApiProcessFailure,
 } from "../models/compiler-inputs.ts";
-import type { CompilerMeasurements, MeasureGenerationPhase } from "../models/generate.ts";
+import {
+  GENERATION_REGISTRY_ENV,
+  type CompilerMeasurements,
+  type MeasureGenerationPhase,
+} from "../models/generate.ts";
 import { compilerProgramProbe } from "./compiler-program-probe.ts";
 import type { stageTypesOutput } from "./generated-zip.ts";
 import { prepareTsPatchCache, type TsPatchCache } from "./ts-patch-cache.ts";
+import { tspcOutputFingerprint, verifyTspcDeclarations } from "./tspc-zip-cache.ts";
 
 const run = promisify(execFile);
 
@@ -104,11 +111,21 @@ function sdkUsesCompilerDirectory(remote: CompilerRemoteOptions, cwd: string): b
   const { dts } = remote.moduleFederationConfig;
   if (dts != null && typeof dts !== "boolean" && !isRecord(dts)) return false;
   const context = (isRecord(dts) ? dts.cwd : undefined) ?? remote.context;
-  if (typeof context !== "string" || !context || path.resolve(context) !== path.resolve(cwd))
-    return false;
+  return sdkUsesDirectory(context, cwd);
+}
+
+function sdkUsesDirectory(context: unknown, directory: string): boolean {
+  if (typeof context !== "string" || !context) return false;
+  const resolved = path.resolve(directory);
+  if (path.resolve(context) !== resolved) return false;
+  if (context === resolved && directory === resolved) return true;
   try {
-    // The SDK passes the original cwd to the child process, which follows symlinks before "..".
-    return context === cwd || realpathSync.native(context) === realpathSync.native(cwd);
+    // The SDK resolves output paths lexically, but its child follows symlinks before "..".
+    const real = realpathSync.native(resolved);
+    return (
+      (context === resolved || realpathSync.native(context) === real) &&
+      (directory === resolved || realpathSync.native(directory) === real)
+    );
   } catch {
     return false;
   }
@@ -598,10 +615,76 @@ export function usesTsPatch(remote: CompilerRemoteOptions | undefined): boolean 
   return splitCompilerCommand(remote?.compilerInstance ?? "")?.[0] === "tspc";
 }
 
+function decodeProject(bytes: Buffer): string {
+  // Match TypeScript's BOM detection without loading the project's compiler.
+  const bom = bytes.length >= 2 ? bytes.readUInt16BE() : 0;
+  const encoding = bom === 0xfffe ? "utf-16le" : bom === 0xfeff ? "utf-16be" : "utf-8";
+  return new TextDecoder(encoding, { fatal: true }).decode(bytes);
+}
+
+export function sdkBuildInfoBypass(
+  remote: CompilerRemoteOptions | undefined,
+  appDir: string,
+): SdkBuildInfoBypass | undefined {
+  if (!remote) return;
+  // Only the SDK's default state under the app root can be safely invalidated.
+  // Check the SDK context itself even when dts.cwd overrides the compiler cwd.
+  if (!sdkUsesDirectory(remote.context, appDir)) return "sdk-context-unverified";
+  const command = splitCompilerCommand(remote.compilerInstance ?? "tsc");
+  const args = command?.slice(1) ?? [];
+  if (args.some((arg) => /^--?tsbuildinfofile(?:=|$)/i.test(arg))) return "custom-build-info";
+  // Response files can nest or change before emit. Leave their expansion and
+  // incremental state entirely to the original compiler invocation.
+  if (args.some((arg) => arg.startsWith("@"))) return "compiler-response-file";
+  // The SDK overlays the project's own options on its defaults. Reading JSONC
+  // here avoids loading a potentially patched TypeScript before preflight.
+  const file = path.resolve(appDir, remote.tsConfigPath ?? "tsconfig.json");
+  try {
+    const errors: ParseError[] = [];
+    const project: unknown = parseJsonc(decodeProject(readFileSync(file)), errors, {
+      allowTrailingComma: true,
+    });
+    if (errors.length || !isRecord(project)) return "compiler-config-unverified";
+    if (
+      isRecord(project.compilerOptions) &&
+      Object.hasOwn(project.compilerOptions, "tsBuildInfoFile")
+    )
+      return "custom-build-info";
+  } catch (error) {
+    // Let the SDK handle unreadable projects without overriding their state.
+    if (!isRecord(error) || error.code !== "ENOENT") return "compiler-config-unverified";
+  }
+}
+
+// A direct SDK emit can follow an isolated emit that replaced the declarations
+// without updating the SDK's persistent build info. Hooks and compiler arguments
+// can disable parallel generation, but the SDK still needs a fresh incremental state.
+export async function needsPrivateSdkBuildInfo(
+  mfRequire: NodeJS.Require,
+  remote: CompilerRemoteOptions | undefined,
+  appDir: string,
+  configuredCwd: string | undefined,
+): Promise<boolean> {
+  if (!remote || remote.implementation) return false;
+  const compiler = splitCompilerCommand(remote.compilerInstance ?? "tsc")?.[0];
+  if (compiler !== "tsc" && compiler !== "tspc") return false;
+  try {
+    if (!(await knownDtsSdk(mfRequire))) return false;
+    const cwd = path.resolve(appDir, configuredCwd ?? remote.context ?? appDir);
+    const appRequire = createRequire(path.join(cwd, "package.json"));
+    const ts = await packageManifest(appRequire.resolve("typescript/package.json"));
+    return ts.version?.startsWith("5.") === true;
+  } catch {
+    // Keep the original SDK command for an unknown toolchain.
+    return false;
+  }
+}
+
 export async function sdkRetainsTypes(
   mfRequire: NodeJS.Require,
   remote: CompilerRemoteOptions | undefined,
   compiler: ParallelCompilerContext,
+  measure: MeasureGenerationPhase,
 ): Promise<boolean> {
   if (
     !remote ||
@@ -614,12 +697,37 @@ export async function sdkRetainsTypes(
     return false;
   try {
     if (!(await knownDtsSdk(mfRequire))) return false;
+    // The checked SDK versions overlay the raw project's own options on their
+    // incremental defaults before they discover dependencies. Inherited options
+    // do not override those defaults in the emitted project.
+    if (remote.tsConfigPath && remote.context && remote.deleteTypesFolder !== true) {
+      const file = path.resolve(remote.context, remote.tsConfigPath);
+      const defaults = await measure(
+        "inputSdkConfigMs",
+        async () => {
+          const project: unknown = JSON.parse(decodeProject(await readFile(file)));
+          if (!isRecord(project)) return false;
+          const options = project.compilerOptions ?? {};
+          return (
+            isRecord(options) &&
+            !Object.hasOwn(options, "incremental") &&
+            !Object.hasOwn(options, "tsBuildInfoFile")
+          );
+        },
+        "retained-types-config",
+      ).catch(() => false);
+      if (defaults) return true;
+    }
     const { retrieveRemoteConfig } = mfRequire("@module-federation/dts-plugin/core") as {
       retrieveRemoteConfig(options: CompilerRemoteOptions): {
         remoteOptions?: CompilerRemoteOptions;
       };
     };
-    return retrieveRemoteConfig(remote).remoteOptions?.deleteTypesFolder === false;
+    return await measure(
+      "inputSdkConfigMs",
+      async () => retrieveRemoteConfig(remote).remoteOptions?.deleteTypesFolder === false,
+      "retained-types-sdk",
+    );
   } catch {
     return false;
   }
@@ -669,6 +777,7 @@ export async function prepareCompilerOutput(
   emitConfigDirectory?: string,
   recordTspcApi?: CompilerMeasurements["recordTspcApi"],
   experimentalTspcApi = false,
+  tspcCacheZipPath?: string,
 ): Promise<CompilerOutput | undefined> {
   const requireWritePaths = parallelCompiler !== undefined;
   const unavailable = (check: string, cause?: unknown): undefined => {
@@ -694,7 +803,6 @@ export async function prepareCompilerOutput(
     !remote.extractRemoteTypes &&
     !remote.extractThirdParty;
   if (requireWritePaths && !checkWritePaths) return unavailable("remote-types-extraction");
-  // The SDK handles the normal incremental build when it retains the types directory.
   if (local && !checkWritePaths && remote.deleteTypesFolder !== true) return;
   let check = "sdk-compiler-context";
   try {
@@ -997,7 +1105,6 @@ export async function prepareCompilerOutput(
     const freshBuildInfo =
       incremental &&
       !staged &&
-      !(patch && requireWritePaths && keepsTypes) &&
       (Boolean(patch) || keepsTypes || originalOptions?.declarationMap === true);
     const writePaths = async (
       stagedOptions?: SdkTsConfig["compilerOptions"],
@@ -1009,6 +1116,7 @@ export async function prepareCompilerOutput(
       const emissionOptions = staged ? stagedOptions : effective;
       const { plugins } = emissionOptions ?? effective;
       await assertSupportedPlugins(plugins);
+      let verifiedEmitProject: SdkTsConfig | undefined;
       if (requireWritePaths && patch) {
         // The SDK reads its base again at emit. Give it a worker-owned project with the
         // approved plugins explicit, including [] when the original had no transformers.
@@ -1021,7 +1129,7 @@ export async function prepareCompilerOutput(
         )
           throw parallelOutputError("sdk-emit-config-unsupported");
         const target = staged?.options ?? remote;
-        const emitted = path.join(emitConfigDirectory, "tspc-emit.json");
+        const emitted = path.join(emitConfigDirectory, `tspc-emit-${randomUUID()}.json`);
         const pinned = plugins ?? [];
         const compilerOptions = project.compilerOptions;
         await measure(
@@ -1061,6 +1169,7 @@ export async function prepareCompilerOutput(
             )
               throw parallelOutputError("sdk-emit-config-mismatch");
             output.emitConfig = { path: emitted, original: base, compilerDirectory: directory };
+            verifiedEmitProject = bound.tsConfig;
           },
           "sdk-emit-plugins",
         );
@@ -1213,6 +1322,161 @@ export async function prepareCompilerOutput(
                 JSON.stringify(tscCacheInputs.files)))
         )
           throw parallelOutputError("tsc-cache-graph-changed");
+        if (
+          tspcCacheZipPath === zipTypesPath &&
+          patch?.version === "3.3.0" &&
+          parallelCompiler?.typeScriptVersion === "5.9.3" &&
+          keepsTypes &&
+          !staged &&
+          !args.length &&
+          emitConfigDirectory &&
+          verifiedEmitProject &&
+          remoteOptions.abortOnError !== false
+        ) {
+          try {
+            const transformer = await resolvePathTransformer(
+              file,
+              plugins,
+              compilerRequire.resolve("typescript"),
+            );
+            const transformerManifest = transformer && (await packageManifest(transformer.file));
+            if (
+              transformer === null ||
+              (transformerManifest?.version === "3.5.6" &&
+                transformerManifest.tsp === undefined &&
+                Array.isArray(plugins) &&
+                plugins.every((plugin) =>
+                  Object.keys(plugin).every(
+                    (key) =>
+                      key === "transform" ||
+                      (key === "afterDeclarations" && typeof plugin[key] === "boolean") ||
+                      (key === "exclude" &&
+                        Array.isArray(plugin[key]) &&
+                        plugin[key].every((value: unknown) => typeof value === "string")),
+                  ),
+                ))
+            ) {
+              const patchedLibrary = path.join(
+                path.dirname(patch.manifest),
+                "compiler/typescript.js",
+              );
+              if (!lstatSync(patchedLibrary, { throwIfNoEntry: false })?.isFile())
+                throw new Error("Missing patched TypeScript library for ZIP verification");
+              const emitProject = JSON.stringify(verifiedEmitProject);
+              const proofBuildInfo = path.join(emitConfigDirectory, "tspc-zip-proof.tsbuildinfo");
+              const dtsManifest = mfRequire.resolve("@module-federation/dts-plugin/package.json");
+              const api = remoteOptions.generateAPITypes ? apiTypesPath : undefined;
+              const variableEnv = new Set([
+                GENERATION_REGISTRY_ENV,
+                "TMPDIR",
+                "TSP_CACHE_DIR",
+                "npm_config_cache",
+              ]);
+              const environment = Object.entries(process.env)
+                .filter(([name]) => !variableEnv.has(name))
+                .sort();
+              const identity = JSON.stringify([
+                config,
+                mapComponentsToExpose,
+                remoteOptions,
+                { ...emissionOptions, configFilePath: undefined },
+                cwd,
+                zipTypesPath,
+                api,
+                declarationTrees,
+                patch.runtime,
+                process.platform,
+                process.arch,
+                environment,
+              ]);
+              output.tspcZipCheck = {
+                inputs: async (workspaceFingerprint) => {
+                  const patchInputs = await tsPatchInputs(
+                    patch.manifest,
+                    patch.compiler,
+                    file,
+                    plugins,
+                  );
+                  if (!patchInputs) throw new Error("Unverified transformer runtime");
+                  const sdkPackages = new Map<string, Record<string, string>>();
+                  await runtimePackageInputs(
+                    dtsManifest,
+                    dtsEntry,
+                    (from, name) => createRequire(from).resolve(name),
+                    sdkPackages,
+                  );
+                  const sdkFiles = (
+                    await Promise.all(
+                      [...sdkPackages.keys()].map((manifest) =>
+                        runtimeFiles(path.dirname(manifest)),
+                      ),
+                    )
+                  ).flat();
+                  const { dev, ino, size, mtimeNs, ctimeNs } = lstatSync(patch.runtime, {
+                    bigint: true,
+                  });
+                  return compilerInputsFingerprint(workspaceFingerprint, {
+                    config: JSON.stringify([
+                      identity,
+                      patchInputs.resolutions.map(([from, name, entry]) => [
+                        from === file ? directory : from,
+                        name,
+                        entry,
+                      ]),
+                      [...sdkPackages],
+                      [dev, ino, size, mtimeNs, ctimeNs].map(String),
+                    ]),
+                    files: [
+                      ...new Set([
+                        compilerPackage,
+                        executable,
+                        patchedLibrary,
+                        ...patchInputs.files,
+                        ...sdkFiles,
+                        ...files,
+                      ]),
+                    ].sort(),
+                  });
+                },
+                outputs: () => tspcOutputFingerprint(appDir, declarationTrees, api),
+                verifyDeclarations: async () => {
+                  const graph = path.join(emitConfigDirectory, "tspc-zip-proof-files.json");
+                  await writeFile(
+                    graph,
+                    JSON.stringify({
+                      files: [...files].sort(),
+                      options: {
+                        ...emissionOptions,
+                        plugins: plugins ?? [],
+                        configFilePath: undefined,
+                      },
+                    }),
+                    { flag: "wx", mode: 0o600 },
+                  );
+                  const { stdout } = await withCompilerRequest(emitProject, () =>
+                    run(
+                      patch.runtime,
+                      [
+                        "-e",
+                        verifyTspcDeclarations,
+                        patchedLibrary,
+                        file,
+                        proofBuildInfo,
+                        JSON.stringify(declarationTrees.map((root) => path.resolve(root))),
+                        graph,
+                      ],
+                      { cwd, encoding: "utf8", timeout: 60_000, maxBuffer: 1024 * 1024 },
+                    ),
+                  );
+                  if (stdout !== "verified declarations\n")
+                    throw new Error("Unverified declaration check reply");
+                },
+              };
+            }
+          } catch {
+            // Unsupported toolchain or transformer options leave the normal isolated emit intact.
+          }
+        }
       }
       return { paths, declarationTrees };
     };
@@ -1356,11 +1620,21 @@ export async function compilerInputsFingerprint(
   inputs: CompilerInputs & { packageManifests?: readonly string[] },
 ): Promise<string> {
   const hash = createHash("sha256").update(JSON.stringify([workspaceFingerprint, inputs.config]));
-  for (const file of inputs.files) {
-    const content = createHash("sha256")
-      .update(await readFile(file))
-      .digest();
-    hash.update(JSON.stringify(file)).update(content);
+  // Keep the original framing and file order, and drain pending reads before any fallback.
+  const batchSize = 4;
+  for (let offset = 0; offset < inputs.files.length; offset += batchSize) {
+    const batch = inputs.files.slice(offset, offset + batchSize);
+    const digests = await Promise.allSettled(
+      batch.map(async (file) =>
+        createHash("sha256")
+          .update(await readFile(file))
+          .digest(),
+      ),
+    );
+    for (const [index, digest] of digests.entries()) {
+      if (digest.status === "rejected") throw digest.reason;
+      hash.update(JSON.stringify(batch[index])).update(digest.value);
+    }
   }
   for (const file of inputs.packageManifests ?? []) {
     // A previously missing package.json can change the module kind or the resolution result.

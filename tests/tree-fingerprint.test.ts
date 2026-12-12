@@ -9,9 +9,9 @@ import {
   readInstalledEvidenceAsync,
   readInstalledEvidenceForRetryAsync,
 } from "../src/entities/federated-types/lib/evidence-worker-client.mts";
-import { readInstalledEvidenceForRetry } from "../src/entities/federated-types/lib/observe.ts";
+import { readCheckedInstalledEvidence } from "../src/entities/federated-types/lib/observe.ts";
 import {
-  retryTreeFingerprint,
+  checkedTreeFingerprint,
   treeFingerprint,
 } from "../src/entities/federated-types/lib/tree-fingerprint.ts";
 import { readTree } from "../src/entities/federated-types/lib/types-tree.ts";
@@ -32,6 +32,32 @@ function typesDir(t: test.TestContext): { root: string; file: string } {
 function useNameOrderedDirectories(t: test.TestContext) {
   const readdir = fs.readdirSync;
   return t.mock.method(fs, "readdirSync", (dir: string) => readdir(dir).sort());
+}
+
+function trackAsyncFiles(
+  t: test.TestContext,
+  onOpen?: (handle: fs.promises.FileHandle, index: number) => void | Promise<void>,
+) {
+  const open = fs.promises.open;
+  const counts = { opened: 0, live: 0, peak: 0 };
+  const mocked = t.mock.method(fs.promises, "open", async (...args: Parameters<typeof open>) => {
+    const index = counts.opened++;
+    const handle = await open(...args);
+    counts.peak = Math.max(counts.peak, ++counts.live);
+    const close = handle.close.bind(handle);
+    handle.close = async () => {
+      await close();
+      counts.live--;
+    };
+    await onOpen?.(handle, index);
+    return handle;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return counts;
 }
 
 test("unchanged file stamps skip byte reads, including directory mtime changes", (t) => {
@@ -168,7 +194,7 @@ test("the exclusive retry hashes all live bytes in pathname order with bounded p
   let time = 0;
   useNameOrderedDirectories(t);
   t.mock.method(performance, "now", () => (time += 20));
-  assert.equal(await retryTreeFingerprint(root, log), expected);
+  assert.equal(await checkedTreeFingerprint(root, log), expected);
   assert.match(messages.at(-1)!, /fingerprint\.types\.retry .*scans=1 reads=32 readConcurrency=4/);
 });
 
@@ -200,13 +226,117 @@ test("the exclusive retry detects slow files after a fast sample and times hashi
     },
   );
 
-  assert.equal(await retryTreeFingerprint(root, log), expected);
+  assert.equal(await checkedTreeFingerprint(root, log), expected);
   assert.ok(syncReads > 16 && syncReads < 40);
   const timing = /reads=40 readConcurrency=4 .*readMs=(\d+) hashMs=(\d+)/.exec(messages.at(-1)!);
   assert.ok(timing);
   assert.equal(Number(timing[1]), (syncReads - 16) * 2);
   assert.equal(Number(timing[2]), hashMs);
 });
+
+test("fresh parallel evidence inspects the verified bytes and updates the metadata cache", async (t) => {
+  const { root, file } = typesDir(t);
+  for (let i = 0; i < 32; i++)
+    fs.writeFileSync(path.join(root, `entry-${i}.d.ts`), `export type Entry = ${i};`);
+  const original = treeFingerprint(root, noLog, true);
+  const { atime, mtime } = fs.statSync(file);
+  fs.writeFileSync(file, "export declare const value = 2;\n");
+  fs.utimesSync(file, atime, mtime);
+  const expected = filesFingerprint(readTree(root));
+  assert.notEqual(expected, original);
+
+  let time = 0;
+  t.mock.method(performance, "now", () => ++time);
+  const counts = trackAsyncFiles(t);
+  let inspected: string | undefined;
+  const messages: string[] = [];
+  const log = createLogger({ enabled: () => true, write: (_, line) => messages.push(line) });
+  const evidence = await readCheckedInstalledEvidence(root, log, {
+    inspect: (files) => (inspected = filesFingerprint(files)),
+    measureReads: true,
+  });
+  assert.equal(counts.peak, 4);
+  assert.equal(counts.live, 0);
+  assert.equal(inspected, expected);
+  assert.equal(evidence.filesFingerprint, expected);
+  assert.ok(evidence.fileReadMs! > 0);
+  assert.match(
+    messages.at(-1)!,
+    /fingerprint\.types\.miss .*fresh=true .*reads=33 readConcurrency=4/,
+  );
+  const read = t.mock.method(fs, "readFileSync");
+  assert.equal(treeFingerprint(root, log), expected);
+  assert.equal(read.mock.callCount(), 0);
+  assert.match(messages.at(-1)!, /fingerprint\.types\.hit .*reads=0/);
+});
+
+test("a slow group after the first sample does not restart a fresh read", async (t) => {
+  const { root } = typesDir(t);
+  for (let i = 0; i < 31; i++)
+    fs.writeFileSync(path.join(root, `entry-${i}.d.ts`), `export type Entry = ${i};`);
+  const expected = filesFingerprint(readTree(root));
+  let time = 0;
+  let reads = 0;
+  t.mock.method(performance, "now", () => time);
+  const read = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof read>) => {
+    if (++reads > 16) time += 1;
+    return read(...args);
+  });
+  const counts = trackAsyncFiles(t);
+  assert.equal((await readCheckedInstalledEvidence(root, noLog, {})).filesFingerprint, expected);
+  assert.equal(reads, 32);
+  assert.equal(counts.opened, 0);
+});
+
+test(
+  "a failed parallel read waits for the other handles to close",
+  { timeout: 5000 },
+  async (t) => {
+    const { root } = typesDir(t);
+    for (let i = 0; i < 32; i++)
+      fs.writeFileSync(path.join(root, `entry-${i}.d.ts`), `export type Entry = ${i};`);
+    let time = 0;
+    t.mock.method(performance, "now", () => ++time);
+    let markBatchOpened!: () => void;
+    let markFailedClosed!: () => void;
+    let releaseSibling!: () => void;
+    const batchOpened = new Promise<void>((resolve) => (markBatchOpened = resolve));
+    const failedClosed = new Promise<void>((resolve) => (markFailedClosed = resolve));
+    const siblingReleased = new Promise<void>((resolve) => (releaseSibling = resolve));
+    let opened = 0;
+    const counts = trackAsyncFiles(t, async (handle, index) => {
+      if (++opened === 4) markBatchOpened();
+      await batchOpened;
+      if (index === 0) {
+        handle.readFile = async () => {
+          throw new Error("fixture read failed");
+        };
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          markFailedClosed();
+        };
+      }
+      if (index === 1) await siblingReleased;
+    });
+    let finished = false;
+    const result = readCheckedInstalledEvidence(root, noLog, {}).then((evidence) => {
+      finished = true;
+      return evidence;
+    });
+    try {
+      await failedClosed;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(finished, false);
+      assert.ok(counts.live > 0);
+    } finally {
+      releaseSibling();
+    }
+    assert.equal((await result).filesFingerprint, "");
+    assert.deepEqual(counts, { opened: 4, live: 0, peak: 4 });
+  },
+);
 
 test("the exclusive retry detects a file added after enumerating a nested directory", async (t) => {
   const { root } = typesDir(t);
@@ -224,7 +354,7 @@ test("the exclusive retry detects a file added after enumerating a nested direct
   });
   const log = createLogger({ enabled: () => true, write: () => {} });
   await assert.rejects(
-    retryTreeFingerprint(root, log),
+    checkedTreeFingerprint(root, log),
     /types directory changed during verification/,
   );
   assert.ok(added);
@@ -244,7 +374,10 @@ test("the exclusive retry detects a same-name replacement after the original fil
     return readFileSync(...args);
   });
 
-  await assert.rejects(retryTreeFingerprint(root, noLog), /types file changed during verification/);
+  await assert.rejects(
+    checkedTreeFingerprint(root, noLog),
+    /types file changed during verification/,
+  );
   assert.deepEqual(fs.readdirSync(root).sort(), ["index.d.ts", "later.d.ts"]);
 });
 
@@ -267,7 +400,10 @@ test("the exclusive retry detects a same-size in-place edit after the bytes were
     }
     return bytes;
   });
-  await assert.rejects(retryTreeFingerprint(root, noLog), /types file changed during verification/);
+  await assert.rejects(
+    checkedTreeFingerprint(root, noLog),
+    /types file changed during verification/,
+  );
   assert.ok(edited);
   const after = fs.lstatSync(file, { bigint: true });
   assert.deepEqual(
@@ -307,7 +443,7 @@ test("the exclusive retry detects a previously skipped entry becoming a regular 
         });
         const directories = t.mock.method(fs, "readdirSync");
         await assert.rejects(
-          retryTreeFingerprint(root, noLog),
+          checkedTreeFingerprint(root, noLog),
           /types directory changed during verification/,
         );
         assert.ok(replaced);
@@ -332,7 +468,7 @@ test("exclusive recovery rechecks a file edited after reading it on the second p
     }
     return bytes;
   });
-  const evidence = await readInstalledEvidenceForRetry(root, noLog);
+  const evidence = await readCheckedInstalledEvidence(root, noLog);
   assert.equal(firstFileReads, 2);
   assert.equal(evidence.filesFingerprint, "");
 });
@@ -367,7 +503,7 @@ test("a metadata error in an adaptive batch does not mask another file's read er
   t.mock.method(performance, "now", () => (elapsed += 1));
   const messages: string[] = [];
   const log = createLogger({ enabled: () => true, write: (_, line) => messages.push(line) });
-  const evidence = await readInstalledEvidenceForRetry(root, log);
+  const evidence = await readCheckedInstalledEvidence(root, log);
   assert.ok(changedOnce && failedOnce);
   assert.equal(evidence.filesFingerprint, "");
   assert.ok(messages.some((line) => /types\.installed\.read-failed .*\bcode=EIO\b/.test(line)));
@@ -397,7 +533,7 @@ test("a metadata error in the final check does not mask a later file replacement
   });
   const messages: string[] = [];
   const log = createLogger({ enabled: () => true, write: (_, line) => messages.push(line) });
-  const evidence = await readInstalledEvidenceForRetry(root, log);
+  const evidence = await readCheckedInstalledEvidence(root, log);
   assert.ok(edited);
   assert.equal(evidence.filesFingerprint, "");
   assert.ok(messages.some((line) => line.startsWith("types.installed.read-failed ")));
@@ -454,7 +590,7 @@ test("a metadata error while reading does not mask a later file replacement", as
       }
       const messages: string[] = [];
       const log = createLogger({ enabled: () => true, write: (_, line) => messages.push(line) });
-      const evidence = await readInstalledEvidenceForRetry(root, log);
+      const evidence = await readCheckedInstalledEvidence(root, log);
       assert.ok(replaced);
       assert.equal(evidence.filesFingerprint, "");
       assert.ok(
@@ -489,7 +625,7 @@ test("exclusive verification retries once when a file's metadata changes", async
         return bytes;
       });
 
-      const evidence = await readInstalledEvidenceForRetry(root, log);
+      const evidence = await readCheckedInstalledEvidence(root, log);
       assert.equal(touches, change === "timestamps on both passes" ? 2 : 1);
       assert.equal(
         messages.filter((line) => /fingerprint\.types\.retry\.metadata-changed /.test(line)).length,

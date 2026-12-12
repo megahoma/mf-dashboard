@@ -42,8 +42,11 @@ import {
 } from "../src/features/rebuild-types/lib/build-cache.ts";
 import {
   compilerInputsFingerprint,
+  needsPrivateSdkBuildInfo,
   parallelCompilerContext,
   prepareCompilerOutput,
+  sdkBuildInfoBypass,
+  sdkRetainsTypes,
   tspcApiProcessFailure,
 } from "../src/features/rebuild-types/lib/compiler-inputs.ts";
 import { stageTypesOutput } from "../src/features/rebuild-types/lib/generated-zip.ts";
@@ -1704,7 +1707,157 @@ console.log(${JSON.stringify(source)});
   assert.equal(fs.readFileSync(compilerCalls, "utf8"), "list\n");
 });
 
-test("tspc uses SDK incremental output by default without collecting ZIP cache inputs", async (t) => {
+test("direct SDK builds isolate tsc and tspc state even when ZIP reuse is unavailable", async (t) => {
+  const { folder } = fixture(t).app("catalog", 4501);
+  const fromApp = createRequire(path.join(folder, "package.json"));
+  const modules = path.join(folder, "node_modules");
+  installGeneratorFixture(folder, "");
+  fs.writeFileSync(
+    path.join(modules, "@module-federation/dts-plugin/package.json"),
+    '{"version":"2.9.0"}',
+  );
+  const tspc = { compilerInstance: "tspc" };
+  for (const [version, remote, expected] of [
+    ["5.9.2", tspc, true],
+    ["5.9.3", { compilerInstance: "tspc --skipLibCheck true" }, true],
+    ["5.9.3", { ...tspc, afterGenerate: () => {} }, true],
+    ["5.9.3", { ...tspc, implementation: "./custom.js" }, false],
+    ["5.9.3", {}, true],
+    ["5.9.3", { compilerInstance: "tsc" }, true],
+    ["5.9.3", { compilerInstance: "tsc --skipLibCheck true" }, true],
+    ["5.9.3", { compilerInstance: "tsc", afterGenerate: () => {} }, true],
+    ["5.9.3", { compilerInstance: "custom-tsc" }, false],
+    ["7.0.0", { compilerInstance: "tsc" }, false],
+    ["7.0.0", tspc, false],
+  ] as const) {
+    fs.writeFileSync(path.join(modules, "typescript/package.json"), JSON.stringify({ version }));
+    assert.equal(await needsPrivateSdkBuildInfo(fromApp, remote, folder, undefined), expected);
+  }
+});
+
+test("SDK build info requires matching normalized and real directories", (t) => {
+  const workspace = fixture(t);
+  const app = workspace.app("catalog", 4501).folder;
+  const peer = workspace.app("peer", 4502).folder;
+  assert.equal(sdkBuildInfoBypass({ context: app + path.sep }, app), undefined);
+  assert.equal(sdkBuildInfoBypass({ context: app }, app + path.sep), undefined);
+  assert.equal(sdkBuildInfoBypass({ context: peer }, app), "sdk-context-unverified");
+  // Windows resolves ".." before following a junction.
+  if (process.platform === "win32") return;
+  const nested = path.join(peer, "nested");
+  fs.mkdirSync(nested);
+  const link = path.join(app, "linked");
+  fs.symlinkSync(nested, link, "junction");
+  const ambiguous = `${link}${path.sep}..`;
+  assert.equal(path.resolve(ambiguous), app);
+  assert.equal(sdkBuildInfoBypass({ context: ambiguous }, app), "sdk-context-unverified");
+  assert.equal(sdkBuildInfoBypass({ context: app }, ambiguous), "sdk-context-unverified");
+});
+
+test("SDK build info detection reads UTF-16 projects and distinguishes unverifiable options", (t) => {
+  const { folder } = fixture(t).app("catalog", 4501);
+  const remote = { context: folder, tsConfigPath: "./types.json" };
+  const config = path.join(folder, remote.tsConfigPath);
+  for (const bigEndian of [false, true]) {
+    for (const custom of [false, true]) {
+      const options = custom ? { tsBuildInfoFile: "custom.tsbuildinfo" } : { incremental: true };
+      const bytes = Buffer.from(
+        `\uFEFF{/* project */"compilerOptions":${JSON.stringify(options)},}`,
+        "utf16le",
+      );
+      fs.writeFileSync(config, bigEndian ? bytes.swap16() : bytes);
+      assert.equal(sdkBuildInfoBypass(remote, folder), custom ? "custom-build-info" : undefined);
+    }
+  }
+  fs.writeFileSync(config, '{"compilerOptions":');
+  assert.equal(sdkBuildInfoBypass(remote, folder), "compiler-config-unverified");
+});
+
+for (const [command, reason] of [
+  ["tsc", "sdk-context-unverified"],
+  ["tspc", "custom-build-info"],
+  ["tsc --tsBuildInfoFile custom.tsbuildinfo", "custom-build-info"],
+  ["tsc @build.args", "compiler-response-file"],
+  ['tspc --pretty false "@build flags.rsp"', "compiler-response-file"],
+] as const) {
+  test(`build info handling keeps the original SDK command and skips ZIP reuse for ${command}`, async (t) => {
+    const workspace = fixture(t);
+    const app = workspace.app("catalog", 4501);
+    const context =
+      reason === "sdk-context-unverified" ? workspace.app("peer", 4502).folder : app.folder;
+    app.configFile = path.join(app.folder, "rsbuild.config.cjs");
+    fs.writeFileSync(
+      app.configFile,
+      `
+const { pluginModuleFederation } = require("@module-federation/rsbuild-plugin");
+module.exports = { plugins: [pluginModuleFederation({
+  name: "catalog", exposes: { ".": "./index.ts" },
+  dts: { generateTypes: { context: ${JSON.stringify(context)}, compilerInstance: ${JSON.stringify(command)}, tsConfigPath: "./types.json" } }
+})] };
+`,
+    );
+    fs.writeFileSync(
+      path.join(app.folder, "types.json"),
+      command === "tspc"
+        ? '\uFEFF{/* SDK project */"compilerOptions":{"tsBuildInfoFile":"custom.tsbuildinfo",},}'
+        : "{}",
+    );
+    installGeneratorFixture(
+      app.folder,
+      `
+if (dtsManagerOptions.remote.compilerInstance !== ${JSON.stringify(command)} ||
+    dtsManagerOptions.remote.context !== ${JSON.stringify(context)} ||
+    dtsManagerOptions.remote.tsConfigPath !== "./types.json") throw new Error("SDK options changed");
+fs.mkdirSync("dist", { recursive: true });
+fs.appendFileSync("calls", "emit\\n");
+fs.writeFileSync("dist/@mf-types.zip", Buffer.from([80, 75, 3, 4, 1]));
+`,
+    );
+    fs.writeFileSync(
+      path.join(app.folder, "node_modules/@module-federation/dts-plugin/package.json"),
+      '{"version":"2.9.0"}',
+    );
+    const states = [...new Set([app.folder, context])].map((dir) =>
+      path.join(dir, "node_modules/.cache/mf-types/.tsbuildinfo"),
+    );
+    const state = JSON.stringify({ fileNames: ["index.ts"], version: "5.9.3" });
+    for (const file of states) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, state);
+    }
+    const calls = path.join(app.folder, "calls");
+    const request = {
+      appDir: app.folder,
+      name: app.name,
+      configFile: app.configFile,
+      envMode: "development",
+      workspaceFingerprint: "same",
+    };
+    await assert.rejects(
+      generateLocalFederatedTypes({ ...request, parallel: true }),
+      (error) =>
+        error instanceof DiagnosticError &&
+        error.details.reason === "parallel-output" &&
+        error.details.parallelCheck === reason,
+    );
+    assert.equal(fs.existsSync(calls), false);
+    for (const [cacheBypass, expected] of [
+      [undefined, reason],
+      ["source-changed", reason],
+      ["cache-disabled", "cache-disabled"],
+      ["forced-rebuild", "forced-rebuild"],
+    ] as const) {
+      const archive = await generateLocalFederatedTypes({ ...request, cacheBypass });
+      assert.equal(archive.cacheReason, expected);
+      assert.equal(archive.current, false);
+      assert.equal(archive.inputsFingerprint, null);
+      for (const file of states) assert.equal(fs.readFileSync(file, "utf8"), state);
+    }
+    assert.equal(fs.readFileSync(calls, "utf8"), "emit\n".repeat(4));
+  });
+}
+
+test("tspc keeps the original command for an unknown SDK without collecting ZIP cache inputs", async (t) => {
   const f = fixture(t);
   const app = f.app("catalog", 4501);
   app.configFile = path.join(app.folder, "rsbuild.config.cjs");
@@ -1735,12 +1888,14 @@ fs.writeFileSync("dist/@mf-types.zip", Buffer.from([80, 75, 3, 4, 1]));
   );
   const messages: string[] = [];
   const log = createLogger({ enabled: () => true, write: (_level, line) => messages.push(line) });
-  const context = f.context([app], { log });
+  const statuses: RebuildAppStatus[] = [];
+  const context = f.context([app], { log, status: (updates) => statuses.push(...updates) });
   for (const useBuildCache of [true, false]) {
     const report = await rebuildAllTypes({ ...context, useBuildCache });
     assert.deepEqual(report.failed, []);
     assert.deepEqual(report.rebuilt, [app.name]);
     assert.deepEqual(report.current, []);
+    assert.equal(statuses.at(-1)?.cacheDetail, useBuildCache ? "unsupported-compiler" : undefined);
   }
   assert.equal(fs.existsSync(marker), false);
   assert.equal(context.confirmations.generation(app.name)?.local, undefined);
@@ -1944,6 +2099,21 @@ exports.retrieveTypesAssetsInfo = options => {
     }
   },
 );
+
+test("compiler input batches preserve the serial SHA-256 framing and reject unreadable files", async (t) => {
+  const { folder } = fixture(t).app("catalog", 4501);
+  const files = ["z", "a", "m", "b", "q"].map((name) => path.join(folder, name));
+  const expected = createHash("sha256").update(JSON.stringify(["workspace", "config"]));
+  for (const file of files) {
+    const bytes = Buffer.from(path.basename(file).repeat(256));
+    fs.writeFileSync(file, bytes);
+    expected.update(JSON.stringify(file)).update(createHash("sha256").update(bytes).digest());
+  }
+  const fingerprint = () => compilerInputsFingerprint("workspace", { config: "config", files });
+  assert.equal(await fingerprint(), expected.digest("hex"));
+  fs.unlinkSync(files[1]);
+  await assert.rejects(fingerprint(), { code: "ENOENT" });
+});
 
 test("tspc subprocess diagnostics distinguish timeout, output limits and exit code", async () => {
   const run = promisify(childProcess.execFile);
@@ -2149,7 +2319,17 @@ if (parallel) {
     assert.equal(cache, path.join(tmp, 'ts-patch'));
   }
   assert.equal(process.env.npm_config_script_shell, '/bin/sh');
-  assert.equal(dtsManagerOptions.remote.compilerInstance, 'tspc');
+  const command = dtsManagerOptions.remote.compilerInstance;
+  if (process.env.FIXTURE_STAGED) {
+    assert.equal(command, 'tspc');
+  } else {
+    const prefix = 'tspc --tsBuildInfoFile ';
+    assert.ok(command.startsWith(prefix));
+    const info = JSON.parse(command.slice(prefix.length));
+    assert.equal(path.dirname(path.dirname(info)), tmp);
+    assert.equal(fs.existsSync(info), false);
+    fs.writeFileSync(info, 'private compiler state');
+  }
   const projectTypes = JSON.parse(fs.readFileSync('tsconfig.json')).compilerOptions?.types;
   if (projectTypes) assert.deepEqual(JSON.parse(fs.readFileSync(dtsManagerOptions.remote.tsConfigPath)).compilerOptions.types, projectTypes);
   if (process.env.FIXTURE_PLUGIN_BASE) {
@@ -2183,7 +2363,7 @@ fs.writeFileSync('dist/@mf-types.zip', Buffer.from([80,75,3,4,65]));`,
 const fs = require('node:fs');
 const readConfig = exports.retrieveRemoteConfig;
 exports.retrieveRemoteConfig = options => {
-  fs.appendFileSync('sdk-config-reads', 'read\\n');
+  fs.appendFileSync(path.join(options.context, 'sdk-config-reads'), 'read\\n');
   const config = readConfig(options);
   config.tsConfig.extends = options.tsConfigPath ?? config.tsConfig.extends;
   config.tsConfig.compilerOptions = {
@@ -2273,6 +2453,46 @@ exports.retrieveTypesAssetsInfo = options => {
     serialMessages.length = 0;
     const firstConfig = path.join(first.folder, "tsconfig.json");
     const supportedConfig = fs.readFileSync(firstConfig, "utf8");
+    const fromApp = createRequire(first.configFile);
+    const remoteOptions = {
+      context: first.folder,
+      moduleFederationConfig: { exposes: { ".": "./index.ts" } },
+      tsConfigPath: firstConfig,
+      compilerInstance: "tspc",
+    };
+    const compilerContext = await parallelCompilerContext(
+      fromApp,
+      remoteOptions,
+      first.folder,
+      undefined,
+    );
+    for (const [source, expected] of [
+      [supportedConfig, ["retained-types-config"]],
+      [
+        '{"compilerOptions":{"incremental":false}}',
+        ["retained-types-config", "retained-types-sdk"],
+      ],
+      [
+        '{"compilerOptions":{"tsBuildInfoFile":"custom.tsbuildinfo"}}',
+        ["retained-types-config", "retained-types-sdk"],
+      ],
+      ["{/* JSONC */}", ["retained-types-config", "retained-types-sdk"]],
+    ] as const) {
+      fs.writeFileSync(firstConfig, source);
+      const operations: string[] = [];
+      const retained = await sdkRetainsTypes(
+        fromApp,
+        remoteOptions,
+        compilerContext,
+        async (phase, work, operation) => {
+          operations.push(operation ?? phase);
+          return work();
+        },
+      );
+      assert.deepEqual(operations, expected);
+      if (source === supportedConfig) assert.equal(retained, true);
+    }
+    fs.writeFileSync(firstConfig, supportedConfig);
     fs.writeFileSync(
       firstConfig,
       '{"compilerOptions":{"plugins":[{"transform":"./unknown.cjs"}]}}',
@@ -2299,8 +2519,30 @@ exports.retrieveTypesAssetsInfo = options => {
       parallel: true,
       exclusiveSlot: true as const,
     };
-    await generateLocalFederatedTypes(exclusiveInput);
+    await generateLocalFederatedTypes({ ...exclusiveInput, cacheBypass: "cache-disabled" });
     assert.equal(fs.readFileSync(path.join(first.folder, "generation-mode"), "utf8"), "exclusive");
+    // The slot is still exclusive, but the SDK must see private compiler state
+    // when the worker checks whether a ZIP can be reused.
+    await generateLocalFederatedTypes(exclusiveInput);
+    assert.equal(fs.readFileSync(path.join(first.folder, "generation-mode"), "utf8"), "parallel");
+    const listMarker = path.join(first.folder, "compiler-list-ran");
+    const beforeRejectedProbe = fs.readFileSync(listMarker, "utf8");
+    fs.writeFileSync(
+      firstConfig,
+      '{"compilerOptions":{"plugins":[{"transform":"./unknown.cjs"}]}}',
+    );
+    try {
+      await assert.rejects(
+        generateLocalFederatedTypes(exclusiveInput),
+        (error: unknown) =>
+          error instanceof DiagnosticError &&
+          error.details.reason === "parallel-output" &&
+          error.details.parallelCheck === "compiler-transformers-unverified",
+      );
+      assert.equal(fs.readFileSync(listMarker, "utf8"), beforeRejectedProbe);
+    } finally {
+      fs.writeFileSync(firstConfig, supportedConfig);
+    }
     const sdkReadsBeforeContextOverride = fs.readFileSync(
       path.join(first.folder, "sdk-config-reads"),
       "utf8",
@@ -2311,6 +2553,7 @@ exports.retrieveTypesAssetsInfo = options => {
     fs.symlinkSync(nested, linked, "dir");
     const contextOverrides: Record<string, string>[] = [
       { FIXTURE_SDK_CONTEXT: second.folder },
+      { FIXTURE_SDK_CONTEXT: `${linked}${path.sep}..`, FIXTURE_DTS_CWD: first.folder },
       { FIXTURE_SDK_CWD: second.folder },
       { FIXTURE_SDK_CWD: `${linked}${path.sep}..` },
       { FIXTURE_SDK_CWD: second.folder, FIXTURE_COMPILER: "tsc" },
@@ -4068,7 +4311,9 @@ module.exports = class {
     t,
     `
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 let targetReads = 0;
+let asyncReads = 0;
 let elapsed = 0;
 Object.defineProperty(performance, "now", { value: () => elapsed });
 const target = ${JSON.stringify(fs.realpathSync.native(destination) + path.sep)};
@@ -4077,9 +4322,23 @@ fs.readFileSync = (file, ...args) => {
   const bytes = read(file, ...args);
   if (typeof file === "number") elapsed += 40;
   else if (typeof file === "string" && file.startsWith(target))
-    elapsed += ++targetReads <= ${entries.length} ? 40 : 10;
+    elapsed += ++targetReads <= 16 ? 40 : 10;
   return bytes;
 };
+const open = fs.promises.open;
+fs.promises.open = async (file, ...args) => {
+  const handle = await open(file, ...args);
+  if (typeof file === "string" && file.startsWith(target)) {
+    const readFile = handle.readFile.bind(handle);
+    handle.readFile = async (...options) => {
+      const bytes = await readFile(...options);
+      elapsed += ++asyncReads <= ${entries.length} ? 20 : 5;
+      return bytes;
+    };
+  }
+  return handle;
+};
+syncBuiltinESMExports();
 `,
   );
 
@@ -4131,8 +4390,11 @@ fs.readFileSync = (file, ...args) => {
   const preparationReads = messages
     .slice(0, profileIndex)
     .filter(isDestinationEvent)
-    .filter((line) => /fingerprint\.types\.miss .*reads=32/.test(line))
-    .map((line) => Number(/readMs=(\d+)/.exec(line)?.[1]));
+    .filter((line) => /fingerprint\.types\.miss .*reads=32 readConcurrency=4/.test(line))
+    .map(
+      (line) =>
+        Number(/readMs=(\d+)/.exec(line)?.[1]) + Number(/probeReadMs=(\d+)/.exec(line)?.[1]),
+    );
   assert.deepEqual(preparationReads, [1280, 320]);
   assert.match(messages[profileIndex], /installedReadMs=1600(?: |$)/);
   const generation = messages.indexOf("exclusive generation started");

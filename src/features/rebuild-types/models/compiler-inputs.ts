@@ -10,6 +10,14 @@ export const TSPC_API_PROBE_EXIT = {
 } as const;
 const probeChecks = Object.keys(TSPC_API_PROBE_EXIT) as (keyof typeof TSPC_API_PROBE_EXIT)[];
 
+const sdkBuildInfoBypasses = [
+  "sdk-context-unverified",
+  "custom-build-info",
+  "compiler-response-file",
+  "compiler-config-unverified",
+] as const;
+export type SdkBuildInfoBypass = (typeof sdkBuildInfoBypasses)[number];
+
 export const TSPC_API_DECISIONS = [
   "selected",
   "cli-fallback-probe-failed",
@@ -20,6 +28,7 @@ export const TSPC_API_DECISIONS = [
   "environment-disabled",
   "isolated-mode-required",
   "exclusive-retained",
+  ...sdkBuildInfoBypasses,
   "compiler-context-rejected",
   "preflight-rejected",
   "unsupported-ts-patch-version",
@@ -66,6 +75,11 @@ export type CompilerRemoteOptions = {
 export type CompilerOutput = {
   freshBuildInfo?: boolean;
   emitConfig?: { path: string; original: string; compilerDirectory: string };
+  tspcZipCheck?: {
+    inputs(workspaceFingerprint: string): Promise<string>;
+    outputs(): Promise<string>;
+    verifyDeclarations(): Promise<void>;
+  };
   verifyResolution?: () => Promise<void>;
   verifyContents?: () => Promise<void>;
   writePaths?: () => Promise<{ paths: readonly string[]; declarationTrees: readonly string[] }>;
@@ -77,6 +91,7 @@ export type CompilerInputs = {
 };
 
 export type CacheUnavailable =
+  | SdkBuildInfoBypass
   | "compiler-unverified"
   | "transformer-unverified"
   | "extraction-unverified"
@@ -85,6 +100,8 @@ export type CacheUnavailable =
   | "custom-command";
 
 export type CacheInputFailure =
+  | "tspc-zip-inputs"
+  | "tspc-zip-check-emit"
   | "remote-options-missing"
   | "unsupported-compiler"
   | "custom-implementation"

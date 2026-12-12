@@ -12,7 +12,8 @@ import type {
 import { typesState } from "../models/state.ts";
 import { installedFreshness, sourceFreshness } from "./freshness.ts";
 import {
-  retryTreeFingerprint,
+  checkedTreeFingerprint,
+  SlowTypesRead,
   treeFingerprint,
   TypesFileMetadataChanged,
 } from "./tree-fingerprint.ts";
@@ -43,23 +44,56 @@ export function readInstalledEvidence(
   return fileReadMs === undefined ? evidence : { ...evidence, fileReadMs };
 }
 
-export async function readInstalledEvidenceForRetry(
+export async function readCheckedInstalledEvidence(
   destination: string,
   log: LogContext,
+  fresh?: { inspect?: Parameters<typeof treeFingerprint>[3]; measureReads?: true },
 ): Promise<InstalledEvidence> {
   if (!installedDirectoryExists(destination))
     return { folderExists: false, filesFingerprint: null };
-  const read = () => retryTreeFingerprint(destination, log);
+  let fileReadMs: number | undefined;
+  let probeReadMs = 0;
+  const recordReads = (durationMs: number) => (fileReadMs = (fileReadMs ?? 0) + durationMs);
+  const readChecked = () =>
+    checkedTreeFingerprint(
+      destination,
+      log,
+      fresh && {
+        inspect: fresh.inspect,
+        measureReads: fresh.measureReads ? recordReads : undefined,
+        probeReadMs,
+      },
+    );
+  const read = async () => {
+    if (fresh) {
+      try {
+        return treeFingerprint(
+          destination,
+          log,
+          true,
+          fresh.inspect,
+          fresh.measureReads ? recordReads : undefined,
+          true,
+        );
+      } catch (error) {
+        if (!(error instanceof SlowTypesRead)) throw error;
+        probeReadMs = error.readMs;
+      }
+    }
+    return readChecked();
+  };
+  let evidence: InstalledEvidence;
   try {
     const filesFingerprint = await read().catch((error: unknown) => {
       if (!(error instanceof TypesFileMetadataChanged)) throw error;
       log.event("debug", "fingerprint.types.retry.metadata-changed", { path: destination });
-      return read();
+      return readChecked();
     });
-    return { folderExists: true, filesFingerprint };
+    evidence = { folderExists: true, filesFingerprint };
   } catch (error) {
-    return installedReadFailed(destination, log, error);
+    evidence = installedReadFailed(destination, log, error);
   }
+  return fileReadMs === undefined ? evidence : { ...evidence, fileReadMs: Math.round(fileReadMs) };
 }
 
 function installedDirectoryExists(destination: string): boolean {

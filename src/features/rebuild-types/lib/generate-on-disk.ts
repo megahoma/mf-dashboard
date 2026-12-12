@@ -25,6 +25,7 @@ import {
 import { stageTypesOutput } from "./generated-zip.ts";
 import { rebuildConfigFingerprint } from "./inputs-fingerprint.ts";
 import { prepareGeneration } from "./load-project.ts";
+import { reuseTspcZip } from "./tspc-zip-cache.ts";
 
 export async function generateTypesOnDisk(
   input: GenerationRequest,
@@ -42,10 +43,10 @@ export async function generateTypesOnDisk(
     if (readBuildConfig() !== buildConfig)
       throw new Error("Build configuration changed during type generation");
   };
-  const { mfRequire, remote, compilerCwd, zipPath, port, generate } = await measure(
-    "prepareMs",
-    () => prepareGeneration(input, captureDirectory, registry, archiveLog),
-  );
+  const { mfRequire, remote, compilerCwd, zipPath, port, generate, buildInfoBypass } =
+    await measure("prepareMs", () =>
+      prepareGeneration(input, captureDirectory, registry, archiveLog),
+    );
   const local = "workspaceFingerprint" in input;
   const tspc = usesTsPatch(remote);
   let apiDecisionRecorded = false;
@@ -54,26 +55,57 @@ export async function generateTypesOnDisk(
     apiDecisionRecorded = true;
     compiler.recordTspcApi?.(decision, failure);
   };
-  const parallelCompiler =
-    local && input.parallel
-      ? await measure(
-          "inputsMs",
-          () => parallelCompilerContext(mfRequire, remote, input.appDir, compilerCwd),
-          "compiler-context",
-        ).catch((error) => {
-          recordTspcApi("compiler-context-rejected");
-          throw error;
-        })
-      : undefined;
+  const checkCompilerContext = () =>
+    measure(
+      "inputsMs",
+      () => parallelCompilerContext(mfRequire, remote, input.appDir, compilerCwd),
+      "compiler-context",
+    ).catch((error) => {
+      recordTspcApi("compiler-context-rejected");
+      throw error;
+    });
+  if (buildInfoBypass) {
+    // The path can be shared across apps. Only the original SDK can keep this
+    // state in sync with retained declarations, even on a forced rebuild.
+    recordTspcApi(buildInfoBypass);
+    if (
+      local &&
+      input.parallel &&
+      (!input.exclusiveSlot || buildInfoBypass === "sdk-context-unverified")
+    )
+      throw parallelOutputError(buildInfoBypass);
+    verifyBuildConfig();
+    const zip = await generate(measure, compiler);
+    verifyBuildConfig();
+    return {
+      archive: {
+        ...zip,
+        inputsFingerprint: null,
+        current: false,
+        ...(local && {
+          cacheReason:
+            input.cacheBypass === "forced-rebuild" || input.cacheBypass === "cache-disabled"
+              ? input.cacheBypass
+              : buildInfoBypass,
+        }),
+      },
+      port,
+    };
+  }
+  const parallelCompiler = local && input.parallel ? await checkCompilerContext() : undefined;
+  // The scheduler already reserves every slot for a sole root or sink. Keep
+  // compiler isolation for ZIP verification, including misses and forced emits.
+  // Only an uncached build can take the direct retained SDK shortcut.
   const exclusiveRetainedTypes =
     local &&
     input.exclusiveSlot &&
+    input.cacheBypass === "cache-disabled" &&
     compilerCwd === undefined &&
     parallelCompiler?.cwd === path.resolve(input.appDir) &&
     tspc &&
     (await measure(
       "inputsMs",
-      () => sdkRetainsTypes(mfRequire, remote, parallelCompiler),
+      () => sdkRetainsTypes(mfRequire, remote, parallelCompiler, measure),
       "retained-types",
     ));
   const parallel = parallelCompiler !== undefined && !exclusiveRetainedTypes;
@@ -86,12 +118,27 @@ export async function generateTypesOnDisk(
   }
   let staged: ReturnType<typeof stageTypesOutput>;
   let output: CompilerOutput | undefined;
+  const originalScriptShell = process.env.npm_config_script_shell;
+  const restoreScriptShell = () => {
+    if (originalScriptShell === undefined) delete process.env.npm_config_script_shell;
+    else process.env.npm_config_script_shell = originalScriptShell;
+  };
   const verifyCompilerInputs = async () => {
     if (output?.verifyResolution)
       await measure("inputsMs", output.verifyResolution, "verify-resolution");
     if (output?.verifyContents) await measure("inputsMs", output.verifyContents, "verify-contents");
   };
-  const generateWithChecks = async (cacheInputs?: CompilerInputs) => {
+  const prepareOutput = async (
+    cacheInputs?: CompilerInputs,
+    tspcCacheZipPath?: string,
+    recheck = false,
+  ) => {
+    if (recheck) {
+      // Check npm's own settings before pinning the shell again for the SDK.
+      restoreScriptShell();
+      apiDecisionRecorded = false;
+    }
+    const compilerContext = recheck ? await checkCompilerContext() : parallelCompiler;
     output = await measure(
       "inputsMs",
       () =>
@@ -116,8 +163,8 @@ export async function generateTypesOnDisk(
               ));
           },
           measure,
-          parallel ? parallelCompiler : undefined,
-          parallelTspc && registry && local && input.tsPatchCacheRoot
+          parallel ? compilerContext : undefined,
+          parallelTspc && !recheck && registry && local && input.tsPatchCacheRoot
             ? {
                 root: input.tsPatchCacheRoot,
                 directory: path.join(registry, "ts-patch"),
@@ -128,6 +175,7 @@ export async function generateTypesOnDisk(
           registry,
           recordTspcApi,
           input.experimentalTspcApi,
+          tspcCacheZipPath,
         ),
       "prepare-output",
     );
@@ -170,6 +218,10 @@ export async function generateTypesOnDisk(
       throw new Error("Could not verify compiler inputs for type publication");
     }
     if (parallelTspc) process.env.npm_config_script_shell = "/bin/sh";
+    return output;
+  };
+  const generateWithChecks = async (cacheInputs?: CompilerInputs) => {
+    await prepareOutput(cacheInputs);
     return generate(measure, compiler, output, staged);
   };
   // ts-patch writes backups even with TSP_SKIP_CACHE, and its path transformer probes TMPDIR.
@@ -184,14 +236,52 @@ export async function generateTypesOnDisk(
         }
       : {};
   const previousEnv = Object.keys(isolatedEnv).map((key) => [key, process.env[key]] as const);
-  if (parallelTspc)
-    previousEnv.push(["npm_config_script_shell", process.env.npm_config_script_shell]);
   try {
     Object.assign(process.env, isolatedEnv);
     if (!local) {
       const generated = await generateWithChecks();
       const zip = generated.publish ? await generated.publish(verifyCompilerInputs) : generated;
       return { archive: { ...zip, inputsFingerprint: null, current: false }, port };
+    }
+    if (parallelTspc && input.cacheBypass !== "cache-disabled") {
+      const prepared = await prepareOutput(undefined, zipPath);
+      if (prepared?.tspcZipCheck) {
+        const archive = await reuseTspcZip(
+          input,
+          zipPath,
+          prepared.tspcZipCheck,
+          async () => {
+            const generated = await generate(measure, compiler, output, staged);
+            return generated.publish ? generated.publish(verifyCompilerInputs) : generated;
+          },
+          () =>
+            measure(
+              "inputsMs",
+              async () => {
+                verifyBuildConfig();
+                const refreshed = await prepareOutput(undefined, zipPath, true);
+                verifyBuildConfig();
+                return refreshed?.tspcZipCheck;
+              },
+              "tspc-zip-fallback-preflight",
+            ),
+          measure,
+          verifyBuildConfig,
+        );
+        return { archive, port };
+      }
+      const generated = await generate(measure, compiler, output, staged);
+      const zip = generated.publish ? await generated.publish(verifyCompilerInputs) : generated;
+      return {
+        archive: {
+          ...zip,
+          inputsFingerprint: null,
+          current: false,
+          cacheReason: input.cacheBypass ?? "compiler-unverified",
+          ...(!input.cacheBypass && { cacheDetail: "unsupported-compiler" as const }),
+        },
+        port,
+      };
     }
     const { inputs, reason, detail } = await measure(
       "inputsMs",
@@ -213,6 +303,7 @@ export async function generateTypesOnDisk(
     recordTspcApi("preflight-rejected");
     throw error;
   } finally {
+    if (parallelTspc) restoreScriptShell();
     for (const [key, value] of previousEnv) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;

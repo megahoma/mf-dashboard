@@ -134,6 +134,41 @@ test("cached archives and unchanged installed types have distinct labels", async
   });
 });
 
+test("the build tooltip explains when the compiler does not support ZIP caching", (t) => {
+  const view = new TypesBuildView({ apps: [] }, (message) => message);
+  t.after(() => view.dispose());
+  view.setWorkspace([localApp("catalog", "/catalog")], "flat");
+  const [row] = view.getChildren();
+  const status = { app: "catalog", status: "rebuilt", cacheReason: "compiler-unverified" } as const;
+  view.update([{ ...status, cacheDetail: "unsupported-compiler" }]);
+  assert.equal(
+    view.getTreeItem(row).tooltip,
+    "ZIP caching is unavailable for this compiler configuration.",
+  );
+  view.update([{ ...status, cacheDetail: "compiler-failed" }]);
+  assert.equal(view.getTreeItem(row).tooltip, "Could not verify the compiler inputs.");
+  view.update([{ ...status, cacheDetail: "tspc-zip-inputs" }]);
+  assert.equal(
+    view.getTreeItem(row).tooltip,
+    "Could not read the compiler inputs to verify the cached ZIP.",
+  );
+  view.update([{ ...status, cacheDetail: "tspc-zip-check-emit" }]);
+  assert.equal(
+    view.getTreeItem(row).tooltip,
+    "Could not verify the retained declarations against the compiler output.",
+  );
+  view.update([{ ...status, cacheReason: "compiler-response-file" }]);
+  assert.equal(
+    view.getTreeItem(row).tooltip,
+    "The compiler uses a response file, so ZIP caching is disabled.",
+  );
+  view.update([{ ...status, cacheReason: "sdk-context-unverified" }]);
+  assert.equal(
+    view.getTreeItem(row).tooltip,
+    "Could not confirm that the SDK context is the application directory.",
+  );
+});
+
 test("discovered apps can be rebuilt in either layout before the first workspace build", (t) => {
   const view = new TypesBuildView();
   t.after(() => view.dispose());

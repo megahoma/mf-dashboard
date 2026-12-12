@@ -8,6 +8,8 @@ import { pathIsInside } from "../../../shared/lib/paths.ts";
 import type { LogContext } from "../../../shared/models/logging.ts";
 import { LocatedError, type SourceProblem } from "../../../shared/models/source-problem.ts";
 import { captureCompilerProblems } from "./compiler-problems.mts";
+import { needsPrivateSdkBuildInfo, sdkBuildInfoBypass } from "./compiler-inputs.ts";
+import { invalidateSdkBuildInfo } from "./sdk-build-info.ts";
 import type { StaticConfigValue } from "../../../entities/microfrontend/index.ts";
 import { DEFAULT_ENV_MODE, DEFAULT_TYPES_FOLDER } from "../../../shared/config/project.ts";
 import {
@@ -130,6 +132,17 @@ async function prepare(
     pluginOptions: loaded.mf,
   });
   assertCanGenerate(dtsManagerOptions);
+  // Resolve the toolchain before the last graph and write-path checks. Do not
+  // touch the SDK's cache until a direct emit is actually going to run.
+  const buildInfoBypass = sdkBuildInfoBypass(dtsManagerOptions?.remote, input.appDir);
+  const privateSdkBuildInfo =
+    !buildInfoBypass &&
+    (await needsPrivateSdkBuildInfo(
+      mfRequire,
+      dtsManagerOptions?.remote,
+      input.appDir,
+      configuredDts?.cwd,
+    ));
   const zipPath = path.resolve(
     input.appDir,
     (generate && generate.outputDir) || outputDir,
@@ -142,6 +155,7 @@ async function prepare(
     port: loaded.port,
     zipPath,
     mfRequire,
+    buildInfoBypass,
     remote: dtsManagerOptions?.remote,
     compilerCwd: configuredDts?.cwd,
     generate(
@@ -183,6 +197,8 @@ async function prepare(
         });
       };
       return captureCompilerProblems(compiler, async () => {
+        if (sdkBuildInfoBypass(dtsManagerOptions?.remote, input.appDir) !== buildInfoBypass)
+          throw new Error("Compiler build info configuration changed during type generation");
         if (staged) {
           try {
             await runSdk({ ...dtsManagerOptions, remote: staged.options });
@@ -206,6 +222,7 @@ async function prepare(
             ),
           );
         }
+        const freshBuildInfo = inputs?.freshBuildInfo ?? privateSdkBuildInfo;
         if (apiPath) {
           const stat = lstatSync(apiPath, { throwIfNoEntry: false });
           if (stat?.isFile() && stat.nlink > 1)
@@ -215,7 +232,7 @@ async function prepare(
         }
         const before = zipRevision(zipPath);
         // Isolate this emit from the SDK's persistent incremental state.
-        const build = inputs?.freshBuildInfo
+        const build = freshBuildInfo
           ? mkdtempSync(path.join(registry ?? tmpdir(), "mf-build-info-"))
           : undefined;
         try {
@@ -228,6 +245,8 @@ async function prepare(
                 },
               }
             : dtsManagerOptions;
+          // sdkBuildInfoBypass verified the SDK context again before this emit.
+          if (privateSdkBuildInfo) invalidateSdkBuildInfo(path.resolve(input.appDir));
           await runSdk(options);
         } catch (error) {
           if (emitConfig)
