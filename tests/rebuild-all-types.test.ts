@@ -4818,8 +4818,16 @@ test("resetting or disabling the build cache regenerates archives for subsequent
     remotes: [remote(first)],
   });
   const statuses = new Map<string, RebuildAppStatus>();
+  const archiveEvents: string[] = [];
   const context = f.context([viewer, first, second], {
     buildConcurrency: 2,
+    log: createLogger({
+      enabled: () => true,
+      write(level, line) {
+        if (level === "debug" && line.startsWith("types.rebuild.all.archive app=first "))
+          archiveEvents.push(line);
+      },
+    }),
     status(updates) {
       for (const update of updates) statuses.set(update.app, update);
     },
@@ -4834,6 +4842,7 @@ test("resetting or disabling the build cache regenerates archives for subsequent
   assert.deepEqual((await rebuildAllTypes(context, io)).rebuilt.sort(), generators);
   assert.equal(statuses.get(viewer.name)?.status, "installed");
   assert.equal(statuses.get(first.name)?.builtAt, initialBuild);
+  assert.equal(statuses.get(first.name)?.reusedAt, undefined);
   assert.equal(statuses.get(first.name)?.cacheReason, "no-confirmation");
   const legacy = f.confirmations.snapshot();
   const tsconfigFingerprint = f.confirmations.generation(first.name)?.tsconfigFingerprint;
@@ -4858,6 +4867,14 @@ test("resetting or disabling the build cache regenerates archives for subsequent
     ]),
   );
   assert.equal(statuses.get(first.name)?.builtAt, initialBuild);
+  assert.equal(statuses.get(first.name)?.reusedAt, now);
+  assert.equal(resumed.confirmations.generation(first.name)?.builtAt, initialBuild);
+  const zipId = resumed.confirmations.generation(first.name)?.zipHash.slice(0, 12);
+  assert.ok(zipId);
+  assert.deepEqual(archiveEvents, [
+    `types.rebuild.all.archive app=first status=rebuilt zipId=${zipId} builtAtMs=${initialBuild}`,
+    `types.rebuild.all.archive app=first status=cached zipId=${zipId} builtAtMs=${initialBuild} reusedAtMs=${now}`,
+  ]);
   assert.equal(statuses.get(first.name)?.cacheReason, "cache-hit");
   assert.equal(statuses.get(viewer.name)?.builtAt, undefined);
   assert.equal(statuses.get(viewer.name)?.cacheReason, undefined);

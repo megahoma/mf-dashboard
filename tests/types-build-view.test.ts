@@ -17,33 +17,38 @@ const { TypesBuildView } = await import("../src/app/lib/types-build-view.ts");
 test("cached archives and unchanged installed types have distinct labels", async (t) => {
   const builtAt = new Date(2025, 0, 5, 14, 32, 1).getTime();
   const day = 24 * 60 * 60 * 1_000;
-  let now = builtAt + 60 * 60 * 1_000;
+  const reusedAt = builtAt + 60 * 60 * 1_000;
+  let now = reusedAt;
   t.mock.method(Date, "now", () => now);
-  const shortTime = new Intl.DateTimeFormat(undefined, {
+  const time = new Intl.DateTimeFormat(undefined, {
     timeStyle: "short",
     hourCycle: "h23",
-  }).format(builtAt);
+  });
+  const shortTime = time.format(builtAt);
+  const cacheTime = time.format(reusedAt);
   const shortDateTime = new Intl.DateTimeFormat(undefined, {
     day: "numeric",
     month: "short",
     hour: "2-digit",
     minute: "2-digit",
     hourCycle: "h23",
-  }).format(builtAt);
-  const fullDate = new Intl.DateTimeFormat(undefined, {
+  }).format(reusedAt);
+  const dateTime = new Intl.DateTimeFormat(undefined, {
     dateStyle: "long",
     timeStyle: "medium",
     hourCycle: "h23",
-  }).format(builtAt);
+  });
+  const fullDate = dateTime.format(builtAt);
   const view = new TypesBuildView(
     {
       apps: [
         { app: "catalog", status: "current" },
-        { app: "legacy", status: "cached" },
+        { app: "legacy", status: "cached", builtAt },
         {
           app: "shared",
           status: "cached",
           builtAt,
+          reusedAt,
           cacheReason: "cache-hit",
           timings: {
             inputsMs: 250,
@@ -72,10 +77,11 @@ test("cached archives and unchanged installed types have distinct labels", async
   assert.equal(catalog.description, "No rebuild needed");
   assert.equal(catalog.tooltip, undefined);
   assert.equal(legacy.description, "Reused from cache");
-  assert.equal(legacy.tooltip, undefined);
-  assert.equal(shared.description, `Reused from cache · ${shortTime}`);
+  assert.equal(legacy.tooltip, `Archive built at ${fullDate}`);
+  assert.equal(shared.description, `Reused from cache · ${cacheTime}`);
   const cachedTooltip = [
     "Build inputs and the cached ZIP match the previous build.",
+    `ZIP reused from cache at ${dateTime.format(reusedAt)}`,
     `Archive built at ${fullDate}`,
     "",
     "Build timings",
@@ -85,8 +91,8 @@ test("cached archives and unchanged installed types have distinct labels", async
   ].join("\n");
   assert.equal(shared.tooltip, cachedTooltip);
   const sharedRow = view.getChildren()[2];
-  now = builtAt + day;
-  assert.equal(view.getTreeItem(sharedRow).description, `Reused from cache · ${shortTime}`);
+  now = reusedAt + day;
+  assert.equal(view.getTreeItem(sharedRow).description, `Reused from cache · ${cacheTime}`);
   now += 1;
   assert.equal(view.getTreeItem(sharedRow).description, `Reused from cache · ${shortDateTime}`);
   assert.equal(view.getTreeItem(sharedRow).tooltip, cachedTooltip);
@@ -99,6 +105,7 @@ test("cached archives and unchanged installed types have distinct labels", async
     "catalog — No rebuild needed",
     "",
     "legacy — Reused from cache",
+    `Archive built at ${fullDate}`,
     "",
   ];
   await view.openReport();

@@ -92,6 +92,8 @@ function buildDetails(result: RebuildAppStatus, t: Translate): string[] {
   const details = result.reason ? [result.reason] : [];
   const cacheExplanation = cacheExplanationFor(result);
   if (cacheExplanation) details.push(t(cacheExplanation));
+  if (result.status === "cached" && result.reusedAt !== undefined)
+    details.push(t("ZIP reused from cache at {0}", archiveDateTime.format(result.reusedAt)));
   if (result.builtAt !== undefined)
     details.push(t("Archive built at {0}", archiveDateTime.format(result.builtAt)));
   const { timings } = result;
@@ -405,14 +407,15 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
       );
       item.id = row.id ?? `types:${row.settingsKey ?? row.app}`;
       const description = result ? statusLabel(result.status, this.t) : this.t("Not built yet");
-      const builtAt = result?.builtAt;
+      // Older snapshots only know when the ZIP was built, not when it was reused.
+      const statusTime = result?.status === "cached" ? result.reusedAt : result?.builtAt;
       item.description = description;
       item.iconPath = new vscode.ThemeIcon(
         result ? icons[result.status] : (planned?.icon ?? icons["not-applicable"]),
       );
-      if (builtAt !== undefined) {
-        const format = Date.now() - builtAt > ONE_DAY_MS ? archiveShortDateTime : archiveTime;
-        item.description = `${description} · ${format.format(builtAt)}`;
+      if (statusTime !== undefined) {
+        const format = Date.now() - statusTime > ONE_DAY_MS ? archiveShortDateTime : archiveTime;
+        item.description = `${description} · ${format.format(statusTime)}`;
       }
       item.tooltip = result
         ? buildDetails(result, this.t).join("\n") || undefined

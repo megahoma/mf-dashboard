@@ -294,7 +294,7 @@ export async function rebuildAllTypes(
       state: RebuildAppStatus["status"],
       details?: Pick<
         RebuildAppStatus,
-        "reason" | "problems" | "builtAt" | "cacheReason" | "cacheDetail"
+        "reason" | "problems" | "builtAt" | "reusedAt" | "cacheReason" | "cacheDetail"
       >,
     ) => {
       if (!context.status) return;
@@ -823,6 +823,15 @@ export async function rebuildAllTypes(
         );
         dirty = true;
       }
+      // Reuse is an event in this run. Keep the original ZIP timestamp in confirmations.
+      const reusedAt = current ? Date.now() : undefined;
+      log.event("debug", "types.rebuild.all.archive", () => ({
+        app: app.name,
+        status: current ? "cached" : "rebuilt",
+        zipId: /^[a-f0-9]{64}$/.test(zip.zipHash) ? zip.zipHash.slice(0, 12) : undefined,
+        builtAtMs: builtAt,
+        reusedAtMs: reusedAt,
+      }));
       const archive = {
         builtAt,
         ...(cacheReason && { cacheReason }),
@@ -831,7 +840,7 @@ export async function rebuildAllTypes(
       if (current) {
         report.current.push(app.name);
         outcome = "cached";
-        status("cached", archive);
+        status("cached", { ...archive, reusedAt });
         return;
       }
       report.rebuilt.push(app.name);

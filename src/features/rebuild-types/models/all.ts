@@ -64,6 +64,7 @@ export type RebuildAppStatus = {
   problems?: readonly SourceProblem[];
   installed?: readonly string[];
   builtAt?: number;
+  reusedAt?: number;
   cacheReason?: CacheReason;
   cacheDetail?: CacheInputFailure;
   timings?: RebuildAppTimings;

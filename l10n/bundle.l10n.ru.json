@@ -26,6 +26,7 @@
   "Updating": "Обновляется",
   "Rebuilt": "Пересобрано",
   "Reused from cache": "Взято из кеша",
+  "ZIP reused from cache at {0}": "ZIP взят из кеша {0}",
   "Archive built at {0}": "Архив собран {0}",
   "Build timings": "Время по этапам",
   "Preparation · {0}": "Подготовка · {0}",
