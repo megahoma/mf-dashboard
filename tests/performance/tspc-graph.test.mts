@@ -4,12 +4,634 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { verifyArchiveBytes } from "../../src/entities/federated-types/lib/archive.ts";
 import { compilerProgramProbe } from "../../src/features/rebuild-types/lib/compiler-program-probe.ts";
 import { generateLocalFederatedTypes } from "../../src/features/rebuild-types/lib/generate.mts";
 import { prepareGeneration } from "../../src/features/rebuild-types/lib/load-project.ts";
 import { verifyTspcDeclarations } from "../../src/features/rebuild-types/lib/tspc-zip-cache.ts";
+import { DiagnosticError } from "../../src/shared/models/diagnostic-error.ts";
+
+function sdkProject(t: TestContext, toolchain = process.argv[2]) {
+  assert.ok(toolchain, "Pass the tspc A/B toolchain workspace as the first argument");
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpdir(), "mf-sdk-zip-")));
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  fs.symlinkSync(
+    fs.realpathSync.native(path.resolve(toolchain, "node_modules")),
+    path.join(root, "node_modules"),
+    "dir",
+  );
+  const appDir = path.join(root, "catalog");
+  const src = path.join(appDir, "src");
+  const configFile = path.join(appDir, "rsbuild.config.ts");
+  fs.mkdirSync(src, { recursive: true });
+  fs.writeFileSync(path.join(appDir, "package.json"), '{"name":"catalog","private":true}');
+  return { appDir, src, configFile };
+}
+
+function customBuildInfoProject(
+  t: TestContext,
+  compilerInstance: string,
+  exposes: Record<string, string>,
+  {
+    moduleSuffixes,
+    ...options
+  }: {
+    moduleSuffixes?: string[];
+    rootDir?: string;
+    jsx?: string;
+    module?: string;
+    moduleResolution?: string;
+  } = {},
+) {
+  const { appDir, src, configFile } = sdkProject(t);
+  const buildInfo = path.join(appDir, "custom.tsbuildinfo");
+  if (moduleSuffixes) {
+    const config = JSON.stringify({ compilerOptions: { moduleSuffixes } });
+    fs.writeFileSync(
+      path.join(appDir, "tsconfig.base.json"),
+      compilerInstance.startsWith("tsc") ? Buffer.from("\uFEFF" + config, "utf16le") : config,
+    );
+  }
+  fs.writeFileSync(
+    path.join(appDir, "tsconfig.json"),
+    JSON.stringify({
+      ...(moduleSuffixes && { extends: "./tsconfig.base.json" }),
+      compilerOptions: {
+        types: [],
+        rootDir: ".",
+        target: "es2022",
+        tsBuildInfoFile: buildInfo,
+        ...options,
+      },
+      include: ["src"],
+    }),
+  );
+  // Exercise both the inline observer and the SDK worker's IPC reply.
+  const compileInChildProcess = compilerInstance.startsWith("tspc");
+  const generateTypes = { compilerInstance, compileInChildProcess };
+  const name = "catalog";
+  const setExposes = (entries: Record<string, string>) => {
+    const mf = { name, exposes: entries, dts: { generateTypes } };
+    fs.writeFileSync(
+      configFile,
+      `
+import { pluginModuleFederation } from "@module-federation/rsbuild-plugin";
+export default { plugins: [pluginModuleFederation(${JSON.stringify(mf)})] };`,
+    );
+  };
+  setExposes(exposes);
+  const generate = () =>
+    generateLocalFederatedTypes({
+      appDir,
+      configFile,
+      name,
+      envMode: "development",
+      workspaceFingerprint: "same",
+      cacheBypass: "forced-rebuild",
+      buildArchiveIndex: compileInChildProcess ? true : undefined,
+    });
+  return { appDir, src, buildInfo, setExposes, generate };
+}
+
+test("SDK ZIP validation allows TS exposes alongside excluded MDX and Markdown files", async (t) => {
+  const { appDir, src, generate } = customBuildInfoProject(t, "tsc", {
+    ".": "./src/index.ts",
+    "./docs": "./src/hello.mdx",
+    "./readme": "./src/intro.md",
+  });
+  fs.writeFileSync(path.join(src, "index.ts"), "export default 1;");
+  fs.writeFileSync(path.join(src, "hello.mdx"), "# Hello");
+  fs.writeFileSync(path.join(src, "intro.md"), "# Introduction");
+  const result = await generate();
+  assert.equal(result.cacheReason, "forced-rebuild");
+  assert.equal(result.inputsFingerprint, null);
+  const entries = await verifyArchiveBytes(
+    fs.readFileSync(result.zipPath),
+    appDir,
+    async (_, files) => files.map(({ name }) => name).sort(),
+  );
+  assert.deepEqual(entries, ["compiled-types/src/index.d.ts", "index.d.ts"]);
+});
+
+test("SDK ZIP validation respects a directory expose with a trailing slash beside a same-name file", async (t) => {
+  const { src, generate } = customBuildInfoProject(t, "tsc", { ".": "./src/panel/" });
+  fs.mkdirSync(path.join(src, "panel"));
+  fs.writeFileSync(path.join(src, "panel.ts"), "export default 'other';");
+  fs.writeFileSync(path.join(src, "panel", "index.ts"), "export default 'panel';");
+  const result = await generate();
+  assert.equal(result.cacheReason, "forced-rebuild");
+});
+
+for (const compiler of ["tsc", "tspc"]) {
+  const suffixOption = "--moduleSuffixes .native,";
+  for (const { request, source, moduleSuffixes, args, accessor } of [
+    { request: "./model", source: "model" },
+    { request: "./model.mdx", source: "model.mdx" },
+    { request: "./model", source: "model.native", moduleSuffixes: [".native", ""] },
+    { request: "./model", source: "model.native", args: suffixOption },
+    { request: "./model.mdx", source: "model.mdx.native", args: suffixOption },
+    { request: "./model", source: "model.native", args: "@build.args" },
+    { request: "./model.mdx", source: "model.mdx.native", args: "@build.args" },
+    { request: "./field", source: "field", accessor: true },
+  ]) {
+    const command = args ? `${compiler} ${args}` : compiler;
+    const feature = accessor ? " and accessor" : "";
+    test(`SDK ZIP validation requires ${source}.d.ts for ${request} with custom ${command} build info${feature}`, async (t) => {
+      const { appDir, src, buildInfo, generate } = customBuildInfoProject(
+        t,
+        command,
+        { ".": "./src/index.ts" },
+        { moduleSuffixes },
+      );
+      if (args === "@build.args") fs.writeFileSync(path.join(appDir, "build.args"), suffixOption);
+      fs.writeFileSync(
+        path.join(src, "index.ts"),
+        accessor
+          ? `export { default as field } from '${request}'; export default class Model { accessor x: number = 1; }`
+          : `export { default } from '${request}'; export type { Model } from '${request}';`,
+      );
+      fs.writeFileSync(
+        path.join(src, source + ".ts"),
+        "export interface Model { name: string }; export default function create(): Model { return { name: 'ok' } }",
+      );
+      const result = await generate();
+      assert.equal(result.cacheReason, "forced-rebuild");
+      assert.equal(result.inputsFingerprint, null);
+      const declaration = source + ".d.ts";
+      const complete = await verifyArchiveBytes(
+        fs.readFileSync(result.zipPath),
+        appDir,
+        async (_, files) => files.some(({ name }) => name === "compiled-types/src/" + declaration),
+      );
+      assert.equal(complete, true);
+      const state = fs.readFileSync(buildInfo);
+      const declarations = path.join(appDir, "dist/@mf-types/compiled-types/src");
+      const entry = fs.readFileSync(path.join(declarations, "index.d.ts"), "utf8");
+      assert.ok(entry.includes(`from '${request}'`) || entry.includes(`from "${request}"`));
+      if (accessor) assert.match(entry, /accessor x: number/);
+      fs.unlinkSync(path.join(declarations, declaration));
+      await assert.rejects(
+        generate(),
+        (error) =>
+          error instanceof DiagnosticError &&
+          error.details.reason === "archive-invalid" &&
+          error.message.includes("missing declaration") &&
+          error.message.includes(declaration),
+      );
+      assert.deepEqual(fs.readFileSync(buildInfo), state);
+    });
+  }
+
+  for (const swap of [false, true]) {
+    test(`SDK ZIP validation rejects a stale ${compiler} entry when exposes are ${swap ? "swapped" : "replaced"}`, async (t) => {
+      const { appDir, src, setExposes, generate } = customBuildInfoProject(t, compiler, {
+        ".": "./src/index.ts",
+        "./next": "./src/model.mdx",
+      });
+      fs.writeFileSync(path.join(src, "index.ts"), "export default 'old' as const;");
+      fs.writeFileSync(path.join(src, "model.mdx.ts"), "export default 'new' as const;");
+      const result = await generate();
+      const dir = path.join(appDir, "dist/@mf-types");
+      assert.equal(result.inputsFingerprint, null);
+      assert.match(
+        fs.readFileSync(path.join(dir, "index.d.ts"), "utf8"),
+        /compiled-types\/src\/index/,
+      );
+      // The SDK can leave the old entry in place when incremental emit skips the new target.
+      fs.unlinkSync(path.join(dir, "compiled-types/src/model.mdx.d.ts"));
+      setExposes({ ".": "./src/model.mdx", ...(swap && { "./next": "./src/index.ts" }) });
+      await assert.rejects(
+        generate(),
+        (error) => error instanceof DiagnosticError && error.details.reason === "archive-invalid",
+      );
+    });
+  }
+}
+
+function invalidArchive(error: unknown): boolean {
+  return error instanceof DiagnosticError && error.details.reason === "archive-invalid";
+}
+
+for (const stale of [false, true]) {
+  const scenario = stale
+    ? "rejects a stale .native.d.ts after adding .ts"
+    : "prefers .ts over .native.tsx";
+  test(`SDK ZIP validation ${scenario}`, async (t) => {
+    const { appDir, src, generate } = customBuildInfoProject(
+      t,
+      stale ? "tspc --moduleSuffixes .native," : "tsc @build.args",
+      { ".": "./src/index.ts" },
+      { jsx: "react-jsx" },
+    );
+    fs.writeFileSync(path.join(appDir, "build.args"), "--moduleSuffixes .native,");
+    fs.writeFileSync(path.join(src, "index.ts"), "export { default } from './model.mdx';");
+    fs.writeFileSync(path.join(src, "model.mdx.native.tsx"), "export default 1;");
+    if (stale) await generate();
+    fs.writeFileSync(path.join(src, "model.mdx.ts"), "export default 2;");
+    // Both extensions produce .d.ts, so a retained native file shadows the new output.
+    if (stale) return assert.rejects(generate(), invalidArchive);
+    const result = await generate();
+    const entries = await verifyArchiveBytes(
+      fs.readFileSync(result.zipPath),
+      appDir,
+      async (_, files) => files.map(({ name }) => name).filter((name) => name.includes("model")),
+    );
+    assert.deepEqual(entries, ["compiled-types/src/model.mdx.d.ts"]);
+  });
+}
+
+test("SDK ZIP validation prefers .native.tsx over .ts for an explicit .jsx import", async (t) => {
+  const { appDir, src, generate } = customBuildInfoProject(
+    t,
+    "tsc @build.args",
+    { ".": "./src/index.ts" },
+    { jsx: "react-jsx" },
+  );
+  fs.writeFileSync(path.join(appDir, "build.args"), "--moduleSuffixes .native,");
+  fs.writeFileSync(path.join(src, "index.ts"), "export { default } from './model.jsx';");
+  fs.writeFileSync(path.join(src, "model.ts"), "export default 2;");
+  fs.writeFileSync(path.join(src, "model.native.tsx"), "export default 1;");
+  await generate();
+  fs.unlinkSync(path.join(appDir, "dist/@mf-types/compiled-types/src/model.native.d.ts"));
+  await assert.rejects(generate(), invalidArchive);
+});
+
+for (const mode of ["clean", "stale", "implicit CommonJS"] as const) {
+  const stale = mode !== "clean";
+  const implicit = mode === "implicit CommonJS";
+  const scenario = stale ? "rejects a stale JS declaration" : "prefers index.ts over .native.js";
+  test(`SDK ZIP validation ${scenario} with Node10 resolution (${mode})`, async (t) => {
+    const { appDir, src, generate } = customBuildInfoProject(
+      t,
+      stale ? "tspc @build.args" : "tsc @build.args",
+      { ".": "./src/index.ts" },
+      { module: "ESNext", moduleResolution: implicit ? undefined : "node" },
+    );
+    const flags =
+      (implicit ? "--module commonjs " : "") + "--moduleSuffixes .native, --checkJs true";
+    fs.writeFileSync(path.join(appDir, "build.args"), flags);
+    fs.writeFileSync(path.join(src, "index.ts"), "export { default } from './model.mdx';");
+    fs.writeFileSync(path.join(src, "model.mdx.native.js"), "export default 1;");
+    if (stale) await generate();
+    fs.mkdirSync(path.join(src, "model.mdx"));
+    fs.writeFileSync(path.join(src, "model.mdx/index.ts"), "export default 2;");
+    if (stale) return assert.rejects(generate(), invalidArchive);
+    await generate();
+    fs.unlinkSync(path.join(appDir, "dist/@mf-types/compiled-types/src/model.mdx/index.d.ts"));
+    await assert.rejects(generate(), invalidArchive);
+  });
+}
+
+for (const scenario of [
+  "plain .ts",
+  "removed .native.ts",
+  "removed .native.ts with inherited suffixes",
+  "added .ts beside .native.tsx",
+]) {
+  test(`SDK ZIP validation resolves a linked directory with ${scenario}`, async (t) => {
+    const addPlain = scenario === "added .ts beside .native.tsx";
+    const inherited = scenario.endsWith("inherited suffixes");
+    const { appDir, src, generate } = customBuildInfoProject(
+      t,
+      inherited ? "tspc" : addPlain ? "tspc @build.args" : "tsc @build.args",
+      { ".": "./src/index.ts" },
+      {
+        rootDir: "..",
+        jsx: "react-jsx",
+        module: "ESNext",
+        moduleResolution: "Bundler",
+        moduleSuffixes: inherited ? [".native", ""] : undefined,
+      },
+    );
+    if (!inherited) fs.writeFileSync(path.join(appDir, "build.args"), "--moduleSuffixes .native,");
+    fs.writeFileSync(path.join(src, "index.ts"), "export { default } from './linked/model.mdx';");
+    const shared = path.resolve(appDir, "../shared");
+    fs.mkdirSync(shared);
+    fs.symlinkSync(shared, path.join(src, "linked"), "dir");
+    const plain = path.join(shared, "model.mdx.ts");
+    const native = path.join(shared, addPlain ? "model.mdx.native.tsx" : "model.mdx.native.ts");
+    if (!addPlain) fs.writeFileSync(plain, "export default 2;");
+    if (scenario !== "plain .ts") fs.writeFileSync(native, "export default 1;");
+    await generate();
+    if (scenario === "plain .ts") {
+      fs.unlinkSync(
+        path.join(appDir, "dist/@mf-types/compiled-types/catalog/src/linked/model.mdx.d.ts"),
+      );
+    } else if (addPlain) fs.writeFileSync(plain, "export default 2;");
+    else fs.unlinkSync(native);
+    await assert.rejects(generate(), invalidArchive);
+  });
+}
+
+for (const native of [false, true]) {
+  const link = native ? "model.native" : "model.mdx";
+  test(`SDK ZIP validation requires the file symlink's own ${link}.d.ts without CLI overrides`, async (t) => {
+    const { appDir, src, generate } = customBuildInfoProject(
+      t,
+      native ? "tspc" : "tsc",
+      { ".": "./src/index.ts" },
+      native ? { moduleSuffixes: [".native", ""] } : {},
+    );
+    const request = native ? "./model" : "./model.mdx";
+    fs.writeFileSync(path.join(src, "index.ts"), `export { default } from '${request}';`);
+    if (native) {
+      fs.writeFileSync(path.join(src, "model.ts"), "export default 1;");
+      await generate();
+    }
+    fs.writeFileSync(path.join(src, "target.ts"), "export default 2;");
+    fs.symlinkSync("target.ts", path.join(src, link + ".ts"));
+    await generate();
+    const output = path.join(appDir, "dist/@mf-types/compiled-types/src");
+    if (native) assert.ok(fs.existsSync(path.join(output, "model.d.ts")));
+    fs.unlinkSync(path.join(output, link + ".d.ts"));
+    await assert.rejects(generate(), invalidArchive);
+  });
+}
+
+test("SDK ZIP validation requires a TSX dependency enabled only by --jsx in a response file", async (t) => {
+  const { appDir, src, generate } = customBuildInfoProject(
+    t,
+    "tsc @build.args",
+    { ".": "./src/index.ts" },
+    { module: "ESNext", moduleResolution: "Bundler" },
+  );
+  fs.writeFileSync(path.join(appDir, "build.args"), "--jsx preserve");
+  fs.writeFileSync(path.join(src, "index.ts"), "export { default } from './model.mdx';");
+  fs.writeFileSync(path.join(src, "model.mdx.tsx"), "export default 1;");
+  await generate();
+  fs.unlinkSync(path.join(appDir, "dist/@mf-types/compiled-types/src/model.mdx.d.ts"));
+  await assert.rejects(
+    generate(),
+    (error) =>
+      error instanceof DiagnosticError &&
+      error.details.reason === "archive-invalid" &&
+      error.message.includes("model.mdx.d.ts"),
+  );
+});
+
+test("SDK ZIP validation allows ambient SVG, WASM and worker imports with loader queries", async (t) => {
+  const { src, generate } = customBuildInfoProject(
+    t,
+    "tsc",
+    { ".": "./src/index.ts" },
+    { module: "ESNext", moduleResolution: "Bundler" },
+  );
+  fs.writeFileSync(path.join(src, "icon.svg"), "<svg/>");
+  fs.writeFileSync(path.join(src, "asset.wasm"), "");
+  fs.writeFileSync(path.join(src, "worker.ts"), "export {};");
+  fs.writeFileSync(
+    path.join(src, "ambient.d.ts"),
+    `declare module '*?url' { const url: string; export default url; }
+     declare module '*?worker' { const worker: new () => Worker; export default worker; }`,
+  );
+  fs.writeFileSync(
+    path.join(src, "index.ts"),
+    `
+    export { default } from './icon.svg?url';
+    export { default as wasm } from './asset.wasm?url';
+    export { default as worker } from './worker.ts?worker';
+  `,
+  );
+  await generate();
+});
+
+for (const scenario of ["index.ts", "index.native.ts", "linked directory", "inherited suffixes"]) {
+  test(`SDK ZIP validation distinguishes shared CSS Modules from TypeScript with ${scenario}`, async (t) => {
+    const linked = scenario === "linked directory";
+    const inherited = scenario === "inherited suffixes";
+    const issuer = scenario === "index.native.ts" ? scenario : "index.ts";
+    const { appDir, src, generate } = customBuildInfoProject(
+      t,
+      inherited ? "tspc" : "tsc @build.args",
+      { ".": "./src/index.ts" },
+      {
+        rootDir: "..",
+        module: "ESNext",
+        moduleResolution: "Bundler",
+        moduleSuffixes: inherited ? [".native", ""] : undefined,
+      },
+    );
+    const shared = path.resolve(appDir, "../shared");
+    fs.mkdirSync(shared);
+    fs.writeFileSync(path.join(appDir, "build.args"), "--moduleSuffixes .native,");
+    if (linked) fs.symlinkSync("../../shared", path.join(src, "linked"), "dir");
+    const request = linked ? "./linked" : "../../shared";
+    fs.writeFileSync(path.join(src, "index.ts"), `export { default } from '${request}';`);
+    fs.writeFileSync(
+      path.join(src, "ambient.d.ts"),
+      "declare module '*.module.css' { const styles: Record<string, string>; export default styles; }",
+    );
+    if (issuer !== "index.ts") fs.writeFileSync(path.join(shared, "index.ts"), "export default 0;");
+    fs.writeFileSync(path.join(shared, issuer), "export { default } from './styles.module.css';");
+    fs.writeFileSync(path.join(shared, "styles.module.css"), ".button {}");
+    await generate();
+    const typed = path.join(shared, "styles.module.css.native.ts");
+    fs.writeFileSync(typed, "export default 1;");
+    await generate();
+    const emitted = path.join(
+      appDir,
+      "dist/@mf-types/compiled-types/shared/styles.module.css.native.d.ts",
+    );
+    // Both a missing output and an orphaned declaration must invalidate the ZIP.
+    fs.unlinkSync(scenario === "index.ts" ? emitted : typed);
+    await assert.rejects(generate(), invalidArchive);
+  });
+}
+
+test("SDK ZIP validation resolves a sibling directory index with CLI suffixes", async (t) => {
+  const { appDir, src, generate } = customBuildInfoProject(
+    t,
+    "tspc --moduleSuffixes .native,",
+    { ".": "./src/index.ts" },
+    { rootDir: "..", module: "ESNext", moduleResolution: "Bundler" },
+  );
+  const shared = path.resolve(appDir, "../shared");
+  fs.mkdirSync(shared);
+  fs.writeFileSync(path.join(shared, "index.ts"), "export default 1;");
+  fs.writeFileSync(path.join(src, "index.ts"), "export { default } from '../../shared';");
+  await generate();
+  fs.unlinkSync(path.join(appDir, "dist/@mf-types/compiled-types/shared/index.d.ts"));
+  await assert.rejects(generate(), invalidArchive);
+});
+
+for (const [compiler, override] of [
+  ["tsc", "--rootDir src"],
+  ["tspc", "--declarationDir dist/@mf-types/compiled-types/other"],
+  ["tsc", "--noEmit"],
+  ["tspc", "--listFilesOnly"],
+]) {
+  test(`SDK ZIP validation rejects retained output after switching to ${compiler} ${override}`, async (t) => {
+    const { appDir, src, generate } = customBuildInfoProject(t, compiler + " @build.args", {
+      ".": "./src/index.ts",
+    });
+    const args = path.join(appDir, "build.args");
+    const entry = path.join(src, "index.ts");
+    fs.writeFileSync(args, "--rootDir . --declarationDir dist/@mf-types/compiled-types");
+    fs.writeFileSync(entry, "export default 1;");
+    await generate();
+    fs.writeFileSync(args, override);
+    fs.writeFileSync(entry, "export default 2;");
+    await assert.rejects(generate(), invalidArchive);
+  });
+}
+
+function defaultBuildInfoProject(t: TestContext) {
+  const { appDir, src, configFile } = sdkProject(t);
+  fs.writeFileSync(
+    path.join(appDir, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: { types: [], rootDir: ".", target: "es2022", jsx: "preserve" },
+      include: ["src"],
+    }),
+  );
+  const generate = (compilerInstance: string) => {
+    const generateTypes = {
+      compilerInstance,
+      compileInChildProcess: compilerInstance.startsWith("tspc"),
+    };
+    const mf = { name: "catalog", exposes: { ".": "./src/index.ts" }, dts: { generateTypes } };
+    fs.writeFileSync(
+      configFile,
+      `
+import { pluginModuleFederation } from "@module-federation/rsbuild-plugin";
+export default { plugins: [pluginModuleFederation(${JSON.stringify(mf)})] };`,
+    );
+    return generateLocalFederatedTypes({
+      appDir,
+      configFile,
+      name: mf.name,
+      envMode: "development",
+      workspaceFingerprint: "same",
+      cacheBypass: "forced-rebuild",
+    });
+  };
+  return { src, generate };
+}
+
+for (const [compiler, override] of [
+  ["tsc", "--noEmit"],
+  ["tspc", "--listFilesOnly"],
+  ["tsc", "--rootDir src"],
+  ["tspc", "--declarationDir dist/@mf-types/compiled-types/other"],
+]) {
+  test(`SDK ZIP validation rejects direct ${compiler} ${override} with default build info`, async (t) => {
+    const { src, generate } = defaultBuildInfoProject(t);
+    const entry = path.join(src, "index.ts");
+    fs.writeFileSync(entry, "export default 1 as const;");
+    await generate(compiler);
+    fs.writeFileSync(entry, "export default 2 as const;");
+    await assert.rejects(generate(`${compiler} ${override}`), invalidArchive);
+  });
+}
+
+test("SDK ZIP validation checks direct --moduleSuffixes with default build info", async (t) => {
+  const { src, generate } = defaultBuildInfoProject(t);
+  const command = "tsc --moduleSuffixes .native,";
+  fs.writeFileSync(path.join(src, "index.ts"), "export { default } from './model.mdx';");
+  fs.writeFileSync(path.join(src, "model.mdx.native.tsx"), "export default 1;");
+  await generate(command);
+  fs.writeFileSync(path.join(src, "model.mdx.ts"), "export default 2;");
+  await assert.rejects(generate(command), invalidArchive);
+});
+
+test("SDK ZIP validation rejects an old entry after switching an expose to .mts", async (t) => {
+  const { src, generate, setExposes } = customBuildInfoProject(t, "tsc", { ".": "./src/index.ts" });
+  fs.writeFileSync(path.join(src, "index.ts"), "export default 'old';");
+  fs.writeFileSync(path.join(src, "other.mts"), "export default 'new';");
+  await generate();
+  setExposes({ ".": "./src/other.mts" });
+  await assert.rejects(generate(), invalidArchive);
+});
+
+for (const source of [
+  "checkJs",
+  "symlink",
+  "shared",
+  "shared with fallback",
+  "empty CLI list",
+] as const) {
+  test(`SDK ZIP validation requires a CLI-only declaration for ${source}`, async (t) => {
+    const shared = source.startsWith("shared");
+    const { appDir, src, buildInfo, generate } = customBuildInfoProject(
+      t,
+      shared ? "tspc @build.args" : "tsc @build.args",
+      { ".": "./src/index.ts" },
+      { rootDir: shared ? ".." : "." },
+    );
+    const args =
+      (source === "empty CLI list" ? "--types " : "") +
+      "--moduleSuffixes .native," +
+      (source === "checkJs" ? " --checkJs true" : "");
+    fs.writeFileSync(path.join(appDir, "build.args"), args);
+    const request = shared ? "../../shared/model.mdx" : "./model.mdx";
+    fs.writeFileSync(path.join(src, "index.ts"), `export { default } from '${request}';`);
+    const input = path.resolve(src, request + (source === "checkJs" ? ".native.js" : ".native.ts"));
+    fs.mkdirSync(path.dirname(input), { recursive: true });
+    if (source === "shared with fallback") {
+      fs.writeFileSync(path.resolve(src, request + ".ts"), "export default 2;");
+      // The plain shared input is valid until a higher-priority sibling appears.
+      await generate();
+    }
+    if (source === "symlink") {
+      fs.writeFileSync(path.join(src, "target.ts"), "export default 1;");
+      fs.symlinkSync("target.ts", input);
+    } else fs.writeFileSync(input, "export default 1;");
+
+    await generate();
+    const state = fs.readFileSync(buildInfo);
+    const output = shared ? "shared" : "src";
+    fs.unlinkSync(
+      path.join(appDir, "dist/@mf-types/compiled-types", output, "model.mdx.native.d.ts"),
+    );
+    await assert.rejects(
+      generate(),
+      (error) =>
+        error instanceof DiagnosticError &&
+        error.details.reason === "archive-invalid" &&
+        error.message.includes("model.mdx.native.d.ts"),
+    );
+    assert.deepEqual(fs.readFileSync(buildInfo), state);
+  });
+}
+
+for (const limit of ["depth-limit", "size-limit"]) {
+  test(`SDK ZIP validation reports ${limit} after the original compiler runs`, async (t) => {
+    const depth = limit === "depth-limit";
+    const { appDir, src, buildInfo, generate } = customBuildInfoProject(
+      t,
+      (depth ? "tsc" : "tspc") + " @build.args",
+      { ".": "./src/index.ts" },
+    );
+    fs.writeFileSync(path.join(src, "index.ts"), "export { default } from './model.mdx';");
+    fs.writeFileSync(path.join(src, "model.mdx.native.ts"), "export default 1;");
+    const option = "--moduleSuffixes .native,";
+    const args = path.join(appDir, "build.args");
+    if (depth) {
+      fs.writeFileSync(args, "@1.args");
+      for (let i = 1; i < 16; i++) {
+        fs.writeFileSync(path.join(appDir, i + ".args"), i === 15 ? option : `@${i + 1}.args`);
+      }
+    } else fs.writeFileSync(args, option.padStart(1024 * 1024));
+    const result = await generate();
+    assert.equal(result.inputsFingerprint, null);
+    const state = fs.readFileSync(buildInfo);
+    fs.unlinkSync(path.join(appDir, "dist/@mf-types/compiled-types/src/model.mdx.native.d.ts"));
+    if (depth) {
+      fs.writeFileSync(path.join(appDir, "15.args"), "@16.args");
+      fs.writeFileSync(path.join(appDir, "16.args"), option);
+    } else fs.appendFileSync(args, " ");
+    await assert.rejects(
+      generate(),
+      (error) =>
+        error instanceof DiagnosticError &&
+        error.details.reason === "archive-invalid" &&
+        error.message.includes(limit) &&
+        !error.message.includes(option),
+    );
+    assert.deepEqual(fs.readFileSync(buildInfo), state);
+  });
+}
 
 // Pass a second workspace with TS 5.9.2 to exercise the CLI-only toolchain as well.
 for (const scenario of [
@@ -82,18 +704,8 @@ for (const scenario of [
 ]) {
   test(scenario.name + " cannot replay stale retained declarations", async (t) => {
     const toolchain = (scenario.cliOnly && process.argv[3]) || process.argv[2];
-    assert.ok(toolchain, "Pass the tspc A/B toolchain workspace as the first argument");
-    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpdir(), "mf-tspc-toggle-")));
-    t.after(() => fs.rmSync(root, { force: true, recursive: true }));
-    fs.symlinkSync(
-      fs.realpathSync.native(path.resolve(toolchain, "node_modules")),
-      path.join(root, "node_modules"),
-      "dir",
-    );
-    const appDir = path.join(root, "catalog");
-    fs.mkdirSync(path.join(appDir, "src"), { recursive: true });
-    const configFile = path.join(appDir, "rsbuild.config.ts");
-    const entry = path.join(appDir, "src/index.ts");
+    const { appDir, src, configFile } = sdkProject(t, toolchain);
+    const entry = path.join(src, "index.ts");
     const customCompiler = "customCompiler" in scenario && scenario.customCompiler;
     const trailingContextCompiler =
       "trailingContextCompiler" in scenario && scenario.trailingContextCompiler;
@@ -102,7 +714,6 @@ for (const scenario of [
       appDir,
       customCompiler ? "custom.tsbuildinfo" : "node_modules/.cache/mf-types/.tsbuildinfo",
     );
-    fs.writeFileSync(path.join(appDir, "package.json"), '{"name":"catalog","private":true}');
     const argsFile = path.join(appDir, "build.args");
     if (responseFile) fs.writeFileSync(argsFile, `--tsBuildInfoFile "${buildInfo}"`);
     const compilerInstance = responseFile
@@ -231,6 +842,22 @@ export default { plugins: [pluginModuleFederation({
         fs.readFileSync(path.join(appDir, "dist/@mf-types", declaration.name), "utf8").trim(),
         expected,
       );
+      if (customCompiler && revision === "two") {
+        // The SDK keeps the public re-export but incremental tsc skips the missing target.
+        // A forced build must not report that ZIP as ready or discard user-owned state.
+        const state = fs.readFileSync(buildInfo);
+        fs.unlinkSync(path.join(appDir, "dist/@mf-types", declaration.name));
+        await assert.rejects(
+          generateLocalFederatedTypes({
+            ...input,
+            workspaceFingerprint: revision,
+            cacheBypass: "forced-rebuild",
+            buildArchiveIndex: true,
+          }),
+          /missing declaration .*compiled-types\/src\/index\.d\.ts/i,
+        );
+        assert.deepEqual(fs.readFileSync(buildInfo), state);
+      }
     }
   });
 }

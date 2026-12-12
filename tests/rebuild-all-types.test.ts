@@ -1857,6 +1857,121 @@ fs.writeFileSync("dist/@mf-types.zip", Buffer.from([80, 75, 3, 4, 1]));
   });
 }
 
+test("custom build info skips Markdown sources but still requires exposed TypeScript declarations", async (t) => {
+  const { folder } = fixture(t).app("catalog", 4501);
+  const configFile = path.join(folder, "rsbuild.config.cjs");
+  fs.writeFileSync(
+    path.join(folder, "tsconfig.json"),
+    JSON.stringify({ compilerOptions: { tsBuildInfoFile: "custom.tsbuildinfo" } }),
+  );
+  installGeneratorFixture(
+    folder,
+    `
+fs.mkdirSync("dist", { recursive: true });
+fs.writeFileSync("dist/@mf-types.zip", Buffer.concat([Buffer.from([80, 75, 3, 4]), Buffer.from("export {};")]));
+`,
+  );
+  const run = (exposes: unknown) => {
+    fs.writeFileSync(
+      configFile,
+      `
+const { pluginModuleFederation } = require("@module-federation/rsbuild-plugin");
+module.exports = { plugins: [pluginModuleFederation({
+  name: "catalog", exposes: ${JSON.stringify(exposes)}
+})] };
+`,
+    );
+    return generateLocalFederatedTypes({
+      appDir: folder,
+      name: "catalog",
+      configFile,
+      envMode: "development",
+      workspaceFingerprint: "same",
+      cacheBypass: "forced-rebuild",
+    });
+  };
+  const mixed = { ".": "./index.ts", "./docs": "./hello.mdx", "./guide": "./guide.md" };
+  assert.equal((await run(mixed)).cacheReason, "forced-rebuild");
+  await run(["./hello.mdx", { ".": "./index.ts", "./guide": { import: ["./guide.md"] } }]);
+  await assert.rejects(
+    run({ ...mixed, "./more.md": { import: ["./more.ts"] } }),
+    /missing declaration more\.md\.d\.ts/,
+  );
+  // The SDK resolves an exposed module before applying its Markdown exclusion.
+  fs.writeFileSync(path.join(folder, "hello.mdx.ts"), "export {};");
+  await assert.rejects(run(mixed), /missing declaration docs\.d\.ts/);
+});
+
+test("custom build info cannot confirm an SDK re-export missing from the ZIP", async (t) => {
+  const { folder } = fixture(t).app("catalog", 4501);
+  const configFile = path.join(folder, "rsbuild.config.cjs");
+  fs.writeFileSync(
+    configFile,
+    `
+const { pluginModuleFederation } = require("@module-federation/rsbuild-plugin");
+module.exports = { plugins: [pluginModuleFederation({
+  name: "catalog", exposes: { ".": "./src/index.ts" },
+  dts: { generateTypes: {
+    compilerInstance: "tsc",
+    moduleFederationConfig: { name: "catalog", exposes: [{ "./ui/card": "./src/card.ts" }] }
+  } }
+})] };
+`,
+  );
+  fs.writeFileSync(
+    path.join(folder, "tsconfig.json"),
+    JSON.stringify({ compilerOptions: { tsBuildInfoFile: "custom.tsbuildinfo" } }),
+  );
+  const state = path.join(folder, "custom.tsbuildinfo");
+  fs.writeFileSync(state, "owned by the project");
+  installGeneratorFixture(
+    folder,
+    `
+if (dtsManagerOptions.remote.compilerInstance !== "tsc") throw new Error("SDK command changed");
+fs.mkdirSync("dist/@mf-types/out", { recursive: true });
+fs.writeFileSync("dist/@mf-types/out/card.d.ts", "export {};");
+fs.writeFileSync("dist/@mf-types.zip", Buffer.from([80, 75, 3, 4, fs.existsSync("complete") ? 1 : 0]));
+`,
+  );
+  fs.appendFileSync(
+    path.join(path.dirname(folder), "node_modules/adm-zip/index.js"),
+    `
+module.exports.prototype.extractAllTo = function (dir) {
+  fs.mkdirSync(path.join(dir, "ui"));
+  fs.writeFileSync(path.join(dir, "ui/card.d.ts"),
+    "export * from './../out/card';\\nexport { default } from './../out/card';");
+  if (this.content[0]) {
+    fs.mkdirSync(path.join(dir, "out"));
+    fs.writeFileSync(path.join(dir, "out/card.d.ts"), "export {};");
+  }
+};
+`,
+  );
+  const input = {
+    appDir: folder,
+    name: "catalog",
+    configFile,
+    envMode: "development",
+    workspaceFingerprint: "same",
+    cacheBypass: "forced-rebuild" as const,
+  };
+  for (const buildArchiveIndex of [undefined, true] as const) {
+    await assert.rejects(
+      generateLocalFederatedTypes({ ...input, buildArchiveIndex }),
+      (error) =>
+        error instanceof DiagnosticError &&
+        error.details.reason === "archive-invalid" &&
+        error.message.includes("missing declaration out/card.d.ts"),
+    );
+  }
+  fs.writeFileSync(path.join(folder, "complete"), "");
+  const result = await generateLocalFederatedTypes(input);
+  assert.equal(result.current, false);
+  assert.equal(result.cacheReason, "forced-rebuild");
+  assert.equal(result.inputsFingerprint, null);
+  assert.equal(fs.readFileSync(state, "utf8"), "owned by the project");
+});
+
 test("tspc keeps the original command for an unknown SDK without collecting ZIP cache inputs", async (t) => {
   const f = fixture(t);
   const app = f.app("catalog", 4501);
@@ -2730,9 +2845,27 @@ exports.retrieveTypesAssetsInfo = options => {
     );
     fs.unlinkSync(linkedApi);
 
-    const shared = path.join(root, "shared.ts");
+    const shared = path.join(root, "external.D.ts");
     fs.writeFileSync(shared, "export type Shared = string;");
     fs.writeFileSync(path.join(second.folder, "extra-ts-input"), shared);
+    const generationMode = path.join(second.folder, "generation-mode");
+    fs.unlinkSync(generationMode);
+    await assert.rejects(
+      generateLocalFederatedTypes({
+        appDir: second.folder,
+        name: second.name,
+        configFile: second.configFile,
+        envMode: "development",
+        workspaceFingerprint: "outside-root",
+        parallel: true,
+        cacheBypass: "cache-disabled",
+      }),
+      (error: unknown) =>
+        error instanceof DiagnosticError &&
+        error.details.reason === "parallel-output" &&
+        error.details.parallelCheck === "compiler-graph-outside-root-dir",
+    );
+    assert.equal(fs.existsSync(generationMode), false);
     fs.writeFileSync(
       path.join(first.folder, "tsconfig.json"),
       JSON.stringify({ compilerOptions: { generateTrace: path.join(root, "trace") } }),
@@ -3319,6 +3452,29 @@ else {
       needsExclusive,
     );
     assert.equal(count("sdk-emits"), emits);
+    fs.unlinkSync(path.join(folder, "changed-output"));
+    for (const extension of ["ts", "mts", "cts"]) {
+      const external = path.join(shared, `external.D.${extension}`);
+      fs.writeFileSync(external, "export const value = 1;");
+      await assert.rejects(
+        generateLocalFederatedTypes({ ...plain, env: { ...plain.env, EXTRA_INPUT: external } }),
+        (error: unknown) =>
+          error instanceof DiagnosticError &&
+          error.details.reason === "parallel-output" &&
+          error.details.parallelCheck === "compiler-graph-outside-root-dir",
+      );
+      assert.equal(count("sdk-emits"), emits);
+    }
+    const declarations = ["ts", "mts", "cts"].map((extension) => {
+      const file = path.join(shared, `shared.d.${extension}`);
+      fs.writeFileSync(file, "export declare const value: number;");
+      return file;
+    });
+    await generateLocalFederatedTypes({
+      ...plain,
+      env: { ...plain.env, EXTRA_INPUT: declarations.join("\n") },
+    });
+    assert.equal(count("sdk-emits"), emits + 1);
   } finally {
     fs.writeFileSync(manifest, originalManifest);
   }

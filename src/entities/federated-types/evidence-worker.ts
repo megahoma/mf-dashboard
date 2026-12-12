@@ -79,6 +79,7 @@ parentPort!.on("message", async (task: EvidenceRequest) => {
               : undefined,
             task.profileVerification ? log : undefined,
             task.buildIndex === true,
+            task.sdkCheck,
           );
           break;
         }

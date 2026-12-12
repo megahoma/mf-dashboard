@@ -13,6 +13,7 @@ import {
   type AdmZipFile,
   type ArchiveVerifyPhase,
   type ArchiveVerifyProfile,
+  type SdkDeclarationCheck,
   type ZipArchive,
   type ZipEntry,
 } from "../models/install.ts";
@@ -36,6 +37,7 @@ export async function verifyArchiveBytes<T>(
   inspect?: (folder: string, files: ReturnType<typeof readTree>) => Promise<T>,
   log?: LogContext,
   allowIndexFallback = false,
+  sdkCheck?: SdkDeclarationCheck,
 ): Promise<T | undefined> {
   const profile: ArchiveVerifyProfile | undefined =
     log?.enabled?.("debug") === true
@@ -47,7 +49,7 @@ export async function verifyArchiveBytes<T>(
     profile &&
     ((next?: ArchiveVerifyPhase) => {
       const now = performance.now();
-      if (phase) profile[phase] = Math.round(now - started);
+      if (phase) profile[phase] = (profile[phase] ?? 0) + Math.round(now - started);
       phase = next;
       started = now;
     });
@@ -59,33 +61,51 @@ export async function verifyArchiveBytes<T>(
     const staging = await mkdtemp(path.join(tmpdir(), "mf-install-check-"));
     try {
       let expandedBytes = 0;
-      const onFileSize =
-        inspect && allowIndexFallback
-          ? (size: number) => {
+      const checker = sdkCheck?.entries.length ? await import("./sdk-declarations.ts") : undefined;
+      const declarations = checker ? new Map<string, Uint8Array | undefined>() : undefined;
+      const onFile =
+        declarations || (inspect && allowIndexFallback)
+          ? (file: string, size: number) => {
               expandedBytes += size;
+              if (declarations && /\.d\.[cm]?ts$/.test(file))
+                declarations.set(path.relative(staging, file).split(path.sep).join("/"), undefined);
             }
           : undefined;
-      const fileCount = extractCheckedTree(archive, staging, track, onFileSize);
-      if (!inspect) {
-        if (profile) profile.files = fileCount;
-        return undefined;
-      }
+      const fileCount = extractCheckedTree(archive, staging, track, onFile);
       const tooManyFiles = fileCount > MAX_ARCHIVE_INDEX_ENTRIES;
-      if (
-        allowIndexFallback &&
-        (tooManyFiles || expandedBytes > MAX_ARCHIVE_INDEX_EXPANDED_BYTES)
-      ) {
-        if (profile) {
-          profile.files = fileCount;
+      const skipIndex =
+        allowIndexFallback && (tooManyFiles || expandedBytes > MAX_ARCHIVE_INDEX_EXPANDED_BYTES);
+      let files: ReturnType<typeof readTree> | undefined;
+      if (inspect && !skipIndex) {
+        track?.("readFilesMs");
+        try {
+          files = readTree(staging);
+        } catch (error) {
+          if (!allowIndexFallback) throw error;
+        }
+      }
+      if (profile) {
+        profile.files = fileCount;
+        if (inspect && skipIndex) {
           profile.indexBuilt = false;
           profile.indexSkipReason = tooManyFiles ? "file-count-limit" : "expanded-size-limit";
         }
-        return undefined;
       }
+      // Reuse index reads when available. Mandatory checks must survive an index skip or failure.
+      if (checker && declarations && sdkCheck) {
+        track?.("treeCheckMs");
+        if (files) {
+          for (const { name, bytes } of files)
+            if (declarations.has(name)) declarations.set(name, bytes);
+        }
+        try {
+          checker.checkSdkDeclarations(staging, declarations, sdkCheck, appDir);
+        } catch (error) {
+          throw unzipError(error);
+        }
+      }
+      if (!inspect || !files) return undefined;
       try {
-        track?.("readFilesMs");
-        const files = readTree(staging);
-        if (profile) profile.files = files.length;
         track?.("indexMs");
         const index = await inspect(staging, files);
         if (profile) profile.indexBuilt = index !== undefined;
@@ -93,7 +113,6 @@ export async function verifyArchiveBytes<T>(
       } catch (error) {
         // Extraction and the tree checks have already passed.
         if (!allowIndexFallback) throw error;
-        if (profile) profile.files ??= fileCount;
       }
     } finally {
       track?.("cleanupMs");
@@ -120,12 +139,12 @@ function extractCheckedTree(
   archive: ZipArchive,
   staging: string,
   track?: (phase: ArchiveVerifyPhase) => void,
-  onFileSize?: (size: number) => void,
+  onFile?: (file: string, size: number) => void,
 ): number {
   track?.("extractMs");
   archive.extractTo(staging);
   track?.("treeCheckMs");
-  return assertTreeInside(staging, { onFileSize });
+  return assertTreeInside(staging, { onFile });
 }
 
 function openArchive(buffer: Buffer, appDir: string): ZipArchive {

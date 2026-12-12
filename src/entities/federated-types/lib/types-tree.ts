@@ -6,10 +6,10 @@ export function assertTreeInside(
   root: string,
   {
     rejectHardLinks = false,
-    onFileSize,
+    onFile,
   }: {
     rejectHardLinks?: boolean;
-    onFileSize?: (size: number) => void;
+    onFile?: (file: string, size: number) => void;
   } = {},
 ): number {
   if (fs.lstatSync(root).isSymbolicLink()) throw new Error("unzip: symlink types directory");
@@ -27,7 +27,7 @@ export function assertTreeInside(
       if (stat.isDirectory()) walk(full);
       else if (stat.isFile()) {
         files++;
-        onFileSize?.(stat.size);
+        onFile?.(full, stat.size);
       }
     }
   };

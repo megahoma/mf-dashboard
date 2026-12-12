@@ -28,6 +28,7 @@ import {
 } from "../models/generate.ts";
 import { compilerProgramProbe } from "./compiler-program-probe.ts";
 import type { stageTypesOutput } from "./generated-zip.ts";
+import { decodeProject, isSdkDeclarationOption } from "./sdk-project.ts";
 import { prepareTsPatchCache, type TsPatchCache } from "./ts-patch-cache.ts";
 import { tspcOutputFingerprint, verifyTspcDeclarations } from "./tspc-zip-cache.ts";
 
@@ -615,11 +616,12 @@ export function usesTsPatch(remote: CompilerRemoteOptions | undefined): boolean 
   return splitCompilerCommand(remote?.compilerInstance ?? "")?.[0] === "tspc";
 }
 
-function decodeProject(bytes: Buffer): string {
-  // Match TypeScript's BOM detection without loading the project's compiler.
-  const bom = bytes.length >= 2 ? bytes.readUInt16BE() : 0;
-  const encoding = bom === 0xfffe ? "utf-16le" : bom === 0xfeff ? "utf-16be" : "utf-8";
-  return new TextDecoder(encoding, { fatal: true }).decode(bytes);
+export function hasSdkDeclarationOverride(compilerInstance?: string): boolean {
+  if (!compilerInstance || compilerInstance === "tsc" || compilerInstance === "tspc") return false;
+  const command = splitCompilerCommand(compilerInstance);
+  return (
+    (command?.[0] === "tsc" || command?.[0] === "tspc") && command.some(isSdkDeclarationOption)
+  );
 }
 
 export function sdkBuildInfoBypass(
@@ -1304,11 +1306,12 @@ export async function prepareCompilerOutput(
           throw parallelOutputError("tsc-staged-graph-changed");
         const realRoot = realpathSync.native(root);
         // TypeScript can emit a declaration beside a source outside rootDir, even on TS6059.
+        // Its declaration suffixes are case-sensitive even on case-insensitive file systems.
         if (
           !files.length ||
           files.some(
             (file) =>
-              !/\.d\.[cm]?ts$/i.test(file) &&
+              !/\.d\.[cm]?ts$/.test(file) &&
               (!pathIsInside(root, file) || !pathIsInside(realRoot, realpathSync.native(file))),
           )
         )

@@ -21,7 +21,10 @@ import {
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { verifyGeneratedArchiveAsync } from "../../../entities/federated-types/lib/evidence-worker-client.mts";
-import { ARCHIVE_VERIFY_PROFILE_EVENT } from "../../../entities/federated-types/models/install.ts";
+import {
+  ARCHIVE_VERIFY_PROFILE_EVENT,
+  type SdkDeclarationCheck,
+} from "../../../entities/federated-types/models/install.ts";
 import { sha256 } from "../../../shared/lib/fingerprint.ts";
 import { errorMessage } from "../../../shared/lib/errors.ts";
 import { resolveLogFields } from "../../../shared/lib/logging.ts";
@@ -210,6 +213,7 @@ export async function readTypesZip(
   verifyIn?: string,
   buildArchiveIndex?: true,
   archiveLog?: LogContext,
+  sdkCheck?: SdkDeclarationCheck,
 ): Promise<LocalGeneratedZip | null> {
   if (zipRevision(zipPath) == null) return null;
   const bytes = await readFile(zipPath);
@@ -222,6 +226,7 @@ export async function readTypesZip(
         archiveLog,
         undefined,
         archiveLog && true,
+        sdkCheck,
       )
     : undefined;
   return { zipPath, zipHash: sha256(bytes), ...(archiveIndex && { archiveIndex }) };
@@ -233,10 +238,11 @@ export async function generatedZip(
   appDir: string,
   buildArchiveIndex?: true,
   archiveLog?: LogContext,
+  sdkCheck?: SdkDeclarationCheck,
 ): Promise<LocalGeneratedZip> {
   if (before !== null && before === zipRevision(zipPath))
     throw new Error(`generation did not write the types ZIP: ${zipPath}`);
-  const zip = await readTypesZip(zipPath, appDir, buildArchiveIndex, archiveLog);
+  const zip = await readTypesZip(zipPath, appDir, buildArchiveIndex, archiveLog, sdkCheck);
   if (!zip) throw new Error(`generated types ZIP is missing or invalid: ${zipPath}`);
   return zip;
 }

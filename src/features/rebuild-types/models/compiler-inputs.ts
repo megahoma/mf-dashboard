@@ -59,6 +59,7 @@ export type CompilerRemoteOptions = {
   outputDir?: string;
   moduleFederationConfig?: unknown;
   typesFolder?: string;
+  compiledTypesFolder?: string;
   tsConfigPath?: string;
   deleteTypesFolder?: boolean;
   deleteTsConfig?: boolean;

@@ -11,6 +11,24 @@ export type ZipArchive = {
   extractTo(dir: string): void;
 };
 
+export type SdkDeclarationProject = {
+  rootDir: string;
+  sources: readonly string[];
+  inputModuleSuffixes?: readonly string[];
+  moduleSuffixes?: readonly string[];
+  hasCliOverrides?: boolean;
+  allowJs?: boolean;
+  node10Resolution?: boolean;
+  responseIssue?: "depth-limit" | "size-limit" | "cycle" | "read-failed";
+  emitIssue?: "no-emit" | "root-dir" | "declaration-dir" | "out-file";
+};
+
+export type SdkDeclarationCheck = {
+  entries: readonly { name: string; source?: string }[];
+  compiledTypesFolder?: string;
+  project?: SdkDeclarationProject;
+};
+
 type AdmZipEntry = {
   entryName: string;
   isDirectory: boolean;

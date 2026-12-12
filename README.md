@@ -71,8 +71,22 @@ With DTS SDK 2.9.0 or 2.9.1 and TypeScript 5, supported incremental `tsc` and `t
 
 Dashboard runs the original SDK command exclusively and skips ZIP caching if the project controls the incremental state or Dashboard cannot verify the settings. The SDK keeps the path you configured. Debug shows why Dashboard chose this mode, even after source changes.
 
+Even a forced rebuild can leave broken references in the ZIP if the incremental compiler skips a deleted declaration. For these SDK builds, Dashboard follows relative imports, re-exports and local type references inside the ZIP. When the SDK's temporary compiler project is available, Dashboard checks each public re-export against the current `exposes` mapping. This catches stale entries even when the previous target still exists.
+
+Dashboard compares the source TypeScript selects with the declaration a consumer will find in the ZIP. With `moduleSuffixes: [".native", ""]`, an import of `./model` prefers `model.ts` over `model.native.tsx`. An explicit `./model.jsx` import reverses that order. With `moduleResolution` set to `node` or `node10`, TypeScript checks all TypeScript candidates, including a directory's `index.ts`, before JavaScript files.
+
+The check accounts for inherited settings, CLI overrides and the implicit `allowJs` from `checkJs`. An import of `./model.mdx` that resolves to `model.mdx.ts` requires `model.mdx.d.ts`, even if the SDK excludes Markdown and MDX files.
+
+When checking dependencies inside a ZIP, Dashboard can read the text of a file or directory symlink to match an import to an SDK source without traversing the link. The ZIP must contain the declaration at the path used by the import. Dashboard rejects ambiguous results.
+
+Outside the app, Dashboard checks metadata within `rootDir` for variants of SDK-listed sources, including file and directory index candidates. If one of these sources imports a stylesheet in the same directory, Dashboard also checks for typed variants of that stylesheet. This lets a shared module use `./styles.module.css` while still requiring a declaration if CLI options select `styles.module.css.native.ts`.
+
+Asset imports such as `./icon.svg?url` can use ambient declarations. Dashboard checks the full import path for typed sources and declarations before applying this exception. If compiler arguments disable declaration emit or redirect it away from the SDK's expected paths, Dashboard runs the original command and rejects the unverified ZIP. This protects consumers from files left over from an earlier build.
+
+Only files in the ZIP can satisfy local references. Dashboard skips external packages and rejects missing declarations or stale files that take precedence over the expected declaration. If this happens, run the project's clean build to regenerate the declarations and incremental state together. The compiler retains control of your custom `tsBuildInfoFile`.
+
 - `custom-build-info` means the project or command line explicitly sets `tsBuildInfoFile`.
-- `compiler-response-file` means the command uses an argument file such as `tsc @build.args`. Dashboard leaves the file and any nested arguments to the compiler.
+- `compiler-response-file` means the command uses an argument file such as `tsc @build.args`. Dashboard leaves the SDK command unchanged. It checks up to 16 levels of argument files, including the first file, and 1 MiB in total. If either limit is exceeded, a cycle occurs or a file cannot be read, Dashboard rejects the unverifiable ZIP and reports the reason.
 - `compiler-config-unverified` means Dashboard could not read or parse the project settings. It recognizes UTF-8 and BOM-marked UTF-16 in either byte order.
 - `sdk-context-unverified` means Dashboard could not confirm that the SDK context and the application directory are the same. A trailing slash alone does not change the directory.
 
