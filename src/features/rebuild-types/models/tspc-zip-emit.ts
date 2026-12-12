@@ -24,6 +24,7 @@ export const TSPC_ZIP_EMIT_EXIT = {
   "emit-diagnostic": 69,
   "emit-skipped": 70,
   "empty-emit": 71,
+  "incomplete-emit": 72,
 } as const;
 
 const reasons = Object.keys(TSPC_ZIP_EMIT_EXIT) as (keyof typeof TSPC_ZIP_EMIT_EXIT)[];

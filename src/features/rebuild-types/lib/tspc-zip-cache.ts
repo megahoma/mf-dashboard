@@ -62,15 +62,42 @@ try {
     rootNames: parsed.fileNames, options, host, projectReferences: parsed.projectReferences,
     configFileParsingDiagnostics: parsed.errors,
   });
-  const files = program.getSourceFiles().map((source) => source.fileName).sort();
+  const sources = program.getSourceFiles();
+  const files = sources.map((source) => source.fileName).sort();
   if (!isDeepStrictEqual(files, expected.files)) reject("graph-mismatch");
   const isError = (item) => item.category === ts.DiagnosticCategory.Error;
   stage = "pre-emit-diagnostic";
   const diagnostic = ts.getPreEmitDiagnostics(program).find(isError);
   if (diagnostic) reject(stage, diagnostic);
   stage = "emit-failed";
+  // TS 5.9.3 sets emitSkipped for JSON in a declaration-only emit. Use the
+  // compiler's own output plan: a JSON import alone cannot explain a missing file.
+  const pending = new Set();
+  let skipsJson = false;
+  if (options.emitDeclarationOnly && !options.noEmit && !options.outFile &&
+      sources.some(ts.isJsonSourceFile)) {
+    const expect = (file) => {
+      const target = path.resolve(file);
+      if (pending.has(target)) reject("unexpected-output");
+      pending.add(target);
+    };
+    ts.forEachEmittedFile(program, (output, source) => {
+      if (!source) {
+        if (path.resolve(output.buildInfoPath) !== buildInfo) reject("unexpected-output");
+        expect(buildInfo);
+      } else if (ts.isJsonSourceFile(source)) {
+        if (output.declarationFilePath || output.declarationMapPath) reject("unexpected-output");
+        skipsJson = true;
+      } else {
+        if (!output.declarationFilePath) reject("emit-skipped");
+        expect(output.declarationFilePath);
+        if (output.declarationMapPath) expect(output.declarationMapPath);
+      }
+    }, undefined, false, false, true); // Include the private build info in the plan.
+  }
   const emitted = program.emit(undefined, (file, text, bom) => {
     file = path.resolve(file);
+    if (skipsJson && !pending.delete(file)) reject("unexpected-output");
     if (file === buildInfo) return;
     currentFile = file;
     if (!/\\.d\\.[cm]?ts(?:\\.map)?$/i.test(file)) reject("unexpected-output");
@@ -94,7 +121,11 @@ try {
   });
   const emitError = emitted.diagnostics.find(isError);
   if (emitError) reject("emit-diagnostic", emitError);
-  if (emitted.emitSkipped) reject("emit-skipped");
+  if (emitted.emitSkipped && !skipsJson) reject("emit-skipped");
+  if (skipsJson && pending.size) {
+    currentFile = pending.values().next().value;
+    reject("incomplete-emit");
+  }
   if (!declarations) reject("empty-emit");
 } catch (error) {
   reject(stage, undefined, error?.code);

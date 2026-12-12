@@ -1049,9 +1049,61 @@ test("a nested transformer manifest skips both Compiler API probes and uses the 
   assert.match(fs.readFileSync(declaration, "utf8"), /from "@\/value"/);
 });
 
+test("retained tspc ZIPs with transitive JSON imports verify declarations and track JSON changes", async (t) => {
+  const { src, input, repeat } = retainedTspcProject(t, {
+    module: "ESNext",
+    moduleResolution: "bundler",
+    resolveJsonModule: true,
+    declarationMap: true,
+    baseUrl: ".",
+    paths: { "@/*": ["src/*"] },
+    plugins: [{ transform: "typescript-transform-paths", afterDeclarations: true }],
+  });
+  const json = path.join(src, "data.json");
+  fs.writeFileSync(json, '{"value":1}');
+  fs.writeFileSync(
+    path.join(src, "model.ts"),
+    'import data from "./data.json"; export const value = data.value;',
+  );
+  fs.writeFileSync(path.join(src, "index.ts"), 'export { value } from "@/model";');
+  const first = await generateLocalFederatedTypes(input);
+  assert.ok(first.inputsFingerprint);
+  const confirmed = { ...first, inputsFingerprint: first.inputsFingerprint };
+  const declaration = path.join(first.zipPath.slice(0, -4), "compiled-types/src/model.d.ts");
+  assert.match(fs.readFileSync(declaration, "utf8"), /value: number/);
+  assert.ok(fs.statSync(declaration + ".map").isFile());
+  const { result, events } = await repeat(confirmed);
+  assert.equal(result.cacheReason, "cache-hit");
+  assert.equal(result.current, true);
+  assert.equal(result.zipHash, first.zipHash);
+  assert.ok(events.some((e) => e.step === "tspc-zip-check-emit" && e.succeeded));
+  assert.ok(!events.some((e) => e.step === "tspc-zip-fallback-preflight"));
+  const cli = await generateLocalFederatedTypes({
+    ...input,
+    confirmed,
+    experimentalTspcApi: false,
+  });
+  assert.equal(cli.cacheReason, "cache-hit");
+  assert.equal(cli.zipHash, first.zipHash);
+
+  fs.writeFileSync(json, '{"value":"updated"}');
+  const changed = await repeat(confirmed);
+  assert.equal(changed.result.cacheReason, "inputs-changed");
+  assert.equal(changed.result.current, false);
+  assert.match(fs.readFileSync(declaration, "utf8"), /value: string/);
+});
+
 test("a failed retained emit reports only safe Debug fields and rebuilds through the SDK", async (t) => {
-  const { appDir, src, input, repeat } = retainedTspcProject(t);
-  fs.writeFileSync(path.join(src, "index.ts"), "export type Value = string;");
+  const { appDir, src, input, repeat } = retainedTspcProject(t, {
+    module: "ESNext",
+    moduleResolution: "bundler",
+    resolveJsonModule: true,
+  });
+  fs.writeFileSync(path.join(src, "data.json"), '{"value":"private"}');
+  fs.writeFileSync(
+    path.join(src, "index.ts"),
+    'import data from "./data.json"; export const value = data.value;',
+  );
   const archive = await generateLocalFederatedTypes(input);
   assert.ok(archive.inputsFingerprint);
   const tree = archive.zipPath.slice(0, -4);

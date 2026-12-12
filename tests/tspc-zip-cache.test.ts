@@ -14,6 +14,7 @@ import {
 import {
   reuseTspcZip,
   tspcOutputFingerprint,
+  verifyTspcDeclarations,
 } from "../src/features/rebuild-types/lib/tspc-zip-cache.ts";
 import { sha256 } from "../src/shared/lib/fingerprint.ts";
 import { zipFixture } from "./support/zip.ts";
@@ -71,6 +72,82 @@ test("ZIP emit Debug only accepts known checks and bounded diagnostic metadata",
   assert.deepEqual(parse({ ...metadata, exitCode: code }), unknown);
   assert.deepEqual(parse({ ...metadata, signal: "SIGTERM" }), unknown);
   assert.deepEqual(tspcZipEmitFailure({ code, stdout: "zip-emit {broken}\n" }), unknown);
+});
+
+test("a skipped emit needs a planned JSON omission and every other output exactly once", async (t) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpdir(), "mf-emit-plan-")));
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  const compiler = path.join(root, "compiler.cjs");
+  const graph = path.join(root, "graph.json");
+  const buildInfo = path.join(root, "private.tsbuildinfo");
+  const outputs = ["index.d.ts", "index.d.ts.map", "model.d.ts", "model.d.ts.map"];
+  for (const file of outputs) fs.writeFileSync(path.join(root, file), file);
+  fs.writeFileSync(
+    graph,
+    JSON.stringify({
+      files: ["data.json", "index.ts", "model.ts"],
+      options: { emitDeclarationOnly: true, declarationMap: true, incremental: true },
+    }),
+  );
+  // Simulate missing writes even though the retained files are all present.
+  fs.writeFileSync(
+    compiler,
+    `
+const { files, options } = require("./graph.json");
+const sources = files.map(fileName => ({ fileName }));
+const { plannedJson, writes } = JSON.parse(process.argv[2]);
+module.exports = {
+  version: "5.9.3", sys: {}, JSDocParsingMode: {},
+  getParsedCommandLineOfConfigFile: () => ({ options, fileNames: files, errors: [] }),
+  createCompilerHost: () => ({}),
+  getPreEmitDiagnostics: () => [],
+  isJsonSourceFile: source => source === sources[0],
+  forEachEmittedFile(program, visit) {
+    if (plannedJson) visit({}, sources[0]);
+    for (const source of sources.slice(1)) {
+      const declarationFilePath = source.fileName.replace(".ts", ".d.ts");
+      visit({ declarationFilePath, declarationMapPath: declarationFilePath + ".map" }, source);
+    }
+    visit({ buildInfoPath: program.options.tsBuildInfoFile });
+  },
+  createProgram: ({ options }) => ({
+    options,
+    getSourceFiles: () => sources,
+    emit(_, write) {
+      for (const file of writes) write(file, file);
+      return { emitSkipped: true, diagnostics: [] };
+    },
+  }),
+};`,
+  );
+  const verify = async (writes: string[], plannedJson = true) => {
+    try {
+      const { stdout } = await promisify(execFile)(
+        process.execPath,
+        [
+          "-e",
+          verifyTspcDeclarations,
+          compiler,
+          JSON.stringify({ plannedJson, writes }),
+          buildInfo,
+          JSON.stringify([root]),
+          graph,
+        ],
+        { cwd: root },
+      );
+      return stdout;
+    } catch (error) {
+      return tspcZipEmitFailure(error).reason;
+    }
+  };
+  const all = [...outputs, buildInfo];
+  assert.equal(await verify(all), "verified declarations\n");
+  assert.equal(await verify(all, false), "emit-skipped");
+  for (const missing of all) {
+    assert.equal(await verify(all.filter((file) => file !== missing)), "incomplete-emit");
+  }
+  assert.equal(await verify([...all, outputs[0]]), "unexpected-output");
+  assert.equal(fs.existsSync(buildInfo), false);
 });
 
 for (const [change, reason] of [
