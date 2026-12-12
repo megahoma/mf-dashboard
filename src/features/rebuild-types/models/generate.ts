@@ -14,6 +14,7 @@ import type {
   TspcApiDecision,
   TspcApiProcessFailure,
 } from "./compiler-inputs.ts";
+import type { ZipEmitFailure } from "./tspc-zip-emit.ts";
 
 export const GENERATION_REGISTRY_ENV = "MF_DASHBOARD_GENERATION_REGISTRY";
 
@@ -245,6 +246,7 @@ export type GenerationMessage =
   | ({ kind: "mf-dashboard.generation-progress" } & GenerationProgress)
   | {
       kind: "mf-dashboard.input-timing";
+      failure?: ZipEmitFailure;
       phase: string;
       operation: string;
       startMs: number;

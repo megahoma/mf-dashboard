@@ -39,6 +39,7 @@ import {
   type LocalGenerationResult,
   type PublicationDecision,
 } from "../models/generate.ts";
+import { isZipEmitFailure } from "../models/tspc-zip-emit.ts";
 import { readDtsReadProfile } from "./dts-read-overlap.ts";
 import {
   OUTPUT_RECOVERY_RECORD,
@@ -70,7 +71,9 @@ function isGenerationMessage(value: unknown): value is GenerationMessage {
       isDuration(startMs) &&
       isDuration(endMs) &&
       endMs >= startMs &&
-      typeof succeeded === "boolean"
+      typeof succeeded === "boolean" &&
+      (value.failure === undefined ||
+        (!succeeded && operation === "tspc-zip-check-emit" && isZipEmitFailure(value.failure)))
     );
   }
   if (kind === "mf-dashboard.tspc-api") {
@@ -367,6 +370,7 @@ function runGenerationProcess(
           endMs,
           durationMs: endMs - startMs,
           succeeded,
+          ...message.failure,
         });
       } else if (message.kind === "mf-dashboard.zip-verification") {
         archiveLog?.event("debug", ARCHIVE_VERIFY_PROFILE_EVENT, message.profile);

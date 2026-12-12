@@ -4,6 +4,8 @@ import { isRecord } from "../../shared/lib/record.ts";
 import { DiagnosticError } from "../../shared/models/diagnostic-error.ts";
 import { LocatedError } from "../../shared/models/source-problem.ts";
 import { TSPC_API_ENV } from "./models/compiler-inputs.ts";
+import { tspcZipEmitFailure } from "./lib/compiler-inputs.ts";
+import type { ZipEmitFailure } from "./models/tspc-zip-emit.ts";
 import { observeSdkWorker } from "./lib/compiler-problems.mts";
 import { observeDtsPhases } from "./lib/dts-phase-timings.ts";
 import { generateTypesOnDisk } from "./lib/generate-on-disk.ts";
@@ -87,10 +89,15 @@ async function generate(input: GenerationRequest & { captureDirectory?: string }
     const reportsProgress = progressPhases.includes(phase);
     if (reportsProgress && interval.count === 1) progress(phase);
     let succeeded = false;
+    let failure: ZipEmitFailure | undefined;
     try {
       const result = await work();
       succeeded = true;
       return result;
+    } catch (error) {
+      if (input.profileGeneration && operation === "tspc-zip-check-emit")
+        failure = tspcZipEmitFailure(error);
+      throw error;
     } finally {
       const endMs = Math.round(performance.now() - origin);
       if (--interval.count === 0) {
@@ -107,6 +114,7 @@ async function generate(input: GenerationRequest & { captureDirectory?: string }
             startMs,
             endMs,
             succeeded,
+            failure,
           } satisfies GenerationMessage,
           () => {},
         );

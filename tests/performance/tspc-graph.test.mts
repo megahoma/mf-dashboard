@@ -6,10 +6,17 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { verifyArchiveBytes } from "../../src/entities/federated-types/lib/archive.ts";
+import { tspcZipEmitFailure } from "../../src/features/rebuild-types/lib/compiler-inputs.ts";
 import { compilerProgramProbe } from "../../src/features/rebuild-types/lib/compiler-program-probe.ts";
 import { generateLocalFederatedTypes } from "../../src/features/rebuild-types/lib/generate.mts";
 import { prepareGeneration } from "../../src/features/rebuild-types/lib/load-project.ts";
-import { verifyTspcDeclarations } from "../../src/features/rebuild-types/lib/tspc-zip-cache.ts";
+import {
+  tspcOutputFingerprint,
+  verifyTspcDeclarations,
+} from "../../src/features/rebuild-types/lib/tspc-zip-cache.ts";
+import type { LocalGenerationInput } from "../../src/features/rebuild-types/models/generate.ts";
+import { noLog } from "../../src/shared/config/logging.ts";
+import type { LogFields } from "../../src/shared/models/logging.ts";
 import { DiagnosticError } from "../../src/shared/models/diagnostic-error.ts";
 
 function sdkProject(t: TestContext, toolchain = process.argv[2]) {
@@ -942,6 +949,138 @@ test("Compiler API and tspc agree on a fresh graph after a transitive import cha
   assert.deepEqual(after, [...before, outside].sort());
 });
 
+function retainedTspcProject(t: TestContext, options: Record<string, unknown> = {}) {
+  const { appDir, src, configFile } = sdkProject(t);
+  fs.writeFileSync(
+    configFile,
+    `
+import { pluginModuleFederation } from "@module-federation/rsbuild-plugin";
+export default { plugins: [pluginModuleFederation({
+  name: "catalog", exposes: { ".": "./src/index.ts" },
+  dts: { generateTypes: { compilerInstance: "tspc" } }
+})] };`,
+  );
+  fs.writeFileSync(
+    path.join(appDir, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: { types: [], rootDir: ".", ...options },
+      include: ["src"],
+    }),
+  );
+  const input = {
+    appDir,
+    configFile,
+    name: "catalog",
+    envMode: "development",
+    workspaceFingerprint: "same",
+    parallel: true,
+    exclusiveSlot: true as const,
+    experimentalTspcApi: true,
+  };
+  const repeat = async (confirmed: NonNullable<LocalGenerationInput["confirmed"]>) => {
+    const events: LogFields[] = [];
+    const result = await generateLocalFederatedTypes(
+      { ...input, confirmed },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        ...noLog,
+        event(level, event, fields) {
+          const data = typeof fields === "function" ? fields() : fields;
+          if (level === "debug" && data) events.push({ event, ...data });
+        },
+      },
+    );
+    return { result, events };
+  };
+  return { appDir, src, input, repeat };
+}
+
+test("a nested transformer manifest skips both Compiler API probes and uses the SDK CLI", async (t) => {
+  const name = "typescript-transform-paths";
+  const { appDir, src, input, repeat } = retainedTspcProject(t, {
+    baseUrl: ".",
+    paths: { "@/*": ["src/*"] },
+    plugins: [{ transform: name, afterDeclarations: true }],
+  });
+  // Only modify the fixture's private transformer, never the linked toolchain.
+  const local = path.join(appDir, "node_modules", name);
+  fs.cpSync(path.resolve(process.argv[2], "node_modules", name), local, {
+    recursive: true,
+    dereference: true,
+  });
+  fs.writeFileSync(
+    path.join(src, "index.ts"),
+    '/** @no-transform-path */\nexport type { Value } from "@/value";',
+  );
+  fs.writeFileSync(path.join(src, "value.ts"), "export type Value = string;");
+  const archive = await generateLocalFederatedTypes(input);
+  assert.ok(archive.inputsFingerprint);
+  const declaration = path.join(archive.zipPath.slice(0, -4), "compiled-types/src/index.d.ts");
+  assert.match(fs.readFileSync(declaration, "utf8"), /from "\.\/value"/);
+  fs.writeFileSync(
+    path.join(local, "dist", "package.json"),
+    JSON.stringify({ tsp: { tscOptions: { parseAllJsDoc: true } } }),
+    { flag: "wx" },
+  );
+  const { result, events } = await repeat({
+    ...archive,
+    inputsFingerprint: archive.inputsFingerprint,
+  });
+  assert.ok(
+    events.some(
+      (e) => e.event === "types.rebuild.tspc-api" && e.decision === "transformer-nested-manifest",
+    ),
+  );
+  assert.ok(events.some((e) => e.step === "--listFilesOnly" && e.succeeded));
+  assert.ok(
+    !events.some(
+      (e) =>
+        e.step === "tspc-files-api" ||
+        e.step === "tspc-zip-check-emit" ||
+        e.step === "tspc-zip-inputs",
+    ),
+  );
+  assert.equal(result.current, false);
+  assert.equal(result.inputsFingerprint, null);
+  assert.equal(result.cacheReason, "compiler-unverified");
+  assert.match(fs.readFileSync(declaration, "utf8"), /from "@\/value"/);
+});
+
+test("a failed retained emit reports only safe Debug fields and rebuilds through the SDK", async (t) => {
+  const { appDir, src, input, repeat } = retainedTspcProject(t);
+  fs.writeFileSync(path.join(src, "index.ts"), "export type Value = string;");
+  const archive = await generateLocalFederatedTypes(input);
+  assert.ok(archive.inputsFingerprint);
+  const tree = archive.zipPath.slice(0, -4);
+  const declaration = path.join(tree, "compiled-types/src/index.d.ts");
+  const original = fs.readFileSync(declaration);
+  // Model a previously confirmed, but stale, retained output. Both hash checks
+  // must pass so that only the fresh compiler emit can detect the mismatch.
+  fs.writeFileSync(declaration, "export type PrivateValue = number;");
+  const fingerprint = await tspcOutputFingerprint(appDir, [tree], tree + ".d.ts");
+  const confirmed = {
+    ...archive,
+    inputsFingerprint: archive.inputsFingerprint.replace(/:[a-f0-9]{64}$/, ":" + fingerprint),
+  };
+  const { result: rebuilt, events: debug } = await repeat(confirmed);
+  const events = debug.filter(
+    (e) => e.event === "types.rebuild.input-timing" && e.step === "tspc-zip-check-emit",
+  );
+  assert.equal(rebuilt.cacheReason, "compiler-unverified");
+  assert.equal(rebuilt.cacheDetail, "tspc-zip-check-emit");
+  assert.equal(rebuilt.current, false);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].succeeded, false);
+  assert.equal(events[0].reason, "declaration-content-mismatch");
+  assert.equal(events[0].checkedFiles, 0);
+  assert.match(String(events[0].fileId), /^[a-f0-9]{12}$/);
+  assert.doesNotMatch(JSON.stringify(events), /PrivateValue|index\.d\.ts|stdout|stderr/);
+  assert.deepEqual(fs.readFileSync(declaration), original);
+});
+
 test("the retained ZIP proof checks the actual patched declaration emit", (t) => {
   const toolchain = process.argv[2];
   assert.ok(toolchain, "Pass the tspc A/B toolchain workspace as the first argument");
@@ -961,7 +1100,11 @@ test("the retained ZIP proof checks the actual patched declaration emit", (t) =>
   const outDir = path.join(root, "out");
   fs.mkdirSync(path.join(root, "src"));
   fs.mkdirSync(path.join(root, "override"));
-  fs.writeFileSync(path.join(root, "src", "index.ts"), 'export type { Value } from "@/value";');
+  // ParseAll exposes this directive to the transformer, unlike the supported tspc CLI.
+  fs.writeFileSync(
+    path.join(root, "src", "index.ts"),
+    '/** @no-transform-path */\nexport type { Value } from "@/value";',
+  );
   fs.writeFileSync(path.join(root, "src", "value.ts"), "export type Value = string;");
   fs.writeFileSync(
     config,
@@ -1017,15 +1160,32 @@ test("the retained ZIP proof checks the actual patched declaration emit", (t) =>
   recordGraph();
   const declaration = path.join(outDir, "src", "index.d.ts");
   const old = fs.readFileSync(declaration);
+  assert.match(old.toString(), /from "\.\/value"/);
   const before = fs.statSync(declaration, { bigint: true });
   assert.equal(verify(), "verified declarations\n");
   assert.equal(fs.statSync(declaration, { bigint: true }).ctimeNs, before.ctimeNs);
   fs.writeFileSync(path.join(root, "override", "value.ts"), "export type Value = number;");
   recordGraph();
-  assert.throws(verify, /Command failed/);
+  const rejected = (reason: string, extra = {}) => {
+    assert.throws(verify, (error: unknown) => {
+      assert.ok(error instanceof Error && "status" in error);
+      const failure = tspcZipEmitFailure({ ...error, code: error.status });
+      assert.equal(failure.reason, reason);
+      assert.deepEqual(failure, { ...failure, ...extra });
+      return true;
+    });
+  };
+  rejected("declaration-stat", { ioCode: "ENOENT" });
   assert.deepEqual(fs.readFileSync(declaration), old);
   generate();
   recordGraph();
   assert.equal(verify(), "verified declarations\n");
   assert.notDeepEqual(fs.readFileSync(declaration), old);
+  fs.writeFileSync(path.join(root, "override", "value.ts"), "export type Value = Missing;");
+  rejected("pre-emit-diagnostic", { diagnosticCode: 2304 });
+  fs.writeFileSync(
+    graph,
+    JSON.stringify({ ...JSON.parse(fs.readFileSync(graph, "utf8")), files: [] }),
+  );
+  rejected("graph-mismatch");
 });

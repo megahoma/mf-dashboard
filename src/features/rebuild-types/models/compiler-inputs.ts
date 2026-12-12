@@ -39,6 +39,7 @@ export const TSPC_API_DECISIONS = [
   "transformer-resolution-failed",
   "transformer-unverified",
   "transformer-manifest-failed",
+  "transformer-nested-manifest",
   "unsupported-transformer-version",
   "transformer-tsp-metadata",
 ] as const;

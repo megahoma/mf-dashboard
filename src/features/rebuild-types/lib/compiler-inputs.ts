@@ -26,6 +26,7 @@ import {
   type CompilerMeasurements,
   type MeasureGenerationPhase,
 } from "../models/generate.ts";
+import { isZipEmitFailure, zipEmitReason, type ZipEmitFailure } from "../models/tspc-zip-emit.ts";
 import { compilerProgramProbe } from "./compiler-program-probe.ts";
 import type { stageTypesOutput } from "./generated-zip.ts";
 import { decodeProject, isSdkDeclarationOption } from "./sdk-project.ts";
@@ -42,6 +43,46 @@ export function tspcApiProcessFailure(error: unknown): TspcApiProcessFailure | u
   if (killed === true) return { kind: "timeout" };
   if (typeof code === "number" && Number.isSafeInteger(code))
     return { kind: "exit-code", exitCode: code };
+}
+
+class InvalidZipEmitReply extends Error {}
+
+export function tspcZipEmitFailure(error: unknown): ZipEmitFailure {
+  if (error instanceof InvalidZipEmitReply) return { reason: "invalid-reply" };
+  const failure = tspcApiProcessFailure(error);
+  if (!failure) {
+    if (isRecord(error) && error.signal) {
+      const signal = { reason: "signal", signal: error.signal };
+      return isZipEmitFailure(signal) ? signal : { reason: "signal" };
+    }
+    const setup = { reason: "setup", ioCode: isRecord(error) ? error.code : undefined };
+    return isZipEmitFailure(setup) ? setup : { reason: "setup" };
+  }
+  if (failure.kind !== "exit-code") return { reason: failure.kind };
+  const { exitCode } = failure;
+  const reason = zipEmitReason(exitCode);
+  // execFile errors can contain source, command arguments and paths. Only accept
+  // bounded, structured probe metadata. Never use a diagnostic as proof of success.
+  const stdout = isRecord(error) ? error.stdout : undefined;
+  if (reason && typeof stdout === "string") {
+    const reply = /(?:^|\n)zip-emit (\{[^\n]{1,256}\})\n$/.exec(stdout);
+    if (reply) {
+      try {
+        const detail: unknown = JSON.parse(reply[1]);
+        if (
+          isZipEmitFailure(detail) &&
+          detail.reason === reason &&
+          detail.checkedFiles !== undefined &&
+          detail.exitCode === undefined &&
+          detail.signal === undefined
+        )
+          return { ...detail, exitCode };
+      } catch {
+        // A loader or plugin can exit with the same code as the probe.
+      }
+    }
+  }
+  return { reason: "exit-code", exitCode };
 }
 
 type SdkTsConfig = {
@@ -582,6 +623,20 @@ async function resolvePathTransformer(
   if (manifest.name !== pathTransformer || !manifest.version?.startsWith("3.")) return;
   if (resolve(entry, "typescript") !== library) return;
   return { file, entry };
+}
+
+async function transformerApiDecision(transformer: {
+  file: string;
+  entry: string;
+}): Promise<TspcApiDecision> {
+  // resolvePathTransformer verifies the package one directory above the entry.
+  // ts-patch reads the nearest manifest, which can override CLI JSDoc parsing.
+  const nested = path.join(path.dirname(transformer.entry), "package.json");
+  if (lstatSync(nested, { throwIfNoEntry: false })) return "transformer-nested-manifest";
+  const manifest = await packageManifest(transformer.file);
+  if (manifest.version !== "3.5.6") return "unsupported-transformer-version";
+  if (manifest.tsp !== undefined) return "transformer-tsp-metadata";
+  return "selected";
 }
 
 function splitCompilerCommand(command: string): string[] | undefined {
@@ -1281,10 +1336,7 @@ export async function prepareCompilerOutput(
               else if (!transformer) decision = "transformer-unverified";
               else {
                 decision = "transformer-manifest-failed";
-                const manifest = await packageManifest(transformer.file);
-                if (manifest.version !== "3.5.6") decision = "unsupported-transformer-version";
-                else if (manifest.tsp !== undefined) decision = "transformer-tsp-metadata";
-                else decision = "selected";
+                decision = await transformerApiDecision(transformer);
               }
             } catch {
               // Keep the failed check in the log and continue with the patched CLI.
@@ -1342,11 +1394,10 @@ export async function prepareCompilerOutput(
               plugins,
               compilerRequire.resolve("typescript"),
             );
-            const transformerManifest = transformer && (await packageManifest(transformer.file));
             if (
               transformer === null ||
-              (transformerManifest?.version === "3.5.6" &&
-                transformerManifest.tsp === undefined &&
+              (transformer &&
+                (await transformerApiDecision(transformer)) === "selected" &&
                 Array.isArray(plugins) &&
                 plugins.every((plugin) =>
                   Object.keys(plugin).every(
@@ -1472,7 +1523,7 @@ export async function prepareCompilerOutput(
                     ),
                   );
                   if (stdout !== "verified declarations\n")
-                    throw new Error("Unverified declaration check reply");
+                    throw new InvalidZipEmitReply("Unverified declaration check reply");
                 },
               };
             }

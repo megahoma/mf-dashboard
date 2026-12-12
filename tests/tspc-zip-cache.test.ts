@@ -1,15 +1,77 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
+import { tspcZipEmitFailure } from "../src/features/rebuild-types/lib/compiler-inputs.ts";
 import type { LocalGenerationInput } from "../src/features/rebuild-types/models/generate.ts";
+import {
+  TSPC_ZIP_EMIT_EXIT,
+  isZipEmitFailure,
+} from "../src/features/rebuild-types/models/tspc-zip-emit.ts";
 import {
   reuseTspcZip,
   tspcOutputFingerprint,
 } from "../src/features/rebuild-types/lib/tspc-zip-cache.ts";
 import { sha256 } from "../src/shared/lib/fingerprint.ts";
 import { zipFixture } from "./support/zip.ts";
+
+test("ZIP emit Debug distinguishes child failures without exposing the command or output", () => {
+  const secret = { stdout: "private source", stderr: "private path", cmd: "private args" };
+  for (const [failure, expected] of [
+    [{ code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", killed: true }, { reason: "output-limit" }],
+    [{ killed: true, signal: "SIGTERM" }, { reason: "timeout" }],
+    [{ code: 1 }, { reason: "exit-code", exitCode: 1 }],
+    [{ signal: "SIGKILL" }, { reason: "signal", signal: "SIGKILL" }],
+    [{ signal: "private" }, { reason: "signal" }],
+    [{ code: "EEXIST" }, { reason: "setup", ioCode: "EEXIST" }],
+    [{ code: "private message" }, { reason: "setup" }],
+  ]) {
+    assert.deepEqual(tspcZipEmitFailure({ ...secret, ...failure }), expected);
+  }
+});
+
+test("ZIP emit Debug cannot attribute a reserved exit code to the probe without its reply", async () => {
+  const code = TSPC_ZIP_EMIT_EXIT["declaration-content-mismatch"];
+  await assert.rejects(
+    promisify(execFile)(process.execPath, ["-e", `process.exit(${code})`]),
+    (error) => {
+      assert.deepEqual(tspcZipEmitFailure(error), { reason: "exit-code", exitCode: code });
+      return true;
+    },
+  );
+});
+
+test("ZIP emit Debug only accepts known checks and bounded diagnostic metadata", () => {
+  const reason = "pre-emit-diagnostic";
+  const code = TSPC_ZIP_EMIT_EXIT[reason];
+  const expected = { reason, exitCode: code };
+  const unknown = { reason: "exit-code", exitCode: code };
+  const metadata = { reason, diagnosticCode: 2304, checkedFiles: 0, fileId: "123456789abc" };
+  const parse = (data: unknown) =>
+    tspcZipEmitFailure({ code, stdout: "plugin output\nzip-emit " + JSON.stringify(data) + "\n" });
+  assert.deepEqual(parse(metadata), { ...expected, ...metadata });
+  for (const invalid of [
+    { fileId: "private.ts" },
+    { ioCode: "private" },
+    { stdout: "private" },
+    { checkedFiles: "private" },
+    { checkedFiles: -1 },
+    { diagnosticCode: 2.5 },
+    { stderr: "private" },
+  ]) {
+    assert.deepEqual(parse({ ...metadata, ...invalid }), unknown);
+    assert.equal(isZipEmitFailure({ ...expected, ...invalid }), false);
+  }
+  assert.equal(isZipEmitFailure({ reason: "private" }), false);
+  assert.deepEqual(parse({ reason }), unknown);
+  assert.deepEqual(parse({ ...metadata, reason: "graph-mismatch" }), unknown);
+  assert.deepEqual(parse({ ...metadata, exitCode: code }), unknown);
+  assert.deepEqual(parse({ ...metadata, signal: "SIGTERM" }), unknown);
+  assert.deepEqual(tspcZipEmitFailure({ code, stdout: "zip-emit {broken}\n" }), unknown);
+});
 
 for (const [change, reason] of [
   ["none", "cache-hit"],

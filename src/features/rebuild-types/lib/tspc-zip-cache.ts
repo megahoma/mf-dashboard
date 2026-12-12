@@ -14,56 +14,91 @@ import type {
   MeasureGenerationPhase,
   PreparedGeneratedZip,
 } from "../models/generate.ts";
+import { TSPC_ZIP_EMIT_EXIT } from "../models/tspc-zip-emit.ts";
 
 export const verifyTspcDeclarations = `
 const fs = require("node:fs");
 const path = require("node:path");
 const { isDeepStrictEqual } = require("node:util");
 const [library, config, buildInfo, targets, graph] = process.argv.slice(1);
-const dirs = JSON.parse(targets);
-const expected = JSON.parse(fs.readFileSync(graph, "utf8"));
-const ts = require(library);
-if (ts.version !== "5.9.3") process.exit(1);
-function rejectWrite() { throw new Error("Unexpected write in declaration check"); }
-for (const method of ["writeFile", "createDirectory", "deleteFile", "setModifiedTime"])
-  if (typeof ts.sys[method] === "function") ts.sys[method] = rejectWrite;
-const parsed = ts.getParsedCommandLineOfConfigFile(config, undefined, {
-  ...ts.sys,
-  onUnRecoverableConfigFileDiagnostic: () => { throw new Error("Invalid project"); },
-});
-if (!parsed || parsed.errors.length) process.exit(1);
-if (!isDeepStrictEqual(JSON.parse(JSON.stringify({ ...parsed.options, configFilePath: undefined })),
-                       expected.options)) process.exit(1);
-const options = { ...parsed.options };
-if (options.incremental || options.composite) options.tsBuildInfoFile = buildInfo;
-const host = ts.createCompilerHost(options);
-host.jsDocParsingMode = ts.JSDocParsingMode.ParseAll;
-host.writeFile = rejectWrite;
-const program = ts.createProgram({
-  rootNames: parsed.fileNames, options, host, projectReferences: parsed.projectReferences,
-  configFileParsingDiagnostics: parsed.errors,
-});
-const files = program.getSourceFiles().map((source) => source.fileName).sort();
-if (!isDeepStrictEqual(files, expected.files)) process.exit(1);
-if (ts.getPreEmitDiagnostics(program).some((item) => item.category === ts.DiagnosticCategory.Error))
-  process.exit(1);
+const exits = ${JSON.stringify(TSPC_ZIP_EMIT_EXIT)};
+let stage = "read-proof";
 let declarations = 0;
-const emitted = program.emit(undefined, (file, text, bom) => {
-  file = path.resolve(file);
-  if (file === buildInfo) return;
-  if (!/\\.d\\.[cm]?ts(?:\\.map)?$/i.test(file) || !dirs.some((dir) => {
-    const relative = path.relative(dir, file);
-    return relative && relative !== ".." && !relative.startsWith(".." + path.sep) &&
-      !path.isAbsolute(relative);
-  })) throw new Error("Unexpected compiler output");
-  const stat = fs.lstatSync(file);
-  if (!stat.isFile() || stat.nlink !== 1 || fs.realpathSync.native(file) !== file ||
-      !fs.readFileSync(file).equals(Buffer.from((bom ? "\\uFEFF" : "") + text)))
-    throw new Error("Retained declaration differs from compiler output");
-  declarations++;
-});
-if (emitted.emitSkipped || !declarations ||
-    emitted.diagnostics.some((item) => item.category === ts.DiagnosticCategory.Error)) process.exit(1);
+let currentFile;
+function reject(reason, diagnostic, ioCode) {
+  const file = diagnostic?.file?.fileName ?? currentFile;
+  const fileId = file && require("node:crypto").createHash("sha256")
+    .update(path.relative(process.cwd(), file)).digest("hex").slice(0, 12);
+  const detail = { reason, checkedFiles: declarations, diagnosticCode: diagnostic?.code, fileId, ioCode };
+  fs.writeSync(1, "\\nzip-emit " + JSON.stringify(detail) + "\\n");
+  process.exit(exits[reason]);
+}
+try {
+  const dirs = JSON.parse(targets);
+  const expected = JSON.parse(fs.readFileSync(graph, "utf8"));
+  stage = "load-compiler";
+  const ts = require(library);
+  if (ts.version !== "5.9.3") reject("typescript-version");
+  function rejectWrite() { reject("unexpected-write"); }
+  for (const method of ["writeFile", "createDirectory", "deleteFile", "setModifiedTime"])
+    if (typeof ts.sys[method] === "function") ts.sys[method] = rejectWrite;
+  stage = "invalid-config";
+  const parsed = ts.getParsedCommandLineOfConfigFile(config, undefined, {
+    ...ts.sys,
+    onUnRecoverableConfigFileDiagnostic: (item) => reject(stage, item),
+  });
+  if (!parsed || parsed.errors.length) reject(stage, parsed?.errors[0]);
+  if (!isDeepStrictEqual(JSON.parse(JSON.stringify({ ...parsed.options, configFilePath: undefined })),
+                         expected.options)) reject("options-mismatch");
+  stage = "create-program";
+  const options = { ...parsed.options };
+  if (options.incremental || options.composite) options.tsBuildInfoFile = buildInfo;
+  const host = ts.createCompilerHost(options);
+  // Match tspc 3.3.0 with TS 5.9.3. The ZIP gate rejects plugin metadata
+  // that could opt the CLI into ParseAll and change transformer directives.
+  host.jsDocParsingMode = ts.JSDocParsingMode.ParseForTypeErrors;
+  host.writeFile = rejectWrite;
+  const program = ts.createProgram({
+    rootNames: parsed.fileNames, options, host, projectReferences: parsed.projectReferences,
+    configFileParsingDiagnostics: parsed.errors,
+  });
+  const files = program.getSourceFiles().map((source) => source.fileName).sort();
+  if (!isDeepStrictEqual(files, expected.files)) reject("graph-mismatch");
+  const isError = (item) => item.category === ts.DiagnosticCategory.Error;
+  stage = "pre-emit-diagnostic";
+  const diagnostic = ts.getPreEmitDiagnostics(program).find(isError);
+  if (diagnostic) reject(stage, diagnostic);
+  stage = "emit-failed";
+  const emitted = program.emit(undefined, (file, text, bom) => {
+    file = path.resolve(file);
+    if (file === buildInfo) return;
+    currentFile = file;
+    if (!/\\.d\\.[cm]?ts(?:\\.map)?$/i.test(file)) reject("unexpected-output");
+    if (!dirs.some((dir) => {
+      const relative = path.relative(dir, file);
+      return relative && relative !== ".." && !relative.startsWith(".." + path.sep) &&
+        !path.isAbsolute(relative);
+    })) reject("output-outside-tree");
+    stage = "declaration-stat";
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile()) reject("declaration-not-file");
+    if (stat.nlink !== 1) reject("declaration-hardlink");
+    stage = "declaration-realpath";
+    if (fs.realpathSync.native(file) !== file) reject("declaration-path-mismatch");
+    stage = "declaration-read";
+    if (!fs.readFileSync(file).equals(Buffer.from((bom ? "\\uFEFF" : "") + text)))
+      reject("declaration-content-mismatch");
+    declarations++;
+    currentFile = undefined;
+    stage = "emit-failed";
+  });
+  const emitError = emitted.diagnostics.find(isError);
+  if (emitError) reject("emit-diagnostic", emitError);
+  if (emitted.emitSkipped) reject("emit-skipped");
+  if (!declarations) reject("empty-emit");
+} catch (error) {
+  reject(stage, undefined, error?.code);
+}
 process.stdout.write("verified declarations\\n");
 `;
 
