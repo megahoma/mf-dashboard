@@ -21,6 +21,7 @@ import type { LogContext } from "../../../shared/models/logging.ts";
 import { LocatedError } from "../../../shared/models/source-problem.ts";
 import { REBUILD_TIMEOUT_MS } from "../config/command.ts";
 import { REBUILD_HINT } from "../config/generate.ts";
+import { TSPC_API_DECISIONS, TSPC_API_ENV } from "../models/compiler-inputs.ts";
 import {
   DTS_PHASE_TIMINGS,
   emptyGenerationPhaseTimings,
@@ -38,6 +39,7 @@ import {
   type LocalGenerationResult,
   type PublicationDecision,
 } from "../models/generate.ts";
+import { isZipEmitFailure } from "../models/tspc-zip-emit.ts";
 import { readDtsReadProfile } from "./dts-read-overlap.ts";
 import {
   OUTPUT_RECOVERY_RECORD,
@@ -45,6 +47,7 @@ import {
   claimPublication,
   discardOutputRecovery,
 } from "./publication-lock.ts";
+import { TS_PATCH_CACHE_EVENT } from "./ts-patch-cache.ts";
 
 const oneGeneration = createSerialQueue();
 const phaseNames = Object.keys(emptyGenerationPhaseTimings());
@@ -56,6 +59,37 @@ function isDuration(value: unknown): value is number {
 function isGenerationMessage(value: unknown): value is GenerationMessage {
   if (!isRecord(value)) return false;
   const { kind, timings, activePhase, result, error } = value;
+  if (kind === "mf-dashboard.input-timing") {
+    const { phase, operation, startMs, endMs, succeeded } = value;
+    return (
+      typeof phase === "string" &&
+      ["inputsMs", "inputCompilerMs", "inputHashMs", "inputRuntimeMs", "inputSdkConfigMs"].includes(
+        phase,
+      ) &&
+      typeof operation === "string" &&
+      /^[\w-]{1,48}$/.test(operation) &&
+      isDuration(startMs) &&
+      isDuration(endMs) &&
+      endMs >= startMs &&
+      typeof succeeded === "boolean" &&
+      (value.failure === undefined ||
+        (!succeeded && operation === "tspc-zip-check-emit" && isZipEmitFailure(value.failure)))
+    );
+  }
+  if (kind === "mf-dashboard.tspc-api") {
+    const { failure } = value;
+    return (
+      TSPC_API_DECISIONS.some((decision) => decision === value.decision) &&
+      typeof value.settingEnabled === "boolean" &&
+      typeof value.workerEnvPresent === "boolean" &&
+      typeof value.workerEnabled === "boolean" &&
+      (failure === undefined ||
+        (isRecord(failure) &&
+          (failure.kind === "timeout" ||
+            failure.kind === "output-limit" ||
+            (failure.kind === "exit-code" && Number.isSafeInteger(failure.exitCode)))))
+    );
+  }
   if (kind === "mf-dashboard.zip-verification") {
     const { profile } = value;
     return (
@@ -65,9 +99,29 @@ function isGenerationMessage(value: unknown): value is GenerationMessage {
       Object.entries(profile).every(
         ([key, value]) =>
           key === "indexRequested" ||
+          (key === "indexBuilt" && typeof value === "boolean") ||
+          (key === "indexSkipReason" &&
+            (value === "file-count-limit" || value === "expanded-size-limit")) ||
           ((key === "zipBytes" ||
             key === "files" ||
+            key === "indexBuildMs" ||
             ARCHIVE_VERIFY_PHASES.some((phase) => phase === key)) &&
+            isDuration(value)),
+      )
+    );
+  }
+  if (kind === "mf-dashboard.ts-patch-cache") {
+    const { profile } = value;
+    return (
+      isRecord(profile) &&
+      typeof profile.action === "string" &&
+      Object.entries(profile).every(
+        ([key, value]) =>
+          key === "action" ||
+          ((key === "reason" || key === "cacheKey") &&
+            typeof value === "string" &&
+            value.length <= 64) ||
+          (["bytes", "keyMs", "copyMs", "storeMs", "durationMs"].includes(key) &&
             isDuration(value)),
       )
     );
@@ -163,6 +217,7 @@ function runGenerationProcess(
   archiveLog?: LogContext,
 ): Promise<GenerationResult> {
   const startedAt = performance.now();
+  const tspcApiFlag = process.env[TSPC_API_ENV];
   let firstMessageAt: number | undefined;
   let replyReceivedAt: number | undefined;
   let workerExitMs: number | undefined;
@@ -306,8 +361,33 @@ function runGenerationProcess(
       }
       if (timedOutAt !== undefined && !deferredStop) return;
       firstMessageAt ??= performance.now();
-      if (message.kind === "mf-dashboard.zip-verification") {
+      if (message.kind === "mf-dashboard.input-timing") {
+        const { phase, operation, startMs, endMs, succeeded } = message;
+        archiveLog?.event("debug", "types.rebuild.input-timing", {
+          phase,
+          step: operation,
+          startMs,
+          endMs,
+          durationMs: endMs - startMs,
+          succeeded,
+          ...message.failure,
+        });
+      } else if (message.kind === "mf-dashboard.zip-verification") {
         archiveLog?.event("debug", ARCHIVE_VERIFY_PROFILE_EVENT, message.profile);
+      } else if (message.kind === "mf-dashboard.ts-patch-cache") {
+        archiveLog?.event("debug", TS_PATCH_CACHE_EVENT, message.profile);
+      } else if (message.kind === "mf-dashboard.tspc-api") {
+        const { failure } = message;
+        archiveLog?.event("debug", "types.rebuild.tspc-api", {
+          settingEnabled: message.settingEnabled,
+          decision: message.decision,
+          hostEnvPresent: tspcApiFlag !== undefined,
+          hostEnabled: tspcApiFlag === "true",
+          workerEnvPresent: message.workerEnvPresent,
+          workerEnabled: message.workerEnabled,
+          processFailure: failure?.kind,
+          exitCode: failure?.kind === "exit-code" ? failure.exitCode : undefined,
+        });
       } else if (message.kind === "mf-dashboard.before-publish") {
         const { requestId } = message;
         if (verificationPending || publicationFinished || requestId !== lastPublicationDecision + 1)
@@ -392,6 +472,7 @@ function runGenerationProcess(
         inputCompilerMs,
         inputHashMs,
         inputRuntimeMs,
+        inputSdkConfigMs,
         stagedCleanupMs,
       } = progress.timings;
       const compilerProcessMs = isDuration(completedCompilerProcessMs)
@@ -408,6 +489,7 @@ function runGenerationProcess(
         ...(isDuration(inputCompilerMs) && { inputCompilerMs }),
         ...(isDuration(inputHashMs) && { inputHashMs }),
         ...(isDuration(inputRuntimeMs) && { inputRuntimeMs }),
+        ...(isDuration(inputSdkConfigMs) && { inputSdkConfigMs }),
         ...(isDuration(stagedCleanupMs) && { stagedCleanupMs }),
         workerStartupMs:
           firstMessageAt === undefined ? undefined : Math.round(firstMessageAt - startedAt),
@@ -436,6 +518,7 @@ export function generateFederatedTypes(
   input: GenerationInput & { port: number | null; manifestPath: string },
   signal?: AbortSignal,
   beforePublish?: () => Promise<void>,
+  archiveLog?: LogContext,
 ): Promise<GeneratedZip> {
   return oneGeneration(async () => {
     const { archive, port: configuredPort } = await runGenerationProcess(
@@ -444,6 +527,7 @@ export function generateFederatedTypes(
       undefined,
       signal,
       beforePublish,
+      archiveLog,
     );
     const { zipPath, zipHash } = archive;
     const port = input.port ?? configuredPort;

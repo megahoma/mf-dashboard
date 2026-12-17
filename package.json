@@ -1327,6 +1327,16 @@
           "default": true,
           "description": "%configuration.types.useBuildCache%"
         },
+        "mf-dashboard.types.experimentalTsPatchCache": {
+          "type": "boolean",
+          "default": false,
+          "description": "%configuration.types.experimentalTsPatchCache%"
+        },
+        "mf-dashboard.types.experimentalTspcApi": {
+          "type": "boolean",
+          "default": false,
+          "description": "%configuration.types.experimentalTspcApi%"
+        },
         "mf-dashboard.types.autoCheck": {
           "type": "boolean",
           "default": false,
@@ -1426,7 +1436,7 @@
     "@types/node": "^26.6.2",
     "@types/picomatch": "4.0.3",
     "@types/vscode": "^1.90.0",
-    "@vscode/vsce": "^4.0.0",
+    "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",
     "husky": "^9.1.7",
     "lint-staged": "^17.5.1",

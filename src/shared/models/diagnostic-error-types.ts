@@ -6,4 +6,8 @@ export type DiagnosticDetails = {
   status?: number;
   timeoutMs?: number;
   exitCode?: number;
+  parallelCheck?: string;
+  errorCode?: string;
+  npxReplyLines?: number;
+  npxEndLine?: number;
 };

@@ -8,14 +8,20 @@ import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify, stripVTControlCharacters } from "node:util";
+import type {
+  SdkDeclarationCheck,
+  SdkDeclarationProject,
+} from "../../../entities/federated-types/models/install.ts";
 import { errorMessage } from "../../../shared/lib/errors.ts";
 import { LocatedError, type SourceProblem } from "../../../shared/models/source-problem.ts";
 import type { CompilerMeasurements } from "../models/generate.ts";
 import { observeDtsPhases } from "./dts-phase-timings.ts";
+import { sdkDeclarationProject } from "./sdk-project.ts";
 
 export const COMPILER_OUTPUT_LIMIT = 1024 * 1024;
 const SDK_WORKER = /^fork-generate-dts\.[cm]?js$/;
 const OBSERVE_SDK_WORKER = "MF_DASHBOARD_OBSERVE_SDK_COMPILER";
+const OBSERVE_SDK_PROJECT = "MF_DASHBOARD_OBSERVE_SDK_PROJECT";
 const PROFILE_SDK_PHASES = "MF_DASHBOARD_PROFILE_SDK_PHASES";
 const PROFILE_SDK_READ_OVERLAP = "MF_DASHBOARD_PROFILE_SDK_READ_OVERLAP";
 const SDK_COMPILER_PROJECT =
@@ -57,6 +63,7 @@ function observeCompiler(
   receive: (problems: SourceProblem[]) => void,
   recordCompilerProcessMs: CompilerMeasurements["recordProcessMs"],
   dtsProfile?: CompilerMeasurements["dtsProfile"],
+  capture?: Pick<SdkDeclarationCheck, "project">,
 ): () => void {
   // The SDK wraps execFile failures and drops their output. Capture it in the per-app process.
   const original = childProcess.execFile;
@@ -65,11 +72,17 @@ function observeCompiler(
   Object.defineProperty(wrapped, promisify.custom, {
     value: (file: string, args: string[], options: ExecFileOptionsWithStringEncoding) => {
       const project = Array.isArray(args) ? args.lastIndexOf("--project") : -1;
-      const started =
-        project >= 0 && SDK_COMPILER_PROJECT.test(args[project + 1] ?? "")
-          ? performance.now()
-          : undefined;
-      if (started !== undefined) dtsProfile?.compilerStarted();
+      const isSdkProject = project >= 0 && SDK_COMPILER_PROJECT.test(args[project + 1] ?? "");
+      if (isSdkProject && capture) {
+        const cwd = options?.cwd;
+        capture.project = sdkDeclarationProject(
+          args[project + 1],
+          args.slice(1, project),
+          cwd instanceof URL ? fileURLToPath(cwd) : cwd,
+        );
+      }
+      const started = isSdkProject ? performance.now() : undefined;
+      if (isSdkProject) dtsProfile?.compilerStarted();
       const execution = run(file, args, options);
       if (project < 0) return execution;
       const timed =
@@ -121,6 +134,8 @@ export function observeSdkWorker(): boolean {
     return false;
   let problems: SourceProblem[] | undefined;
   let compilerProcessMs: number | undefined;
+  const capture: Pick<SdkDeclarationCheck, "project"> | undefined =
+    process.env[OBSERVE_SDK_PROJECT] === "1" ? {} : undefined;
   const dtsObserver =
     process.env[PROFILE_SDK_PHASES] === "1"
       ? observeDtsPhases({}, process.env[PROFILE_SDK_READ_OVERLAP] === "1")
@@ -139,6 +154,7 @@ export function observeSdkWorker(): boolean {
       }
     },
     dtsObserver,
+    capture,
   );
   const send = process.send;
   process.send = ((message: unknown, ...args: unknown[]) => {
@@ -148,6 +164,7 @@ export function observeSdkWorker(): boolean {
       typeof message === "object"
         ? {
             ...message,
+            ...(capture?.project && { mfDashboardSdkProject: capture.project }),
             ...(problems && { mfDashboardCompilerProblems: problems }),
             ...(compilerProcessMs !== undefined && {
               mfDashboardCompilerProcessMs: compilerProcessMs,
@@ -166,15 +183,18 @@ export function observeSdkWorker(): boolean {
 
 export async function captureCompilerProblems<T>(
   compiler: CompilerMeasurements,
+  sdkCheck: SdkDeclarationCheck | undefined,
   work: () => Promise<T>,
 ): Promise<T> {
   let problems: SourceProblem[] = [];
+  const capture = sdkCheck?.entries.length ? sdkCheck : undefined;
   const stop = observeCompiler(
     (errors) => {
       problems = errors;
     },
     compiler.recordProcessMs,
     compiler.dtsProfile,
+    capture,
   );
   const fork = childProcess.fork;
   // The SDK can put compilation in another child. Decorate its existing IPC reply so its RPC protocol stays intact.
@@ -207,6 +227,7 @@ export async function captureCompilerProblems<T>(
       env: {
         ...(settings?.env ?? process.env),
         [OBSERVE_SDK_WORKER]: String(timingFd),
+        [OBSERVE_SDK_PROJECT]: capture ? "1" : "0",
         [PROFILE_SDK_PHASES]: compiler.dtsProfile ? "1" : "0",
         [PROFILE_SDK_READ_OVERLAP]: compiler.dtsProfile?.profileReadOverlap ? "1" : "0",
       },
@@ -236,6 +257,7 @@ export async function captureCompilerProblems<T>(
       (
         message: {
           mfDashboardCompilerProblems?: SourceProblem[];
+          mfDashboardSdkProject?: SdkDeclarationProject;
           mfDashboardCompilerProcessMs?: number;
           mfDashboardDtsPhases?: unknown;
           mfDashboardDtsMarkers?: unknown;
@@ -244,6 +266,8 @@ export async function captureCompilerProblems<T>(
       ) => {
         if (message?.mfDashboardCompilerProblems?.length)
           problems = message.mfDashboardCompilerProblems;
+        if (capture && message?.mfDashboardSdkProject)
+          capture.project = message.mfDashboardSdkProject;
         reportTiming(message?.mfDashboardCompilerProcessMs);
         compiler.dtsProfile?.workerReply(
           message?.mfDashboardDtsPhases,

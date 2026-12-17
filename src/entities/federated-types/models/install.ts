@@ -11,6 +11,24 @@ export type ZipArchive = {
   extractTo(dir: string): void;
 };
 
+export type SdkDeclarationProject = {
+  rootDir: string;
+  sources: readonly string[];
+  inputModuleSuffixes?: readonly string[];
+  moduleSuffixes?: readonly string[];
+  hasCliOverrides?: boolean;
+  allowJs?: boolean;
+  node10Resolution?: boolean;
+  responseIssue?: "depth-limit" | "size-limit" | "cycle" | "read-failed";
+  emitIssue?: "no-emit" | "root-dir" | "declaration-dir" | "out-file";
+};
+
+export type SdkDeclarationCheck = {
+  entries: readonly { name: string; source?: string }[];
+  compiledTypesFolder?: string;
+  project?: SdkDeclarationProject;
+};
+
 type AdmZipEntry = {
   entryName: string;
   isDirectory: boolean;
@@ -55,6 +73,8 @@ export type ComparisonArchive = {
 };
 
 export const MAX_ENCODED_ARCHIVE_INDEX_LENGTH = 8 * 1024 * 1024;
+export const MAX_ARCHIVE_INDEX_ENTRIES = 20_000;
+export const MAX_ARCHIVE_INDEX_EXPANDED_BYTES = 128 * 1024 * 1024;
 
 export type EncodedArchiveIndex = Pick<ComparisonArchive, "fileCount" | "contentHash"> & {
   entryIndex: string;
@@ -77,6 +97,9 @@ export const ARCHIVE_VERIFY_PHASES = [
 export type ArchiveVerifyPhase = (typeof ARCHIVE_VERIFY_PHASES)[number];
 export type ArchiveVerifyProfile = Partial<Record<ArchiveVerifyPhase, number>> & {
   indexRequested: boolean;
+  indexBuilt?: boolean;
+  indexBuildMs?: number;
+  indexSkipReason?: "file-count-limit" | "expanded-size-limit";
   zipBytes: number;
   files?: number;
 };

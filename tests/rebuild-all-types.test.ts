@@ -7,6 +7,7 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { promisify } from "node:util";
 import workerThreads, { type WorkerOptions } from "node:worker_threads";
 import {
   createConfirmationStore,
@@ -20,6 +21,10 @@ import {
 import { verifyArchiveBytes } from "../src/entities/federated-types/lib/archive.ts";
 import { indexComparisonArchive } from "../src/entities/federated-types/lib/comparison-archive.ts";
 import { disposeEvidenceWorker } from "../src/entities/federated-types/lib/evidence-worker-client.mts";
+import {
+  MAX_ARCHIVE_INDEX_ENTRIES,
+  MAX_ARCHIVE_INDEX_EXPANDED_BYTES,
+} from "../src/entities/federated-types/models/install.ts";
 import {
   createProbeBook,
   discoverSource,
@@ -37,7 +42,12 @@ import {
 } from "../src/features/rebuild-types/lib/build-cache.ts";
 import {
   compilerInputsFingerprint,
+  needsPrivateSdkBuildInfo,
+  parallelCompilerContext,
   prepareCompilerOutput,
+  sdkBuildInfoBypass,
+  sdkRetainsTypes,
+  tspcApiProcessFailure,
 } from "../src/features/rebuild-types/lib/compiler-inputs.ts";
 import { stageTypesOutput } from "../src/features/rebuild-types/lib/generated-zip.ts";
 import { inputsFingerprint } from "../src/features/rebuild-types/lib/inputs-fingerprint.ts";
@@ -47,6 +57,7 @@ import {
   type RebuildAllContext,
   type RebuildAppStatus,
 } from "../src/features/rebuild-types/models/all.ts";
+import { TSPC_API_ENV } from "../src/features/rebuild-types/models/compiler-inputs.ts";
 import {
   generateFederatedTypes,
   generateLocalFederatedTypes,
@@ -184,8 +195,10 @@ exports.createJiti = (_id, { alias }) => (file) => {
 `,
     "@module-federation/sdk/index.js": 'exports.TEMP_DIR = ".federation";',
     "typescript/package.json": JSON.stringify({
+      version: "5.9.3",
       bin: { tsc: path.join(path.dirname(typeScriptPackage), "bin", "tsc") },
     }),
+    "typescript/index.js": "",
     "@module-federation/dts-plugin/core.js": `
 const path = require("node:path");
 exports.retrieveRemoteConfig = ({ context, moduleFederationConfig }) => {
@@ -1658,7 +1671,7 @@ module.exports = { plugins: [pluginModuleFederation({
     `
 const { appendFileSync } = require("node:fs");
 const args = process.argv.slice(2);
-if (JSON.stringify(args.slice(0, -1)) !== '["--listFilesOnly","--pretty","false","--project"]')
+if (JSON.stringify(args.slice(0, -1)) !== '["--listFilesOnly","--generateTrace","null","--pretty","false","--project"]')
   throw new Error("unexpected compiler arguments");
 appendFileSync(${JSON.stringify(compilerCalls)}, "list\\n");
 console.log(${JSON.stringify(source)});
@@ -1694,7 +1707,272 @@ console.log(${JSON.stringify(source)});
   assert.equal(fs.readFileSync(compilerCalls, "utf8"), "list\n");
 });
 
-test("tspc uses SDK incremental output by default without collecting ZIP cache inputs", async (t) => {
+test("direct SDK builds isolate tsc and tspc state even when ZIP reuse is unavailable", async (t) => {
+  const { folder } = fixture(t).app("catalog", 4501);
+  const fromApp = createRequire(path.join(folder, "package.json"));
+  const modules = path.join(folder, "node_modules");
+  installGeneratorFixture(folder, "");
+  fs.writeFileSync(
+    path.join(modules, "@module-federation/dts-plugin/package.json"),
+    '{"version":"2.9.0"}',
+  );
+  const tspc = { compilerInstance: "tspc" };
+  for (const [version, remote, expected] of [
+    ["5.9.2", tspc, true],
+    ["5.9.3", { compilerInstance: "tspc --skipLibCheck true" }, true],
+    ["5.9.3", { ...tspc, afterGenerate: () => {} }, true],
+    ["5.9.3", { ...tspc, implementation: "./custom.js" }, false],
+    ["5.9.3", {}, true],
+    ["5.9.3", { compilerInstance: "tsc" }, true],
+    ["5.9.3", { compilerInstance: "tsc --skipLibCheck true" }, true],
+    ["5.9.3", { compilerInstance: "tsc", afterGenerate: () => {} }, true],
+    ["5.9.3", { compilerInstance: "custom-tsc" }, false],
+    ["7.0.0", { compilerInstance: "tsc" }, false],
+    ["7.0.0", tspc, false],
+  ] as const) {
+    fs.writeFileSync(path.join(modules, "typescript/package.json"), JSON.stringify({ version }));
+    assert.equal(await needsPrivateSdkBuildInfo(fromApp, remote, folder, undefined), expected);
+  }
+});
+
+test("SDK build info requires matching normalized and real directories", (t) => {
+  const workspace = fixture(t);
+  const app = workspace.app("catalog", 4501).folder;
+  const peer = workspace.app("peer", 4502).folder;
+  assert.equal(sdkBuildInfoBypass({ context: app + path.sep }, app), undefined);
+  assert.equal(sdkBuildInfoBypass({ context: app }, app + path.sep), undefined);
+  assert.equal(sdkBuildInfoBypass({ context: peer }, app), "sdk-context-unverified");
+  // Windows resolves ".." before following a junction.
+  if (process.platform === "win32") return;
+  const nested = path.join(peer, "nested");
+  fs.mkdirSync(nested);
+  const link = path.join(app, "linked");
+  fs.symlinkSync(nested, link, "junction");
+  const ambiguous = `${link}${path.sep}..`;
+  assert.equal(path.resolve(ambiguous), app);
+  assert.equal(sdkBuildInfoBypass({ context: ambiguous }, app), "sdk-context-unverified");
+  assert.equal(sdkBuildInfoBypass({ context: app }, ambiguous), "sdk-context-unverified");
+});
+
+test("SDK build info detection reads UTF-16 projects and distinguishes unverifiable options", (t) => {
+  const { folder } = fixture(t).app("catalog", 4501);
+  const remote = { context: folder, tsConfigPath: "./types.json" };
+  const config = path.join(folder, remote.tsConfigPath);
+  for (const bigEndian of [false, true]) {
+    for (const custom of [false, true]) {
+      const options = custom ? { tsBuildInfoFile: "custom.tsbuildinfo" } : { incremental: true };
+      const bytes = Buffer.from(
+        `\uFEFF{/* project */"compilerOptions":${JSON.stringify(options)},}`,
+        "utf16le",
+      );
+      fs.writeFileSync(config, bigEndian ? bytes.swap16() : bytes);
+      assert.equal(sdkBuildInfoBypass(remote, folder), custom ? "custom-build-info" : undefined);
+    }
+  }
+  fs.writeFileSync(config, '{"compilerOptions":');
+  assert.equal(sdkBuildInfoBypass(remote, folder), "compiler-config-unverified");
+});
+
+for (const [command, reason] of [
+  ["tsc", "sdk-context-unverified"],
+  ["tspc", "custom-build-info"],
+  ["tsc --tsBuildInfoFile custom.tsbuildinfo", "custom-build-info"],
+  ["tsc @build.args", "compiler-response-file"],
+  ['tspc --pretty false "@build flags.rsp"', "compiler-response-file"],
+] as const) {
+  test(`build info handling keeps the original SDK command and skips ZIP reuse for ${command}`, async (t) => {
+    const workspace = fixture(t);
+    const app = workspace.app("catalog", 4501);
+    const context =
+      reason === "sdk-context-unverified" ? workspace.app("peer", 4502).folder : app.folder;
+    app.configFile = path.join(app.folder, "rsbuild.config.cjs");
+    fs.writeFileSync(
+      app.configFile,
+      `
+const { pluginModuleFederation } = require("@module-federation/rsbuild-plugin");
+module.exports = { plugins: [pluginModuleFederation({
+  name: "catalog", exposes: { ".": "./index.ts" },
+  dts: { generateTypes: { context: ${JSON.stringify(context)}, compilerInstance: ${JSON.stringify(command)}, tsConfigPath: "./types.json" } }
+})] };
+`,
+    );
+    fs.writeFileSync(
+      path.join(app.folder, "types.json"),
+      command === "tspc"
+        ? '\uFEFF{/* SDK project */"compilerOptions":{"tsBuildInfoFile":"custom.tsbuildinfo",},}'
+        : "{}",
+    );
+    installGeneratorFixture(
+      app.folder,
+      `
+if (dtsManagerOptions.remote.compilerInstance !== ${JSON.stringify(command)} ||
+    dtsManagerOptions.remote.context !== ${JSON.stringify(context)} ||
+    dtsManagerOptions.remote.tsConfigPath !== "./types.json") throw new Error("SDK options changed");
+fs.mkdirSync("dist", { recursive: true });
+fs.appendFileSync("calls", "emit\\n");
+fs.writeFileSync("dist/@mf-types.zip", Buffer.from([80, 75, 3, 4, 1]));
+`,
+    );
+    fs.writeFileSync(
+      path.join(app.folder, "node_modules/@module-federation/dts-plugin/package.json"),
+      '{"version":"2.9.0"}',
+    );
+    const states = [...new Set([app.folder, context])].map((dir) =>
+      path.join(dir, "node_modules/.cache/mf-types/.tsbuildinfo"),
+    );
+    const state = JSON.stringify({ fileNames: ["index.ts"], version: "5.9.3" });
+    for (const file of states) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, state);
+    }
+    const calls = path.join(app.folder, "calls");
+    const request = {
+      appDir: app.folder,
+      name: app.name,
+      configFile: app.configFile,
+      envMode: "development",
+      workspaceFingerprint: "same",
+    };
+    await assert.rejects(
+      generateLocalFederatedTypes({ ...request, parallel: true }),
+      (error) =>
+        error instanceof DiagnosticError &&
+        error.details.reason === "parallel-output" &&
+        error.details.parallelCheck === reason,
+    );
+    assert.equal(fs.existsSync(calls), false);
+    for (const [cacheBypass, expected] of [
+      [undefined, reason],
+      ["source-changed", reason],
+      ["cache-disabled", "cache-disabled"],
+      ["forced-rebuild", "forced-rebuild"],
+    ] as const) {
+      const archive = await generateLocalFederatedTypes({ ...request, cacheBypass });
+      assert.equal(archive.cacheReason, expected);
+      assert.equal(archive.current, false);
+      assert.equal(archive.inputsFingerprint, null);
+      for (const file of states) assert.equal(fs.readFileSync(file, "utf8"), state);
+    }
+    assert.equal(fs.readFileSync(calls, "utf8"), "emit\n".repeat(4));
+  });
+}
+
+test("custom build info skips Markdown sources but still requires exposed TypeScript declarations", async (t) => {
+  const { folder } = fixture(t).app("catalog", 4501);
+  const configFile = path.join(folder, "rsbuild.config.cjs");
+  fs.writeFileSync(
+    path.join(folder, "tsconfig.json"),
+    JSON.stringify({ compilerOptions: { tsBuildInfoFile: "custom.tsbuildinfo" } }),
+  );
+  installGeneratorFixture(
+    folder,
+    `
+fs.mkdirSync("dist", { recursive: true });
+fs.writeFileSync("dist/@mf-types.zip", Buffer.concat([Buffer.from([80, 75, 3, 4]), Buffer.from("export {};")]));
+`,
+  );
+  const run = (exposes: unknown) => {
+    fs.writeFileSync(
+      configFile,
+      `
+const { pluginModuleFederation } = require("@module-federation/rsbuild-plugin");
+module.exports = { plugins: [pluginModuleFederation({
+  name: "catalog", exposes: ${JSON.stringify(exposes)}
+})] };
+`,
+    );
+    return generateLocalFederatedTypes({
+      appDir: folder,
+      name: "catalog",
+      configFile,
+      envMode: "development",
+      workspaceFingerprint: "same",
+      cacheBypass: "forced-rebuild",
+    });
+  };
+  const mixed = { ".": "./index.ts", "./docs": "./hello.mdx", "./guide": "./guide.md" };
+  assert.equal((await run(mixed)).cacheReason, "forced-rebuild");
+  await run(["./hello.mdx", { ".": "./index.ts", "./guide": { import: ["./guide.md"] } }]);
+  await assert.rejects(
+    run({ ...mixed, "./more.md": { import: ["./more.ts"] } }),
+    /missing declaration more\.md\.d\.ts/,
+  );
+  // The SDK resolves an exposed module before applying its Markdown exclusion.
+  fs.writeFileSync(path.join(folder, "hello.mdx.ts"), "export {};");
+  await assert.rejects(run(mixed), /missing declaration docs\.d\.ts/);
+});
+
+test("custom build info cannot confirm an SDK re-export missing from the ZIP", async (t) => {
+  const { folder } = fixture(t).app("catalog", 4501);
+  const configFile = path.join(folder, "rsbuild.config.cjs");
+  fs.writeFileSync(
+    configFile,
+    `
+const { pluginModuleFederation } = require("@module-federation/rsbuild-plugin");
+module.exports = { plugins: [pluginModuleFederation({
+  name: "catalog", exposes: { ".": "./src/index.ts" },
+  dts: { generateTypes: {
+    compilerInstance: "tsc",
+    moduleFederationConfig: { name: "catalog", exposes: [{ "./ui/card": "./src/card.ts" }] }
+  } }
+})] };
+`,
+  );
+  fs.writeFileSync(
+    path.join(folder, "tsconfig.json"),
+    JSON.stringify({ compilerOptions: { tsBuildInfoFile: "custom.tsbuildinfo" } }),
+  );
+  const state = path.join(folder, "custom.tsbuildinfo");
+  fs.writeFileSync(state, "owned by the project");
+  installGeneratorFixture(
+    folder,
+    `
+if (dtsManagerOptions.remote.compilerInstance !== "tsc") throw new Error("SDK command changed");
+fs.mkdirSync("dist/@mf-types/out", { recursive: true });
+fs.writeFileSync("dist/@mf-types/out/card.d.ts", "export {};");
+fs.writeFileSync("dist/@mf-types.zip", Buffer.from([80, 75, 3, 4, fs.existsSync("complete") ? 1 : 0]));
+`,
+  );
+  fs.appendFileSync(
+    path.join(path.dirname(folder), "node_modules/adm-zip/index.js"),
+    `
+module.exports.prototype.extractAllTo = function (dir) {
+  fs.mkdirSync(path.join(dir, "ui"));
+  fs.writeFileSync(path.join(dir, "ui/card.d.ts"),
+    "export * from './../out/card';\\nexport { default } from './../out/card';");
+  if (this.content[0]) {
+    fs.mkdirSync(path.join(dir, "out"));
+    fs.writeFileSync(path.join(dir, "out/card.d.ts"), "export {};");
+  }
+};
+`,
+  );
+  const input = {
+    appDir: folder,
+    name: "catalog",
+    configFile,
+    envMode: "development",
+    workspaceFingerprint: "same",
+    cacheBypass: "forced-rebuild" as const,
+  };
+  for (const buildArchiveIndex of [undefined, true] as const) {
+    await assert.rejects(
+      generateLocalFederatedTypes({ ...input, buildArchiveIndex }),
+      (error) =>
+        error instanceof DiagnosticError &&
+        error.details.reason === "archive-invalid" &&
+        error.message.includes("missing declaration out/card.d.ts"),
+    );
+  }
+  fs.writeFileSync(path.join(folder, "complete"), "");
+  const result = await generateLocalFederatedTypes(input);
+  assert.equal(result.current, false);
+  assert.equal(result.cacheReason, "forced-rebuild");
+  assert.equal(result.inputsFingerprint, null);
+  assert.equal(fs.readFileSync(state, "utf8"), "owned by the project");
+});
+
+test("tspc keeps the original command for an unknown SDK without collecting ZIP cache inputs", async (t) => {
   const f = fixture(t);
   const app = f.app("catalog", 4501);
   app.configFile = path.join(app.folder, "rsbuild.config.cjs");
@@ -1725,12 +2003,14 @@ fs.writeFileSync("dist/@mf-types.zip", Buffer.from([80, 75, 3, 4, 1]));
   );
   const messages: string[] = [];
   const log = createLogger({ enabled: () => true, write: (_level, line) => messages.push(line) });
-  const context = f.context([app], { log });
+  const statuses: RebuildAppStatus[] = [];
+  const context = f.context([app], { log, status: (updates) => statuses.push(...updates) });
   for (const useBuildCache of [true, false]) {
     const report = await rebuildAllTypes({ ...context, useBuildCache });
     assert.deepEqual(report.failed, []);
     assert.deepEqual(report.rebuilt, [app.name]);
     assert.deepEqual(report.current, []);
+    assert.equal(statuses.at(-1)?.cacheDetail, useBuildCache ? "unsupported-compiler" : undefined);
   }
   assert.equal(fs.existsSync(marker), false);
   assert.equal(context.confirmations.generation(app.name)?.local, undefined);
@@ -1935,6 +2215,1050 @@ exports.retrieveTypesAssetsInfo = options => {
   },
 );
 
+test("compiler input batches preserve the serial SHA-256 framing and reject unreadable files", async (t) => {
+  const { folder } = fixture(t).app("catalog", 4501);
+  const files = ["z", "a", "m", "b", "q"].map((name) => path.join(folder, name));
+  const expected = createHash("sha256").update(JSON.stringify(["workspace", "config"]));
+  for (const file of files) {
+    const bytes = Buffer.from(path.basename(file).repeat(256));
+    fs.writeFileSync(file, bytes);
+    expected.update(JSON.stringify(file)).update(createHash("sha256").update(bytes).digest());
+  }
+  const fingerprint = () => compilerInputsFingerprint("workspace", { config: "config", files });
+  assert.equal(await fingerprint(), expected.digest("hex"));
+  fs.unlinkSync(files[1]);
+  await assert.rejects(fingerprint(), { code: "ENOENT" });
+});
+
+test("tspc subprocess diagnostics distinguish timeout, output limits and exit code", async () => {
+  const run = promisify(childProcess.execFile);
+  const cases = [
+    ["setInterval(() => {}, 1_000)", { timeout: 100 }, { kind: "timeout" }],
+    [
+      "process.stdout.write('private-stdout'.repeat(256))",
+      { maxBuffer: 1024 },
+      { kind: "output-limit" },
+    ],
+    [
+      "process.stderr.write('private-stderr'.repeat(256))",
+      { maxBuffer: 1024 },
+      { kind: "output-limit" },
+    ],
+    ["process.exit(23)", {}, { kind: "exit-code", exitCode: 23 }],
+  ] as const;
+  await Promise.all(
+    cases.map(([script, options, expected]) =>
+      assert.rejects(
+        run(process.execPath, ["-e", script, "--", "private-argument"], options),
+        (error: unknown) => {
+          assert.deepEqual(tspcApiProcessFailure(error), expected);
+          return true;
+        },
+      ),
+    ),
+  );
+});
+
+test(
+  "parallel tspc builds isolate writes and retry unverifiable configurations exclusively",
+  {
+    skip: process.platform === "win32",
+  },
+  async (t) => {
+    const f = fixture(t);
+    const first = f.app("first", 4501);
+    const second = f.app("second", 4502);
+    const root = path.dirname(first.folder);
+    const modules = path.join(root, "node_modules");
+    const patch = path.join(modules, "ts-patch");
+    const transformer = path.join(modules, "typescript-transform-paths");
+    const typeScript = path.join(modules, "typescript");
+    const compiler = path.join(patch, "tspc.cjs");
+    fs.writeFileSync(
+      path.join(root, "package.json"),
+      JSON.stringify({ name: "types-fixture", private: true, workspaces: ["first", "second"] }),
+    );
+    for (const dir of [
+      patch,
+      path.join(typeScript, "lib"),
+      path.join(modules, ".bin"),
+      path.join(transformer, "dist"),
+    ])
+      fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(patch, "package.json"),
+      '{"name":"ts-patch","version":"3.3.0","bin":{"tspc":"./tspc.cjs"}}',
+    );
+    fs.writeFileSync(
+      path.join(transformer, "package.json"),
+      '{"name":"typescript-transform-paths","version":"3.5.6","main":"dist/index.js"}',
+    );
+    fs.writeFileSync(path.join(transformer, "dist/index.js"), "");
+    fs.writeFileSync(
+      path.join(typeScript, "package.json"),
+      '{"main":"lib/typescript.js","version":"5.9.3"}',
+    );
+    const readPlugins = path.join(patch, "read-plugins.cjs");
+    fs.writeFileSync(
+      readPlugins,
+      `const fs = require('node:fs');
+module.exports = function plugins(config) {
+  if (config.compilerOptions?.plugins !== undefined) return config.compilerOptions.plugins;
+  if (config.extends) return plugins(JSON.parse(fs.readFileSync(config.extends)));
+  if (process.env.FIXTURE_PLUGIN_BASE) return JSON.parse(fs.readFileSync(process.env.FIXTURE_PLUGIN_BASE));
+};`,
+    );
+    fs.writeFileSync(
+      path.join(typeScript, "lib/typescript.js"),
+      `const fs = require('node:fs');
+exports.version = '5.9.3';
+exports.sys = { getCurrentDirectory: process.cwd };
+exports.getParsedCommandLineOfConfigFile = (file) => {
+  fs.writeFileSync('config-api-ran', '');
+  const config = JSON.parse(fs.readFileSync(file));
+  const options = { ...config.compilerOptions, plugins: require(${JSON.stringify(readPlugins)})(config) };
+  if (process.env.FIXTURE_API_OUTPUT === 'config-change' && process.argv[1] === __filename) options.strict = true;
+  return { options, errors: fs.existsSync('fail-config-api') ? [{}] : [] };
+};
+if (process.env.FIXTURE_API_OUTPUT) {
+  exports.JSDocParsingMode = { ParseForTypeErrors: 0 };
+  exports.createIncrementalCompilerHost = () => ({});
+  exports.createProgram = () => {
+    if (process.env.FIXTURE_API_OUTPUT === 'process-exit') {
+      fs.writeSync(1, 'private-api-stdout');
+      fs.writeSync(2, 'private-api-stderr');
+      process.exit(23);
+    }
+    fs.writeSync(1, process.env.FIXTURE_API_OUTPUT);
+    process.exit(0);
+  };
+}`,
+    );
+    fs.writeFileSync(path.join(typeScript, "lib/_tsc.js"), "/* fixture compiler */");
+    fs.writeFileSync(
+      compiler,
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  if (process.env.FIXTURE_TSPC_VERSION === 'exit') {
+    fs.writeSync(1, 'private-warm-up-stdout');
+    fs.writeSync(2, 'private-warm-up-stderr');
+    process.exit(17);
+  }
+  if (process.env.FIXTURE_TSPC_VERSION === 'output-limit') {
+    fs.writeSync(2, 'private-warm-up-overflow'.repeat(1024));
+    process.exit(0);
+  }
+  console.log(process.env.FIXTURE_TSPC_VERSION ?? 'Version 5.9.3');
+  process.exit(0);
+}
+const config = JSON.parse(fs.readFileSync(args[args.indexOf('--project') + 1]));
+if (args.includes('--listFilesOnly')) {
+  if (process.env.FIXTURE_PLUGIN_BASE) {
+    const base = process.env.FIXTURE_PLUGIN_BASE;
+    fs.writeFileSync(base, JSON.stringify([{ transform: './changed.cjs', transformProgram: true }]));
+    const plugins = config.compilerOptions.plugins ?? JSON.parse(fs.readFileSync(base));
+    fs.writeFileSync('plugins-seen-by-list', JSON.stringify(plugins));
+  }
+  if (process.env.TSP_CACHE_DIR) {
+    const path = require('node:path');
+    const original = fs.readFileSync(require.resolve('typescript/lib/_tsc.js'));
+    const originalHash = require('node:crypto').createHash('md5').update(original).digest('hex');
+    const dir = path.join(process.env.TSP_CACHE_DIR, originalHash);
+    const cached = path.join(dir, 'patched.tsc.js');
+    if (!fs.existsSync(cached)) {
+      const header = { tsVersion: '5.9.3', tspVersion: '3.3.0', moduleName: 'tsc.js', originalHash };
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(cached, '/// tsp-module:\\n/// ' + JSON.stringify(header) + '\\n/// :tsp-module\\n');
+    }
+  }
+  fs.appendFileSync('compiler-list-ran', 'x');
+  if (config.compilerOptions.generateTrace) fs.writeFileSync('trace-probed', '');
+  console.log(config.files.join('\\n'));
+  if (fs.existsSync('extra-ts-input')) console.log(fs.readFileSync('extra-ts-input', 'utf8'));
+} else {
+  fs.writeFileSync('config-cli-ran', '');
+  config.compilerOptions.plugins = require(${JSON.stringify(readPlugins)})(config);
+  console.log(JSON.stringify(config));
+}
+`,
+      { mode: 0o755 },
+    );
+    fs.symlinkSync(compiler, path.join(modules, ".bin/tspc"));
+    fs.writeFileSync(
+      path.join(modules, ".bin/sh"),
+      `#!/bin/sh\ntouch ${JSON.stringify(path.join(root, "shadow-shell-ran"))}\nexec /bin/sh "$@"\n`,
+      { mode: 0o755 },
+    );
+    for (const [app, peer] of [
+      [first, second],
+      [second, first],
+    ]) {
+      fs.writeFileSync(path.join(app.folder, "package.json"), JSON.stringify({ name: app.name }));
+      app.configFile = path.join(app.folder, "rsbuild.config.cjs");
+      fs.writeFileSync(
+        app.configFile,
+        `const { pluginModuleFederation } = require('@module-federation/rsbuild-plugin');
+module.exports = { plugins: [pluginModuleFederation({ name: '${app.name}', exposes: { '.': './index.ts' },
+  dts: { cwd: process.env.FIXTURE_DTS_CWD, generateTypes: { compilerInstance: process.env.FIXTURE_COMPILER ?? 'tspc', outputDir: 'dist', typesFolder: '@mf-types', generateAPITypes: !process.env.FIXTURE_STAGED,
+    ...(process.env.FIXTURE_STAGED ? { deleteTypesFolder: true, abortOnError: true } : {}),
+    ...(process.env.FIXTURE_SDK_CONTEXT ? { context: process.env.FIXTURE_SDK_CONTEXT } : {}),
+    ...(process.env.FIXTURE_SDK_CWD ? { moduleFederationConfig: { exposes: { '.': './index.ts' }, dts: { cwd: process.env.FIXTURE_SDK_CWD } } } : {}) } } })] };`,
+      );
+      const config = path.join(app.folder, "tsconfig.json");
+      fs.writeFileSync(
+        config,
+        JSON.stringify({
+          compilerOptions: {
+            types: ["node", "@repo/config/rstest/types"],
+            plugins: [{ transform: "typescript-transform-paths", afterDeclarations: true }],
+          },
+        }),
+      );
+      installGeneratorFixture(
+        app.folder,
+        `
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const dir = process.env.MF_DASHBOARD_GENERATION_REGISTRY;
+const tmp = require('node:os').tmpdir();
+const parallel = dir === tmp;
+fs.writeFileSync('generation-mode', parallel ? 'parallel' : 'exclusive');
+if (parallel) {
+  const cache = process.env.TSP_CACHE_DIR;
+  if (process.env.FIXTURE_TSPC_VERSION) {
+    assert.equal(path.dirname(cache), tmp);
+    assert.match(path.basename(cache), /^ts-patch-cold-/);
+  } else {
+    assert.equal(cache, path.join(tmp, 'ts-patch'));
+  }
+  assert.equal(process.env.npm_config_script_shell, '/bin/sh');
+  const command = dtsManagerOptions.remote.compilerInstance;
+  if (process.env.FIXTURE_STAGED) {
+    assert.equal(command, 'tspc');
+  } else {
+    const prefix = 'tspc --tsBuildInfoFile ';
+    assert.ok(command.startsWith(prefix));
+    const info = JSON.parse(command.slice(prefix.length));
+    assert.equal(path.dirname(path.dirname(info)), tmp);
+    assert.equal(fs.existsSync(info), false);
+    fs.writeFileSync(info, 'private compiler state');
+  }
+  const projectTypes = JSON.parse(fs.readFileSync('tsconfig.json')).compilerOptions?.types;
+  if (projectTypes) assert.deepEqual(JSON.parse(fs.readFileSync(dtsManagerOptions.remote.tsConfigPath)).compilerOptions.types, projectTypes);
+  if (process.env.FIXTURE_PLUGIN_BASE) {
+    const project = require('./core').retrieveRemoteConfig(dtsManagerOptions.remote).tsConfig;
+    const file = path.resolve('node_modules/.federation/tsconfig.0123456789abcdef0123456789abcdef.json');
+    fs.writeFileSync(file, JSON.stringify(project));
+    fs.writeFileSync('plugins-seen-by-emit', JSON.stringify(require(${JSON.stringify(readPlugins)})(JSON.parse(fs.readFileSync(file)))));
+    throw new Error('fixture stopped after SDK emit #TYPE-001\\nargs: ' + JSON.stringify({ cmd: 'tspc --project ' + JSON.stringify(file) }));
+  }
+  fs.writeFileSync(path.join(tmp, 'tstp~0.tmp'), '${app.name}', { flag: 'wx' });
+  if (!fs.existsSync('generation-temp')) {
+    fs.writeFileSync('generation-temp', tmp);
+    const deadline = Date.now() + 5000;
+    const peer = ${JSON.stringify(path.join(peer.folder, "generation-temp"))};
+    while (!fs.existsSync(peer) && Date.now() < deadline)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    assert.notEqual(fs.readFileSync(peer, 'utf8'), tmp);
+  }
+}
+fs.mkdirSync('dist', { recursive: true });
+fs.writeFileSync('dist/@mf-types.zip', Buffer.from([80,75,3,4,65]));`,
+      );
+      fs.rmSync(path.join(app.folder, "node_modules/typescript"), { recursive: true });
+      fs.writeFileSync(
+        path.join(app.folder, "node_modules/@module-federation/dts-plugin/package.json"),
+        '{"version":"2.9.0"}',
+      );
+      fs.appendFileSync(
+        path.join(app.folder, "node_modules/@module-federation/dts-plugin/core.js"),
+        `
+const fs = require('node:fs');
+const readConfig = exports.retrieveRemoteConfig;
+exports.retrieveRemoteConfig = options => {
+  fs.appendFileSync(path.join(options.context, 'sdk-config-reads'), 'read\\n');
+  const config = readConfig(options);
+  config.tsConfig.extends = options.tsConfigPath ?? config.tsConfig.extends;
+  config.tsConfig.compilerOptions = {
+    incremental: true,
+    tsBuildInfoFile: path.join(options.context, 'node_modules/.cache/mf-types/.tsbuildinfo'),
+    ...JSON.parse(fs.readFileSync(config.tsConfig.extends)).compilerOptions,
+    rootDir: options.context,
+    outDir: path.join(options.context, 'dist/@mf-types/compiled-types'),
+  };
+  return { ...config, remoteOptions: { ...options, deleteTypesFolder: options.deleteTypesFolder === true } };
+};
+exports.retrieveMfTypesPath = (_config, options) => path.join(options.context, 'dist/@mf-types');
+exports.retrieveTypesZipPath = typesPath => typesPath + '.zip';
+exports.retrieveOriginalOutDir = (_config, options) => path.join(options.context, 'dist');
+exports.retrieveTypesAssetsInfo = options => {
+  fs.writeFileSync('sdk-assets-ran', '');
+  if (options.typesFolder.startsWith('.mf-stage-')) fs.writeFileSync('staged-assets-ran', '');
+  const base = path.join(options.context, 'dist', options.typesFolder);
+  return { zipTypesPath: base + '.zip', apiTypesPath: base + '.d.ts' };
+};`,
+      );
+    }
+    const result = await rebuildAllTypes(f.context([first, second], { buildConcurrency: 2 }));
+    assert.deepEqual(result.failed, []);
+    assert.deepEqual(result.rebuilt.sort(), [first.name, second.name]);
+    assert.equal(fs.existsSync(path.join(root, "shadow-shell-ran")), false);
+    for (const app of [first, second]) {
+      assert.equal(fs.readFileSync(path.join(app.folder, "generation-mode"), "utf8"), "parallel");
+      assert.equal(fs.existsSync(path.join(app.folder, "config-api-ran")), true);
+      assert.equal(fs.existsSync(path.join(app.folder, "config-cli-ran")), false);
+      assert.equal(fs.existsSync(path.join(app.folder, "sdk-assets-ran")), false);
+      assert.equal(
+        fs.readFileSync(path.join(app.folder, "sdk-config-reads"), "utf8"),
+        "read\nread\n",
+      );
+      assert.equal(
+        fs.existsSync(fs.readFileSync(path.join(app.folder, "generation-temp"), "utf8")),
+        false,
+      );
+    }
+
+    const serialApps = [first, second].map((app) => ({ ...app, compilerInstance: "tspc" }));
+    const serialMessages: string[] = [];
+    const serialLog = createLogger({
+      enabled: () => true,
+      write: (_level, line) => serialMessages.push(line),
+    });
+    const serial = f.context(serialApps, { buildConcurrency: 1, log: serialLog });
+    assert.deepEqual((await rebuildAllTypes(serial)).failed, []);
+    assert.ok(!serialMessages.some((line) => line.startsWith("types.rebuild.tspc-cache.batch ")));
+    serialMessages.length = 0;
+    const seeded = await rebuildAllTypes({ ...serial, experimentalTsPatchCache: true });
+    assert.deepEqual(seeded.failed, []);
+    const spans = serialMessages.flatMap((line) => {
+      const match = line.match(
+        /^types\.rebuild\.input-timing app=second phase=(\w+) step=([\w-]+) startMs=(\d+) endMs=(\d+) durationMs=(\d+)/,
+      );
+      if (!match) return [];
+      const [, phase, operation, start, end, duration] = match;
+      assert.equal(Number(end) - Number(start), Number(duration));
+      return [
+        { phase, operation, start: Number(start), end: Number(end), duration: Number(duration) },
+      ];
+    });
+    const writeCheck = spans.find((span) => span.operation === "verify-write-paths");
+    const list = spans.find((span) => span.operation === "--listFilesOnly");
+    assert.ok(writeCheck && list && writeCheck.start <= list.start && list.end <= writeCheck.end);
+    const runtime = spans.find((span) => span.operation === "resolve-ts-patch");
+    const npx = spans.find((span) => span.operation === "npx-path");
+    assert.ok(runtime && npx && runtime.start <= npx.start && npx.end <= runtime.end);
+    const sdkConfig = spans.find((span) => span.operation === "sdk-config");
+    assert.ok(sdkConfig && runtime.end <= sdkConfig.start);
+    const appTiming = serialMessages.find((line) =>
+      line.startsWith("types.rebuild.all.app app=second "),
+    );
+    assert.equal(
+      Number(appTiming?.match(/\binputsMs=(\d+)/)?.[1]),
+      spans.filter((span) => span.phase === "inputsMs").reduce((ms, span) => ms + span.duration, 0),
+    );
+    assert.equal(Number(appTiming?.match(/\binputRuntimeMs=(\d+)/)?.[1]), runtime.duration);
+    const stored = serialMessages.find((line) => line.includes("app=first action=stored "));
+    const key = stored?.match(/cacheKey=([a-f0-9]+)/)?.[1];
+    assert.ok(key);
+    assert.ok(
+      serialMessages.some((line) => line.includes(`app=second action=hit cacheKey=${key}`)),
+    );
+    serialMessages.length = 0;
+    const firstConfig = path.join(first.folder, "tsconfig.json");
+    const supportedConfig = fs.readFileSync(firstConfig, "utf8");
+    const fromApp = createRequire(first.configFile);
+    const remoteOptions = {
+      context: first.folder,
+      moduleFederationConfig: { exposes: { ".": "./index.ts" } },
+      tsConfigPath: firstConfig,
+      compilerInstance: "tspc",
+    };
+    const compilerContext = await parallelCompilerContext(
+      fromApp,
+      remoteOptions,
+      first.folder,
+      undefined,
+    );
+    for (const [source, expected] of [
+      [supportedConfig, ["retained-types-config"]],
+      [
+        '{"compilerOptions":{"incremental":false}}',
+        ["retained-types-config", "retained-types-sdk"],
+      ],
+      [
+        '{"compilerOptions":{"tsBuildInfoFile":"custom.tsbuildinfo"}}',
+        ["retained-types-config", "retained-types-sdk"],
+      ],
+      ["{/* JSONC */}", ["retained-types-config", "retained-types-sdk"]],
+    ] as const) {
+      fs.writeFileSync(firstConfig, source);
+      const operations: string[] = [];
+      const retained = await sdkRetainsTypes(
+        fromApp,
+        remoteOptions,
+        compilerContext,
+        async (phase, work, operation) => {
+          operations.push(operation ?? phase);
+          return work();
+        },
+      );
+      assert.deepEqual(operations, expected);
+      if (source === supportedConfig) assert.equal(retained, true);
+    }
+    fs.writeFileSync(firstConfig, supportedConfig);
+    fs.writeFileSync(
+      firstConfig,
+      '{"compilerOptions":{"plugins":[{"transform":"./unknown.cjs"}]}}',
+    );
+    let serialCached;
+    try {
+      serialCached = await rebuildAllTypes({ ...serial, experimentalTsPatchCache: true });
+    } finally {
+      fs.writeFileSync(firstConfig, supportedConfig);
+    }
+    assert.deepEqual(serialCached.failed, []);
+    assert.deepEqual(serialCached.rebuilt, [first.name, second.name]);
+    assert.ok(serialMessages.some((line) => line.includes("app=first mode=exclusive-retry")));
+    assert.ok(serialMessages.some((line) => line.includes("app=second mode=isolated-serial")));
+    assert.equal(fs.readFileSync(path.join(first.folder, "generation-mode"), "utf8"), "exclusive");
+    assert.equal(fs.readFileSync(path.join(second.folder, "generation-mode"), "utf8"), "parallel");
+
+    const exclusiveInput = {
+      appDir: first.folder,
+      name: first.name,
+      configFile: first.configFile,
+      envMode: "development",
+      workspaceFingerprint: "exclusive-slot",
+      parallel: true,
+      exclusiveSlot: true as const,
+    };
+    await generateLocalFederatedTypes({ ...exclusiveInput, cacheBypass: "cache-disabled" });
+    assert.equal(fs.readFileSync(path.join(first.folder, "generation-mode"), "utf8"), "exclusive");
+    // The slot is still exclusive, but the SDK must see private compiler state
+    // when the worker checks whether a ZIP can be reused.
+    await generateLocalFederatedTypes(exclusiveInput);
+    assert.equal(fs.readFileSync(path.join(first.folder, "generation-mode"), "utf8"), "parallel");
+    const listMarker = path.join(first.folder, "compiler-list-ran");
+    const beforeRejectedProbe = fs.readFileSync(listMarker, "utf8");
+    fs.writeFileSync(
+      firstConfig,
+      '{"compilerOptions":{"plugins":[{"transform":"./unknown.cjs"}]}}',
+    );
+    try {
+      await assert.rejects(
+        generateLocalFederatedTypes(exclusiveInput),
+        (error: unknown) =>
+          error instanceof DiagnosticError &&
+          error.details.reason === "parallel-output" &&
+          error.details.parallelCheck === "compiler-transformers-unverified",
+      );
+      assert.equal(fs.readFileSync(listMarker, "utf8"), beforeRejectedProbe);
+    } finally {
+      fs.writeFileSync(firstConfig, supportedConfig);
+    }
+    const sdkReadsBeforeContextOverride = fs.readFileSync(
+      path.join(first.folder, "sdk-config-reads"),
+      "utf8",
+    );
+    const linked = path.join(first.folder, "linked");
+    const nested = path.join(second.folder, "nested");
+    fs.mkdirSync(nested);
+    fs.symlinkSync(nested, linked, "dir");
+    const contextOverrides: Record<string, string>[] = [
+      { FIXTURE_SDK_CONTEXT: second.folder },
+      { FIXTURE_SDK_CONTEXT: `${linked}${path.sep}..`, FIXTURE_DTS_CWD: first.folder },
+      { FIXTURE_SDK_CWD: second.folder },
+      { FIXTURE_SDK_CWD: `${linked}${path.sep}..` },
+      { FIXTURE_SDK_CWD: second.folder, FIXTURE_COMPILER: "tsc" },
+    ];
+    for (const env of contextOverrides) {
+      await assert.rejects(
+        generateLocalFederatedTypes({ ...exclusiveInput, env }),
+        (error: unknown) =>
+          error instanceof DiagnosticError && error.details.reason === "parallel-output",
+      );
+    }
+    assert.equal(
+      fs.readFileSync(path.join(first.folder, "sdk-config-reads"), "utf8"),
+      sdkReadsBeforeContextOverride,
+    );
+
+    const localTs = path.join(first.folder, "node_modules/typescript");
+    fs.cpSync(typeScript, localTs, { recursive: true });
+    const cliCalls = fs.readFileSync(path.join(first.folder, "compiler-list-ran"), "utf8");
+    try {
+      for (const exclusiveSlot of [true, undefined] as const) {
+        await assert.rejects(
+          generateLocalFederatedTypes({ ...exclusiveInput, exclusiveSlot }),
+          (error: unknown) =>
+            error instanceof DiagnosticError && error.details.reason === "parallel-output",
+        );
+      }
+      assert.equal(fs.readFileSync(path.join(first.folder, "compiler-list-ran"), "utf8"), cliCalls);
+      assert.equal(
+        fs.readFileSync(path.join(first.folder, "sdk-config-reads"), "utf8"),
+        sdkReadsBeforeContextOverride,
+      );
+    } finally {
+      fs.rmSync(localTs, { recursive: true });
+    }
+
+    const ts7Context = path.join(first.folder, "ts7");
+    const ts7Package = createRequire(import.meta.url).resolve("typescript/package.json");
+    assert.match(JSON.parse(fs.readFileSync(ts7Package, "utf8")).version, /^7\./);
+    fs.mkdirSync(path.join(ts7Context, "node_modules"), { recursive: true });
+    fs.symlinkSync(
+      path.dirname(ts7Package),
+      path.join(ts7Context, "node_modules/typescript"),
+      "dir",
+    );
+    const ts7Input = {
+      ...exclusiveInput,
+      exclusiveSlot: undefined,
+      cacheBypass: "cache-disabled" as const,
+    };
+    for (const compiler of ["tspc", "tsc", "tsc --pretty false"]) {
+      await assert.rejects(
+        generateLocalFederatedTypes({
+          ...ts7Input,
+          env: { FIXTURE_DTS_CWD: ts7Context, FIXTURE_COMPILER: compiler },
+        }),
+        (error: unknown) =>
+          error instanceof DiagnosticError && error.details.reason === "parallel-output",
+      );
+    }
+    assert.equal(
+      fs.readFileSync(path.join(first.folder, "sdk-config-reads"), "utf8"),
+      sdkReadsBeforeContextOverride,
+    );
+    await generateLocalFederatedTypes({
+      ...ts7Input,
+      parallel: false,
+      env: { FIXTURE_DTS_CWD: ts7Context, FIXTURE_COMPILER: "tsc" },
+    });
+    assert.equal(fs.readFileSync(path.join(first.folder, "generation-mode"), "utf8"), "exclusive");
+
+    const sdkReadsFile = path.join(first.folder, "sdk-config-reads");
+    const readsBeforePatch = fs.readFileSync(sdkReadsFile, "utf8");
+    for (const entry of ["lib/typescript.js", "lib/_tsc.js"]) {
+      const file = path.join(typeScript, entry);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const original = fs.readFileSync(file, { encoding: "utf8", flag: "a+" });
+      fs.writeFileSync(file, `/// tsp-module:\n${original}`);
+      try {
+        for (const compiler of ["tspc", "tsc"]) {
+          await assert.rejects(
+            generateLocalFederatedTypes({
+              ...exclusiveInput,
+              env: { FIXTURE_COMPILER: compiler },
+            }),
+            (error: unknown) =>
+              error instanceof DiagnosticError && error.details.reason === "parallel-output",
+          );
+        }
+        assert.equal(fs.readFileSync(sdkReadsFile, "utf8"), readsBeforePatch);
+      } finally {
+        fs.writeFileSync(file, original);
+      }
+    }
+
+    const stagedConfig = path.join(first.folder, "tsconfig.json");
+    const originalConfig = fs.readFileSync(stagedConfig, "utf8");
+    const compilerCalls = path.join(first.folder, "compiler-list-ran");
+    const listsBeforeStage = fs.readFileSync(compilerCalls, "utf8");
+    fs.writeFileSync(
+      stagedConfig,
+      '{"compilerOptions":{"plugins":[{"transform":"./program.cjs","transformProgram":true}]}}',
+    );
+    try {
+      await assert.rejects(
+        generateLocalFederatedTypes({
+          ...exclusiveInput,
+          exclusiveSlot: undefined,
+          env: { FIXTURE_STAGED: "1" },
+        }),
+        (error: unknown) =>
+          error instanceof DiagnosticError && error.details.reason === "parallel-output",
+      );
+      assert.equal(fs.existsSync(path.join(first.folder, "staged-assets-ran")), true);
+      assert.equal(fs.readFileSync(compilerCalls, "utf8"), listsBeforeStage);
+    } finally {
+      fs.writeFileSync(stagedConfig, originalConfig);
+    }
+
+    const base = path.join(first.folder, "plugin-base.json");
+    const observed = path.join(first.folder, "plugins-seen-by-list");
+    const emitted = path.join(first.folder, "plugins-seen-by-emit");
+    fs.writeFileSync(stagedConfig, "{}");
+    try {
+      for (const [mode, plugins] of [
+        ["retained", []],
+        ["staged", [{ transform: "typescript-transform-paths", afterDeclarations: true }]],
+      ] as const) {
+        fs.writeFileSync(base, JSON.stringify(plugins));
+        fs.rmSync(observed, { force: true });
+        fs.rmSync(emitted, { force: true });
+        await assert.rejects(
+          generateLocalFederatedTypes({
+            ...exclusiveInput,
+            exclusiveSlot: undefined,
+            env: { FIXTURE_PLUGIN_BASE: base, ...(mode === "staged" && { FIXTURE_STAGED: "1" }) },
+          }),
+          /fixture stopped after SDK emit/,
+        );
+        assert.deepEqual(JSON.parse(fs.readFileSync(observed, "utf8")), plugins);
+        assert.deepEqual(JSON.parse(fs.readFileSync(emitted, "utf8")), plugins);
+        const replay = JSON.parse(
+          fs.readFileSync(
+            path.join(
+              first.folder,
+              "node_modules/.federation/tsconfig.0123456789abcdef0123456789abcdef.json",
+            ),
+            "utf8",
+          ),
+        );
+        assert.equal(replay.extends, stagedConfig);
+        assert.deepEqual(replay.compilerOptions.plugins, plugins);
+        assert.equal(JSON.parse(fs.readFileSync(base, "utf8"))[0].transform, "./changed.cjs");
+      }
+    } finally {
+      fs.writeFileSync(stagedConfig, originalConfig);
+    }
+
+    const sharedApi = path.join(root, "shared.d.ts");
+    const linkedApi = path.join(first.folder, "dist/@mf-types.d.ts");
+    fs.writeFileSync(sharedApi, "export {};");
+    fs.linkSync(sharedApi, linkedApi);
+    await assert.rejects(
+      generateLocalFederatedTypes({
+        appDir: first.folder,
+        name: first.name,
+        configFile: first.configFile,
+        envMode: "development",
+        workspaceFingerprint: "linked-api",
+        parallel: true,
+      }),
+      (error: unknown) =>
+        error instanceof DiagnosticError && error.details.reason === "parallel-output",
+    );
+    fs.unlinkSync(linkedApi);
+
+    const shared = path.join(root, "external.D.ts");
+    fs.writeFileSync(shared, "export type Shared = string;");
+    fs.writeFileSync(path.join(second.folder, "extra-ts-input"), shared);
+    const generationMode = path.join(second.folder, "generation-mode");
+    fs.unlinkSync(generationMode);
+    await assert.rejects(
+      generateLocalFederatedTypes({
+        appDir: second.folder,
+        name: second.name,
+        configFile: second.configFile,
+        envMode: "development",
+        workspaceFingerprint: "outside-root",
+        parallel: true,
+        cacheBypass: "cache-disabled",
+      }),
+      (error: unknown) =>
+        error instanceof DiagnosticError &&
+        error.details.reason === "parallel-output" &&
+        error.details.parallelCheck === "compiler-graph-outside-root-dir",
+    );
+    assert.equal(fs.existsSync(generationMode), false);
+    fs.writeFileSync(
+      path.join(first.folder, "tsconfig.json"),
+      JSON.stringify({ compilerOptions: { generateTrace: path.join(root, "trace") } }),
+    );
+    const unsafePaths = await rebuildAllTypes(f.context([first, second], { buildConcurrency: 2 }));
+    assert.deepEqual(unsafePaths.failed, []);
+    assert.deepEqual(unsafePaths.rebuilt.sort(), [first.name, second.name]);
+    for (const app of [first, second])
+      assert.equal(fs.readFileSync(path.join(app.folder, "generation-mode"), "utf8"), "exclusive");
+    assert.equal(fs.existsSync(path.join(first.folder, "trace-probed")), false);
+    fs.unlinkSync(path.join(second.folder, "extra-ts-input"));
+
+    fs.writeFileSync(
+      path.join(first.folder, "tsconfig.json"),
+      '{"compilerOptions":{"plugins":[{"transform":"./unknown-transform.cjs"}]}}',
+    );
+    fs.writeFileSync(path.join(second.folder, "fail-config-api"), "");
+    fs.writeFileSync(
+      path.join(second.folder, "node_modules/@module-federation/dts-plugin/package.json"),
+      '{"version":"2.10.0"}',
+    );
+    const messages: string[] = [];
+    const log = createLogger({ enabled: () => true, write: (_level, line) => messages.push(line) });
+    const fallback = await rebuildAllTypes(
+      f.context([first, second], { buildConcurrency: 2, experimentalTspcApi: true, log }),
+    );
+    assert.deepEqual(fallback.failed, []);
+    assert.deepEqual(fallback.rebuilt.sort(), [first.name, second.name]);
+    assert.ok(
+      messages.some((line) =>
+        line.includes(
+          "types.rebuild.all.exclusive app=first reason=parallel-output check=compiler-transformers-unverified",
+        ),
+      ),
+    );
+    assert.ok(
+      messages.some((line) =>
+        line.includes(
+          "types.rebuild.all.exclusive app=second reason=parallel-output check=sdk-emit-config-unsupported",
+        ),
+      ),
+    );
+    assert.ok(
+      messages.some((line) =>
+        line.includes("types.rebuild.all.generation.started app=first mode=exclusive-retry"),
+      ),
+    );
+    assert.ok(
+      messages.some((line) =>
+        /types\.rebuild\.all\.generation\.finished app=second mode=exclusive-retry .*succeeded=true/.test(
+          line,
+        ),
+      ),
+    );
+    assert.ok(
+      messages.some((line) => /app=second status=rebuilt .*inputSdkConfigMs=\d+/.test(line)),
+    );
+    assert.equal(fs.readFileSync(path.join(first.folder, "generation-mode"), "utf8"), "exclusive");
+    assert.equal(fs.readFileSync(path.join(second.folder, "generation-mode"), "utf8"), "exclusive");
+    assert.equal(fs.existsSync(path.join(second.folder, "config-cli-ran")), true);
+    fs.writeFileSync(
+      path.join(second.folder, "node_modules/@module-federation/dts-plugin/package.json"),
+      '{"version":"2.9.0"}',
+    );
+    fs.appendFileSync(
+      path.join(second.folder, "node_modules/@module-federation/dts-plugin/core.js"),
+      "\ndelete exports.retrieveOriginalOutDir;",
+    );
+    await generateLocalFederatedTypes({
+      ...exclusiveInput,
+      exclusiveSlot: undefined,
+      appDir: second.folder,
+      name: second.name,
+      configFile: second.configFile,
+    });
+    assert.equal(fs.readFileSync(path.join(second.folder, "generation-mode"), "utf8"), "parallel");
+    assert.equal(fs.existsSync(path.join(second.folder, "sdk-assets-ran")), true);
+
+    const workspaceInput = {
+      ...exclusiveInput,
+      exclusiveSlot: undefined,
+      env: { npm_config_loglevel: "silent", NPM_CONFIG_WORKSPACE: first.name },
+    };
+    fs.writeFileSync(
+      path.join(first.folder, "tsconfig.json"),
+      '{"compilerOptions":{"plugins":[{"transform":"typescript-transform-paths","afterDeclarations":true}]}}',
+    );
+    await generateLocalFederatedTypes(workspaceInput);
+    assert.equal(fs.readFileSync(path.join(first.folder, "generation-mode"), "utf8"), "parallel");
+    const hostApiFlag = process.env[TSPC_API_ENV];
+    const runWithApiFlag = async (value?: string, probeOutput?: string) => {
+      messages.length = 0;
+      await generateLocalFederatedTypes(
+        {
+          ...workspaceInput,
+          experimentalTspcApi: false,
+          env: {
+            ...workspaceInput.env,
+            ...(value === undefined ? {} : { [TSPC_API_ENV]: value }),
+            ...(probeOutput === undefined ? {} : { FIXTURE_API_OUTPUT: probeOutput }),
+          },
+        },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        log,
+      );
+    };
+    const apiDecision = () => messages.find((line) => line.startsWith("types.rebuild.tspc-api "));
+    try {
+      delete process.env[TSPC_API_ENV];
+      await runWithApiFlag();
+      assert.match(
+        apiDecision() ?? "",
+        /decision=environment-unset hostEnvPresent=false hostEnabled=false workerEnvPresent=false workerEnabled=false$/,
+      );
+      await runWithApiFlag("true", "process-exit");
+      assert.match(
+        apiDecision() ?? "",
+        /decision=cli-fallback-probe-failed hostEnvPresent=false hostEnabled=false workerEnvPresent=true workerEnabled=true processFailure=exit-code exitCode=23$/,
+      );
+      assert.ok(messages.some((line) => /step=tspc-files-api .*succeeded=false$/.test(line)));
+      assert.ok(messages.some((line) => /step=--listFilesOnly .*succeeded=true$/.test(line)));
+      assert.ok(messages.every((line) => !/private-api-(stdout|stderr)/.test(line)));
+
+      await runWithApiFlag("true", "config-change");
+      assert.match(apiDecision() ?? "", /decision=cli-fallback-probe-config-changed\b/);
+      assert.ok(messages.some((line) => /step=--listFilesOnly .*succeeded=true$/.test(line)));
+
+      await runWithApiFlag("true", "private-probe-output");
+      assert.match(apiDecision() ?? "", /decision=cli-fallback-unverified-file-list\b/);
+      assert.ok(messages.some((line) => /step=--listFilesOnly .*succeeded=true$/.test(line)));
+      assert.ok(messages.every((line) => !line.includes("private-probe-output")));
+
+      await runWithApiFlag("true", `${path.join(first.folder, "index.ts")}\n`);
+      assert.match(apiDecision() ?? "", /settingEnabled=false decision=selected\b/);
+      assert.ok(messages.some((line) => /step=tspc-files-api .*succeeded=true$/.test(line)));
+      assert.ok(messages.every((line) => !line.includes("step=--listFilesOnly")));
+
+      messages.length = 0;
+      const settingsBuild = await rebuildAllTypes(
+        f.context(
+          [first, second].map((app): LocalApp => ({
+            ...app,
+            compilerInstance: "tspc",
+            launchEnvironment: {
+              envMode: "development",
+              env:
+                app === first
+                  ? { FIXTURE_API_OUTPUT: `${path.join(first.folder, "index.ts")}\n` }
+                  : { [TSPC_API_ENV]: "false" },
+            },
+          })),
+          { buildConcurrency: 2, experimentalTspcApi: true, useBuildCache: false, log },
+        ),
+      );
+      assert.deepEqual(settingsBuild.failed, []);
+      assert.deepEqual(settingsBuild.rebuilt.sort(), [first.name, second.name]);
+      assert.ok(
+        messages.some(
+          (line) =>
+            line.includes("types.rebuild.all.plan ") && line.includes("experimentalTspcApi=true"),
+        ),
+      );
+      assert.ok(
+        messages.some((line) =>
+          line.includes(
+            "app=first settingEnabled=true decision=selected hostEnvPresent=false hostEnabled=false workerEnvPresent=false workerEnabled=false",
+          ),
+        ),
+      );
+      assert.ok(
+        messages.some((line) =>
+          line.includes(
+            "app=second settingEnabled=true decision=cli-fallback-probe-config-invalid hostEnvPresent=false hostEnabled=false workerEnvPresent=true workerEnabled=false processFailure=exit-code exitCode=41",
+          ),
+        ),
+        messages.filter((line) => line.startsWith("types.rebuild.tspc-api ")).join("\n"),
+      );
+      assert.ok(
+        messages.some((line) => /app=second .*step=--listFilesOnly .*succeeded=true$/.test(line)),
+      );
+      assert.ok(messages.every((line) => !line.includes("mode=exclusive-retry")));
+      for (const app of [first, second]) {
+        assert.equal(fs.readFileSync(path.join(app.folder, "generation-mode"), "utf8"), "parallel");
+      }
+
+      process.env[TSPC_API_ENV] = "true";
+      await runWithApiFlag("private-test-value");
+      assert.match(
+        apiDecision() ?? "",
+        /decision=environment-disabled hostEnvPresent=true hostEnabled=true workerEnvPresent=true workerEnabled=false$/,
+      );
+      assert.ok(messages.every((line) => !line.includes("private-test-value")));
+
+      const transformerManifest = path.join(transformer, "package.json");
+      const originalManifest = fs.readFileSync(transformerManifest, "utf8");
+      fs.writeFileSync(
+        transformerManifest,
+        JSON.stringify({
+          ...JSON.parse(originalManifest),
+          version: "3.5.5",
+        }),
+      );
+      try {
+        await runWithApiFlag();
+        assert.match(
+          apiDecision() ?? "",
+          /decision=unsupported-transformer-version hostEnvPresent=true hostEnabled=true workerEnvPresent=true workerEnabled=true$/,
+        );
+        assert.ok(messages.some((line) => /step=--listFilesOnly .*succeeded=true$/.test(line)));
+        assert.equal(
+          fs.readFileSync(path.join(first.folder, "generation-mode"), "utf8"),
+          "parallel",
+        );
+      } finally {
+        fs.writeFileSync(transformerManifest, originalManifest);
+      }
+
+      messages.length = 0;
+      const isolatedModeRequired = await rebuildAllTypes(
+        f.context([first], { target: first.name, buildConcurrency: 2, log }),
+      );
+      assert.deepEqual(isolatedModeRequired.rebuilt, [first.name]);
+      assert.match(
+        apiDecision() ?? "",
+        /decision=isolated-mode-required hostEnvPresent=true hostEnabled=true workerEnvPresent=true workerEnabled=true$/,
+      );
+
+      for (const failure of [
+        { version: "private-version-output", reason: "unexpected-version", processFields: "" },
+        {
+          version: "output-limit",
+          reason: "warm-up-failed",
+          processFields: " processFailure=output-limit",
+        },
+      ]) {
+        messages.length = 0;
+        const warmUpFailures = [
+          { app: first, ...failure },
+          {
+            app: second,
+            version: "exit",
+            reason: "warm-up-failed",
+            processFields: " processFailure=exit-code exitCode=17",
+          },
+        ];
+        const workspace = await rebuildAllTypes(
+          f.context(
+            warmUpFailures.map(({ app, version }) => ({
+              ...app,
+              compilerInstance: "tspc",
+              launchEnvironment: { envMode: "development", env: { FIXTURE_TSPC_VERSION: version } },
+            })),
+            { buildConcurrency: 2, experimentalTsPatchCache: true, useBuildCache: false, log },
+          ),
+        );
+        assert.deepEqual(workspace.failed, []);
+        assert.deepEqual(workspace.rebuilt.sort(), [first.name, second.name]);
+        for (const { app, reason, processFields } of warmUpFailures) {
+          const appLog = messages.filter((line) => line.includes(` app=${app.name} `));
+          assert.ok(
+            appLog.some((line) =>
+              line.endsWith(
+                `decision=cli-fallback-${reason} hostEnvPresent=true hostEnabled=true workerEnvPresent=true workerEnabled=true${processFields}`,
+              ),
+            ),
+          );
+          assert.ok(appLog.some((line) => /step=tspc-cache-warm-up .*succeeded=false$/.test(line)));
+          assert.ok(appLog.some((line) => /step=--listFilesOnly .*succeeded=true$/.test(line)));
+          assert.ok(appLog.every((line) => !line.includes("mode=exclusive-retry")));
+          assert.equal(
+            fs.readFileSync(path.join(app.folder, "generation-mode"), "utf8"),
+            "parallel",
+          );
+        }
+        assert.ok(messages.every((line) => !/private-(version-output|warm-up-)/.test(line)));
+      }
+    } finally {
+      if (hostApiFlag === undefined) delete process.env[TSPC_API_ENV];
+      else process.env[TSPC_API_ENV] = hostApiFlag;
+    }
+    const callsBeforeNpxRejection = fs.readFileSync(compilerCalls, "utf8");
+    await assert.rejects(
+      generateLocalFederatedTypes({
+        ...workspaceInput,
+        env: { ...workspaceInput.env, npm_config_node_options: "--no-warnings" },
+      }),
+      (error: unknown) =>
+        error instanceof DiagnosticError && error.details.parallelCheck === "npx-node-options",
+    );
+    assert.equal(fs.readFileSync(compilerCalls, "utf8"), callsBeforeNpxRejection);
+
+    const npxFixture = path.join(root, "npx-fixture");
+    fs.mkdirSync(npxFixture);
+    fs.writeFileSync(
+      path.join(npxFixture, "npx"),
+      "#!/bin/sh\nprintf '%s\\n' \"$FIXTURE_NPX_REPLY\"\n",
+      { mode: 0o755 },
+    );
+    const replyFields = Array<string>(8).fill("private-npx-output");
+    const malformedApps = [
+      { app: first, reply: [...replyFields, "end", "extra-output"] },
+      { app: second, reply: [...replyFields, "missing-marker"] },
+    ].map(({ app, reply }) => ({
+      ...app,
+      launchEnvironment: {
+        envMode: "development",
+        env: {
+          PATH: [npxFixture, process.env.PATH ?? ""].join(path.delimiter),
+          FIXTURE_NPX_REPLY: reply.join("\n"),
+        },
+      },
+    }));
+    messages.length = 0;
+    const malformedNpx = await rebuildAllTypes(
+      f.context(malformedApps, { buildConcurrency: 2, log }),
+    );
+    assert.deepEqual(malformedNpx.failed, []);
+    assert.deepEqual(malformedNpx.rebuilt.sort(), [first.name, second.name]);
+    for (const [app, lines, endLine] of [
+      [first, 10, 9],
+      [second, 9, 0],
+    ] as const) {
+      assert.ok(
+        messages.some((line) =>
+          line.includes(
+            `types.rebuild.all.exclusive app=${app.name} reason=parallel-output check=npx-path-reply npxReplyLines=${lines} npxEndLine=${endLine}`,
+          ),
+        ),
+      );
+      assert.equal(fs.readFileSync(path.join(app.folder, "generation-mode"), "utf8"), "exclusive");
+    }
+    assert.ok(messages.every((line) => !line.includes("private-npx-output")));
+    assert.equal(fs.readFileSync(compilerCalls, "utf8"), callsBeforeNpxRejection);
+
+    const disabledTransformer = `${transformer}.disabled`;
+    fs.renameSync(transformer, disabledTransformer);
+    try {
+      await assert.rejects(
+        generateLocalFederatedTypes({
+          ...workspaceInput,
+          env: { ...workspaceInput.env, FIXTURE_STAGED: "1" },
+        }),
+        (error: unknown) =>
+          error instanceof DiagnosticError &&
+          error.details.parallelCheck === "compiler-transformers-unverified" &&
+          error.details.errorCode === "MODULE_NOT_FOUND",
+      );
+      messages.length = 0;
+      const missingTransformer = await rebuildAllTypes(
+        f.context([first, second], { buildConcurrency: 2, log }),
+      );
+      assert.deepEqual(missingTransformer.failed, []);
+      assert.ok(
+        messages.some((line) =>
+          line.includes(
+            "types.rebuild.all.exclusive app=first reason=parallel-output check=compiler-transformers-unverified errorCode=MODULE_NOT_FOUND",
+          ),
+        ),
+      );
+      assert.equal(
+        fs.readFileSync(path.join(first.folder, "generation-mode"), "utf8"),
+        "exclusive",
+      );
+    } finally {
+      fs.renameSync(disabledTransformer, transformer);
+    }
+
+    const shell = path.join(root, "shell.sh");
+    const shellRan = path.join(root, "shell-ran");
+    fs.writeFileSync(shell, `#!/bin/sh\ntouch "${shellRan}"\nexec /bin/sh "$@"\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(root, ".npmrc"), `script-shell=${shell}\n`);
+    fs.writeFileSync(path.join(second.folder, ".npmrc"), "script-shell=/bin/sh\n");
+    fs.writeFileSync(
+      path.join(second.folder, "node_modules/@module-federation/dts-plugin/package.json"),
+      '{"version":"2.9.0"}',
+    );
+    const sdkReads = fs.readFileSync(path.join(second.folder, "sdk-config-reads"), "utf8");
+    const customShell = await rebuildAllTypes(f.context([first, second], { buildConcurrency: 2 }));
+    assert.deepEqual(customShell.failed, []);
+    assert.equal(fs.readFileSync(path.join(second.folder, "generation-mode"), "utf8"), "exclusive");
+    assert.equal(fs.readFileSync(path.join(second.folder, "sdk-config-reads"), "utf8"), sdkReads);
+    await assert.rejects(
+      generateLocalFederatedTypes(workspaceInput),
+      (error: unknown) =>
+        error instanceof DiagnosticError && error.details.reason === "parallel-output",
+    );
+    assert.equal(fs.existsSync(shellRan), false);
+  },
+);
+
 test("parallel generation checks SDK output paths and requires exclusive access for hooks", async (t) => {
   const f = fixture(t);
   const { name, folder } = f.app("fixture-app", 4501);
@@ -1949,7 +3273,8 @@ test("parallel generation checks SDK output paths and requires exclusive access 
 module.exports = { plugins: [pluginModuleFederation({
   name: ${JSON.stringify(name)}, exposes: { "./index": "./index.ts" },
   dts: { generateTypes: {
-    compilerInstance: process.env.FIXTURE_BUILD_HOOK ? "tsc" : "tsc --pretty false",
+    compilerInstance: process.env.FIXTURE_BUILD_HOOK || process.env.FIXTURE_PLAIN_TSC ? "tsc" : "tsc --pretty false",
+    deleteTypesFolder: false,
     generateAPITypes: !process.env.FIXTURE_BUILD_HOOK,
     afterGenerate: process.env.FIXTURE_BUILD_HOOK ? () => require("node:fs").appendFileSync("hook-runs", "run\\n") : undefined
   } }
@@ -1957,7 +3282,8 @@ module.exports = { plugins: [pluginModuleFederation({
   );
   installGeneratorFixture(
     folder,
-    `fs.mkdirSync("dist", { recursive: true });
+    `fs.appendFileSync("sdk-emits", "x");
+fs.mkdirSync("dist", { recursive: true });
 fs.writeFileSync("dist/@mf-types.zip", Buffer.from([0x50, 0x4b, 3, 4, 0x41]));`,
   );
   fs.appendFileSync(
@@ -1974,7 +3300,10 @@ exports.retrieveRemoteConfig = options => {
   };
   return { ...config, remoteOptions: options };
 };
-exports.retrieveMfTypesPath = (_config, options) => path.join(options.context, "dist/@mf-types");
+exports.retrieveMfTypesPath = (_config, options) => {
+  require("node:fs").appendFileSync(path.join(options.context, "sdk-write-paths"), "x");
+  return path.join(options.context, "dist/@mf-types");
+};
 exports.retrieveTypesAssetsInfo = options => ({
   apiTypesPath: path.join(options.context, "dist/@mf-types.d.ts"),
   zipTypesPath: path.join(options.context, "dist/@mf-types.zip")
@@ -2001,21 +3330,12 @@ exports.retrieveTypesAssetsInfo = options => ({
   const compiler = await inspectOutput();
   const outputs = await compiler?.writePaths?.();
   assert.ok(outputs?.paths.includes(path.join(tempConfigDir, "fixture.tsbuildinfo")));
-  const requireBeforeBuild = t.mock.fn(createRequire(configFile));
-  assert.equal(
-    await prepareCompilerOutput(
-      requireBeforeBuild,
-      { ...remote, compilerInstance: "tspc", deleteTypesFolder: true },
-      folder,
-      undefined,
-      true,
-      () => undefined,
-      (_phase, work) => work(),
-      true,
-    ),
-    undefined,
+  const tspc = { ...remote, compilerInstance: "tspc", deleteTypesFolder: true };
+  await assert.rejects(
+    parallelCompilerContext(createRequire(configFile), tspc, folder, undefined),
+    (error: unknown) =>
+      error instanceof DiagnosticError && error.details.parallelCheck === "ts-patch-launcher",
   );
-  assert.equal(requireBeforeBuild.mock.callCount(), 0);
 
   const input = {
     appDir: folder,
@@ -2054,6 +3374,111 @@ exports.retrieveTypesAssetsInfo = options => ({
   assert.equal(repeated.current, false);
   assert.equal(fs.readFileSync(path.join(folder, "hook-runs"), "utf8"), "run\nrun\n");
 
+  const manifest = path.join(folder, "node_modules/typescript/package.json");
+  const originalManifest = fs.readFileSync(manifest);
+  const probe = path.join(folder, "node_modules/typescript/count-tsc.cjs");
+  const realTsc = path.join(
+    path.dirname(createRequire(import.meta.url).resolve("typescript/package.json")),
+    "bin/tsc",
+  );
+  const count = (name: string) => fs.readFileSync(path.join(folder, name), "utf8").length;
+  fs.writeFileSync(manifest, JSON.stringify({ version: "5.9.3", bin: { tsc: "./count-tsc.cjs" } }));
+  fs.writeFileSync(
+    probe,
+    `
+const fs = require("node:fs");
+const project = JSON.parse(fs.readFileSync(process.argv[process.argv.indexOf("--project") + 1]));
+if (process.argv.includes("--showConfig")) {
+  fs.appendFileSync("tsc-shows", "x");
+  if (fs.existsSync("changed-output")) project.compilerOptions.outDir = fs.readFileSync("changed-output", "utf8");
+  console.log(JSON.stringify(project));
+}
+else {
+  fs.appendFileSync("tsc-lists", "x");
+  if (process.env.CHANGE_OUTPUT) fs.writeFileSync("changed-output", process.env.CHANGE_OUTPUT);
+  if (process.env.CHANGE_IMPORT) {
+    const listing = require("node:child_process").execFileSync(process.execPath,
+      [${JSON.stringify(realTsc)}, ...process.argv.slice(2)], { encoding: "utf8" });
+    process.stdout.write(listing);
+    if (listing.split(/\\r?\\n/).includes(process.env.CHANGE_IMPORT))
+      fs.writeFileSync("found-import", "x");
+    else fs.writeFileSync(project.files[0], 'export * from "../shared-output/outside";');
+  } else {
+    for (const file of project.files) console.log(file);
+    if (process.env.EXTRA_INPUT) console.log(process.env.EXTRA_INPUT);
+  }
+}`,
+  );
+  const plain = { ...input, env: { FIXTURE_PLAIN_TSC: "1" } };
+  try {
+    const cold = await generateLocalFederatedTypes({ ...plain, cacheBypass: "cache-disabled" });
+    assert.ok(cold.inputsFingerprint);
+    assert.equal(count("tsc-lists"), 2);
+    const shows = count("tsc-shows");
+    const writePaths = count("sdk-write-paths");
+    const emits = count("sdk-emits");
+    const confirmed = {
+      zipPath: cold.zipPath,
+      zipHash: cold.zipHash,
+      inputsFingerprint: cold.inputsFingerprint,
+    };
+    assert.equal((await generateLocalFederatedTypes({ ...plain, confirmed })).current, true);
+    assert.equal(count("tsc-lists"), 3);
+    assert.equal(count("tsc-shows"), shows);
+    assert.equal(count("sdk-write-paths"), writePaths);
+    assert.equal(count("sdk-emits"), emits);
+    const outside = path.join(shared, "outside.ts");
+    fs.writeFileSync(outside, "export {};");
+    await assert.rejects(
+      generateLocalFederatedTypes({ ...plain, env: { ...plain.env, EXTRA_INPUT: outside } }),
+      needsExclusive,
+    );
+    assert.equal(count("tsc-lists"), 5);
+    // Keep the SDK project and effective options fixed while an import becomes reachable
+    // between ZIP discovery and emit. The second probe must see the external source.
+    const source = path.join(folder, "index.ts");
+    const before = fs.readFileSync(source);
+    await assert.rejects(
+      generateLocalFederatedTypes({ ...plain, env: { ...plain.env, CHANGE_IMPORT: outside } }),
+      needsExclusive,
+    );
+    assert.match(fs.readFileSync(source, "utf8"), /shared-output/);
+    assert.equal(count("found-import"), 1);
+    assert.equal(count("tsc-lists"), 7);
+    assert.equal(count("sdk-emits"), emits);
+    fs.writeFileSync(source, before);
+    await assert.rejects(
+      generateLocalFederatedTypes({ ...plain, env: { ...plain.env, CHANGE_OUTPUT: shared } }),
+      needsExclusive,
+    );
+    assert.equal(count("sdk-emits"), emits);
+    fs.unlinkSync(path.join(folder, "changed-output"));
+    for (const extension of ["ts", "mts", "cts"]) {
+      const external = path.join(shared, `external.D.${extension}`);
+      fs.writeFileSync(external, "export const value = 1;");
+      await assert.rejects(
+        generateLocalFederatedTypes({ ...plain, env: { ...plain.env, EXTRA_INPUT: external } }),
+        (error: unknown) =>
+          error instanceof DiagnosticError &&
+          error.details.reason === "parallel-output" &&
+          error.details.parallelCheck === "compiler-graph-outside-root-dir",
+      );
+      assert.equal(count("sdk-emits"), emits);
+    }
+    const declarations = ["ts", "mts", "cts"].map((extension) => {
+      const file = path.join(shared, `shared.d.${extension}`);
+      fs.writeFileSync(file, "export declare const value: number;");
+      return file;
+    });
+    await generateLocalFederatedTypes({
+      ...plain,
+      env: { ...plain.env, EXTRA_INPUT: declarations.join("\n") },
+    });
+    assert.equal(count("sdk-emits"), emits + 1);
+  } finally {
+    fs.writeFileSync(manifest, originalManifest);
+  }
+
   const api = path.join(folder, "dist/@mf-types.d.ts");
   const sharedApi = path.join(shared, "api.d.ts");
   fs.writeFileSync(sharedApi, "export {};\n");
@@ -2089,7 +3514,11 @@ exports.retrieveTypesAssetsInfo = options => ({
   fs.writeFileSync(compilerPackage, JSON.stringify({ bin: { tsc: fakeTsc } }));
   const inherited = await inspectOutput();
   assert.ok(inherited?.writePaths);
-  await assert.rejects(inherited.writePaths(), /Compiler write paths unavailable/);
+  await assert.rejects(
+    inherited.writePaths(),
+    (error: unknown) =>
+      error instanceof DiagnosticError && error.details.parallelCheck === "compiler-out-file",
+  );
   await assert.rejects(generateLocalFederatedTypes(input), needsExclusive);
   const implicitConfig = JSON.stringify({
     compilerOptions: { outDir: nested, incremental: true, tsBuildInfoFile: "./" },
@@ -2104,7 +3533,12 @@ exports.retrieveTypesAssetsInfo = options => ({
   };
   const implicit = await inspectOutput(implicitRemote);
   assert.ok(implicit?.writePaths);
-  await assert.rejects(implicit.writePaths(), /Compiler build-info path unavailable/);
+  await assert.rejects(
+    implicit.writePaths(),
+    (error: unknown) =>
+      error instanceof DiagnosticError &&
+      error.details.parallelCheck === "compiler-build-info-path-unavailable",
+  );
   const pluginConfig = path.join(shared, "with-plugin.json");
   fs.writeFileSync(
     pluginConfig,
@@ -2123,11 +3557,14 @@ if (process.argv.includes("--showConfig")) {
   );
   const transformed = await inspectOutput();
   assert.ok(transformed?.writePaths);
-  await assert.rejects(transformed.writePaths(), /unavailable with transformers/);
+  const rejectsTransformers = (error: unknown) =>
+    error instanceof DiagnosticError &&
+    error.details.parallelCheck === "compiler-transformers-unverified";
+  await assert.rejects(transformed.writePaths(), rejectsTransformers);
   const remoteWithArguments = { ...remote, compilerInstance: "tsc --pretty false" };
   const withArguments = await inspectOutput(remoteWithArguments);
   assert.ok(withArguments?.writePaths);
-  await assert.rejects(withArguments.writePaths(), /unavailable with transformers/);
+  await assert.rejects(withArguments.writePaths(), rejectsTransformers);
   assert.deepEqual(
     await listCacheInputs(
       createRequire(configFile),
@@ -2199,6 +3636,127 @@ test("ZIP verification reads extracted file contents only when requested", async
   assert.deepEqual(contents, [["index.d.ts", text]]);
   assert.equal(extractedReads.length, 1);
   assert.equal(fs.existsSync(path.dirname(extractedReads[0])), false);
+
+  const profiles: string[] = [];
+  const log = createLogger({ enabled: () => true, write: (_level, line) => profiles.push(line) });
+  const noIndex = async () => {
+    throw new Error("fixture index unavailable");
+  };
+  assert.equal(await verifyArchiveBytes(bytes, folder, noIndex, log, true), undefined);
+  assert.match(profiles[0] ?? "", /\bindexBuilt=false indexBuildMs=\d+$/);
+  await assert.rejects(verifyArchiveBytes(bytes, folder, noIndex), /fixture index unavailable/);
+});
+
+for (const reason of ["file-count-limit", "expanded-size-limit"] as const) {
+  test(`ZIP verification skips optional index reads at the ${reason}`, async (t) => {
+    const { folder } = fixture(t).app("producer", 4501);
+    const decoder = path.join(path.dirname(folder), "node_modules/adm-zip/index.js");
+    fs.appendFileSync(
+      decoder,
+      `
+const extract = module.exports.prototype.extractAllTo;
+module.exports.prototype.extractAllTo = function (dir) {
+  extract.call(this, dir);
+  fs.writeFileSync(path.join(dir, "second.d.ts"), this.content);
+};
+`,
+    );
+    const isStaging = (file: unknown): file is string =>
+      typeof file === "string" && path.basename(file).startsWith("mf-install-check-");
+    if (reason === "file-count-limit") {
+      const readDirectory = fs.readdirSync;
+      t.mock.method(fs, "readdirSync", (...args: Parameters<typeof readDirectory>) =>
+        isStaging(args[0])
+          ? Array<string>(MAX_ARCHIVE_INDEX_ENTRIES + 1).fill("index.d.ts")
+          : Reflect.apply(readDirectory, fs, args),
+      );
+    } else {
+      const stat = fs.lstatSync;
+      t.mock.method(fs, "lstatSync", (...args: Parameters<typeof stat>) => {
+        const info = Reflect.apply(stat, fs, args);
+        if (info && typeof args[0] === "string" && isStaging(path.dirname(args[0]))) {
+          info.size = MAX_ARCHIVE_INDEX_EXPANDED_BYTES / 2 + 1;
+        }
+        return info;
+      });
+    }
+    const readFile = fs.readFileSync;
+    const stageReads: string[] = [];
+    t.mock.method(fs, "readFileSync", (...args: Parameters<typeof readFile>) => {
+      if (typeof args[0] === "string" && isStaging(path.dirname(args[0]))) {
+        stageReads.push(args[0]);
+      }
+      return Reflect.apply(readFile, fs, args);
+    });
+    const profiles: string[] = [];
+    const log = createLogger({ enabled: () => true, write: (_level, line) => profiles.push(line) });
+    let inspected = false;
+    const bytes = Buffer.concat([Buffer.from([80, 75, 3, 4]), Buffer.from("export {};")]);
+    const index = await verifyArchiveBytes(
+      bytes,
+      folder,
+      async () => {
+        inspected = true;
+      },
+      log,
+      true,
+    );
+    assert.equal(index, undefined);
+    assert.equal(inspected, false);
+    assert.deepEqual(stageReads, []);
+    assert.match(profiles[0] ?? "", new RegExp(`\\bindexBuilt=false indexSkipReason=${reason}\\b`));
+    assert.doesNotMatch(profiles[0] ?? "", /\breadFilesMs=/);
+  });
+}
+
+test("an on-demand index for a cached producer ZIP logs the skip and falls back to installation", async (t) => {
+  const f = fixture(t);
+  const producer = f.app("producer", 4501);
+  const consumer = f.app("consumer", 4502);
+  const decoder = path.join(path.dirname(producer.folder), "node_modules/adm-zip/index.js");
+  fs.appendFileSync(
+    decoder,
+    `
+const extract = module.exports.prototype.extractAllTo;
+module.exports.prototype.extractAllTo = function (dir) {
+  extract.call(this, dir);
+  if (path.basename(dir).startsWith("mf-install-check-")) {
+    fs.truncateSync(path.join(dir, "index.d.ts"), ${MAX_ARCHIVE_INDEX_EXPANDED_BYTES + 1});
+  }
+};
+`,
+  );
+  const declaration = "export type Value = number;";
+  const { zipPath, zipHash } = writeZip(
+    path.join(producer.folder, "dist/@mf-types.zip"),
+    declaration,
+  );
+  const file = typeFile(consumer, producer.name);
+  const destination = path.dirname(file);
+  fs.mkdirSync(destination, { recursive: true });
+  fs.writeFileSync(file, "previous declaration");
+
+  const messages: string[] = [];
+  const log = createLogger({
+    enabled: (level) => level === "debug",
+    write: (_level, line) => messages.push(line),
+  });
+  const install = createLocalTypesInstallBatch();
+  const input = { zipPath, expectedZipHash: zipHash, appDir: consumer.folder, destination, log };
+  const cached = { appDir: producer.folder, checkOnDemand: true } as const;
+  await assert.rejects(
+    install({ ...input, expectedZipHash: "0".repeat(64) }, true, cached),
+    /ZIP changed/,
+  );
+  assert.equal(fs.readFileSync(file, "utf8"), "previous declaration");
+
+  const result = await install(input, true, cached);
+  assert.equal(result.changed, true);
+  assert.equal(result.zipHash, zipHash);
+  assert.equal(fs.readFileSync(file, "utf8"), declaration);
+  const [profile] = messages.filter((line) => line.startsWith("types.archive.verify.profile "));
+  assert.match(profile ?? "", /\bindexBuilt=false indexSkipReason=expanded-size-limit\b/);
+  assert.doesNotMatch(profile ?? "", /\breadFilesMs=/);
 });
 
 test("a verified producer ZIP is compared without indexing it again for consumers", async (t) => {
@@ -2267,6 +3825,24 @@ fs.copyFileSync(${JSON.stringify(sourceArchive)}, "dist/@mf-types.zip");`,
       return generateLocalFederatedTypes(...args);
     },
   };
+  const singleConsumer = await rebuildAllTypes(
+    f.context([producer, first], { buildConcurrency: 2, useBuildCache: false, log }),
+    io,
+  );
+  assert.deepEqual(singleConsumer.failed, []);
+  assert.deepEqual(singleConsumer.installed, []);
+  assert.deepEqual(singleConsumer.rebuilt, [producer.name, first.name]);
+  assert.ok(producerIndexRequests.length > 0 && producerIndexRequests.every(Boolean));
+  assert.equal(fs.readFileSync(extractions, "utf8"), "p");
+  assert.ok(
+    messages.some((line) =>
+      /app=producer indexRequested=true .*\bindexBuilt=true\b.*\bindexBuildMs=\d+/.test(line),
+    ),
+  );
+  fs.writeFileSync(extractions, "");
+  messages.length = 0;
+  producerIndexRequests.length = 0;
+
   const context = f.context(apps, { buildConcurrency: 2, useBuildCache: false, log });
   context.confirmations.saveInstall(
     remoteLink(first.name, remote(producer)),
@@ -2291,7 +3867,7 @@ fs.copyFileSync(${JSON.stringify(sourceArchive)}, "dist/@mf-types.zip");`,
   assert.match(producerProfile ?? "", /extractMs=\d+ treeCheckMs=\d+/);
   assert.match(producerProfile ?? "", /\bfiles=1\b/);
   assert.match(producerProfile ?? "", /\breadFilesMs=\d+/);
-  assert.match(producerProfile ?? "", /indexMs=\d+ cleanupMs=\d+/);
+  assert.match(producerProfile ?? "", /\bindexMs=\d+\b.*\bcleanupMs=\d+\b/);
   for (const app of consumers) {
     assert.deepEqual(fs.readdirSync(destination(app)), ["index.d.ts"]);
     assert.equal(fs.readFileSync(typeFile(app, producer.name), "utf8"), current);
@@ -2404,8 +3980,8 @@ fs.copyFileSync(${JSON.stringify(sourceArchive)}, "dist/@mf-types.zip");`,
   );
   assert.deepEqual(reachable.failed, []);
   assert.deepEqual(reachable.rebuilt.sort(), [first.name, producer.name].sort());
-  assert.equal(producerIndexRequests.at(-1), undefined);
-  assert.equal(fs.readFileSync(extractions, "utf8"), "pc");
+  assert.equal(producerIndexRequests.at(-1), true);
+  assert.equal(fs.readFileSync(extractions, "utf8"), "p");
 
   fs.writeFileSync(extractions, "");
   const withFallback = await rebuildAllTypes(
@@ -2423,7 +3999,59 @@ fs.copyFileSync(${JSON.stringify(sourceArchive)}, "dist/@mf-types.zip");`,
   );
   assert.deepEqual(withFallback.failed, []);
   assert.deepEqual(withFallback.installed, []);
-  assert.equal(fs.readFileSync(extractions, "utf8"), "pccc");
+  assert.equal(fs.readFileSync(extractions, "utf8"), "pcc");
+});
+
+test("a sole tspc producer and consumer get exclusive slots around parallel siblings", async (t) => {
+  const f = fixture(t);
+  const producer = f.app("producer", 4501, { compilerInstance: "tspc" });
+  const options = { consumeTypes: true, remotes: [remote(producer)], compilerInstance: "tspc" };
+  const first = f.app("first", 4502, options);
+  const second = f.app("second", 4503, options);
+  const consumer = f.app("consumer", 4504, {
+    ...options,
+    remotes: [remote(first), remote(second)],
+  });
+  const attempts = new Map<string, boolean>();
+  const active = new Set<string>();
+  let markBoth!: () => void;
+  const both = new Promise<void>((resolve, reject) => {
+    markBoth = resolve;
+    const timeout = setTimeout(() => reject(new Error("Sibling builds did not overlap")), 5_000);
+    t.after(() => clearTimeout(timeout));
+  });
+  const generate = mockGeneration((folder) =>
+    writeZip(path.join(folder, "dist/@mf-types.zip"), path.basename(folder)),
+  );
+  const report = await rebuildAllTypes(
+    f.context([producer, first, second, consumer], { buildConcurrency: 2 }),
+    {
+      ...unused,
+      async generateLocalFederatedTypes(input) {
+        assert.equal(input.parallel, true);
+        attempts.set(input.name, input.exclusiveSlot === true);
+        if (input.exclusiveSlot) assert.equal(active.size, 0);
+        active.add(input.name);
+        try {
+          if (input.name === first.name || input.name === second.name) {
+            if (active.size === 2) markBoth();
+            await both;
+          }
+          return await generate(input);
+        } finally {
+          active.delete(input.name);
+        }
+      },
+    },
+  );
+  assert.deepEqual(report.failed, []);
+  assert.deepEqual(Object.fromEntries(attempts), {
+    producer: true,
+    first: false,
+    second: false,
+    consumer: true,
+  });
+  assert.equal(report.installed.length, 4);
 });
 
 test("independent apps prepare dependencies in parallel and reuse them on exclusive retries", async (t) => {
@@ -2621,7 +4249,7 @@ test("an exclusive retry restores only the missing dependency types", async (t) 
 });
 
 test("an exclusive retry validates installed types and the producer ZIP", async (t) => {
-  for (const [label, change, error, cancelRead, longWorkerWait = true] of [
+  for (const [label, change, error, cancelRead, longWorkerWait = true, buildConcurrency = 2] of [
     [
       "changed installed types",
       ({ installed }: { installed: string }) =>
@@ -2632,6 +4260,14 @@ test("an exclusive retry validates installed types and the producer ZIP", async 
       "changed producer ZIP",
       ({ zipPath }: { zipPath: string }) => writeZip(zipPath, "changed while waiting"),
       "unzip: local ZIP changed while waiting for exclusive generation",
+    ],
+    [
+      "changed producer ZIP before serial exclusive retry",
+      ({ zipPath }: { zipPath: string }) => writeZip(zipPath, "changed before serial retry"),
+      "unzip: local ZIP changed while waiting for exclusive generation",
+      undefined,
+      false,
+      1,
     ],
     [
       "unchanged ZIP contents with updated metadata",
@@ -2648,8 +4284,12 @@ test("an exclusive retry validates installed types and the producer ZIP", async 
   ] as const) {
     await t.test(label, async (t) => {
       const f = fixture(t);
-      const producer = f.app("producer", 4501);
-      const consumer = f.app("consumer", 4502, { consumeTypes: true, remotes: [remote(producer)] });
+      const producer = f.app("producer", 4501, { compilerInstance: "tspc" });
+      const consumer = f.app("consumer", 4502, {
+        compilerInstance: "tspc",
+        consumeTypes: true,
+        remotes: [remote(producer)],
+      });
       const installed = typeFile(consumer, producer.name);
       const zipPath = path.join(producer.folder, "dist/@mf-types.zip");
       const attempts: boolean[] = [];
@@ -2690,7 +4330,8 @@ test("an exclusive retry validates installed types and the producer ZIP", async 
       );
       const result = await rebuildAllTypes(
         f.context([producer, consumer], {
-          buildConcurrency: 2,
+          buildConcurrency,
+          experimentalTsPatchCache: buildConcurrency === 1,
           signal: controller.signal,
           log,
           status(updates) {
@@ -2826,7 +4467,9 @@ module.exports = class {
     t,
     `
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 let targetReads = 0;
+let asyncReads = 0;
 let elapsed = 0;
 Object.defineProperty(performance, "now", { value: () => elapsed });
 const target = ${JSON.stringify(fs.realpathSync.native(destination) + path.sep)};
@@ -2835,9 +4478,23 @@ fs.readFileSync = (file, ...args) => {
   const bytes = read(file, ...args);
   if (typeof file === "number") elapsed += 40;
   else if (typeof file === "string" && file.startsWith(target))
-    elapsed += ++targetReads <= ${entries.length} ? 40 : 10;
+    elapsed += ++targetReads <= 16 ? 40 : 10;
   return bytes;
 };
+const open = fs.promises.open;
+fs.promises.open = async (file, ...args) => {
+  const handle = await open(file, ...args);
+  if (typeof file === "string" && file.startsWith(target)) {
+    const readFile = handle.readFile.bind(handle);
+    handle.readFile = async (...options) => {
+      const bytes = await readFile(...options);
+      elapsed += ++asyncReads <= ${entries.length} ? 20 : 5;
+      return bytes;
+    };
+  }
+  return handle;
+};
+syncBuiltinESMExports();
 `,
   );
 
@@ -2889,8 +4546,11 @@ fs.readFileSync = (file, ...args) => {
   const preparationReads = messages
     .slice(0, profileIndex)
     .filter(isDestinationEvent)
-    .filter((line) => /fingerprint\.types\.miss .*reads=32/.test(line))
-    .map((line) => Number(/readMs=(\d+)/.exec(line)?.[1]));
+    .filter((line) => /fingerprint\.types\.miss .*reads=32 readConcurrency=4/.test(line))
+    .map(
+      (line) =>
+        Number(/readMs=(\d+)/.exec(line)?.[1]) + Number(/probeReadMs=(\d+)/.exec(line)?.[1]),
+    );
   assert.deepEqual(preparationReads, [1280, 320]);
   assert.match(messages[profileIndex], /installedReadMs=1600(?: |$)/);
   const generation = messages.indexOf("exclusive generation started");
@@ -3158,8 +4818,16 @@ test("resetting or disabling the build cache regenerates archives for subsequent
     remotes: [remote(first)],
   });
   const statuses = new Map<string, RebuildAppStatus>();
+  const archiveEvents: string[] = [];
   const context = f.context([viewer, first, second], {
     buildConcurrency: 2,
+    log: createLogger({
+      enabled: () => true,
+      write(level, line) {
+        if (level === "debug" && line.startsWith("types.rebuild.all.archive app=first "))
+          archiveEvents.push(line);
+      },
+    }),
     status(updates) {
       for (const update of updates) statuses.set(update.app, update);
     },
@@ -3174,6 +4842,7 @@ test("resetting or disabling the build cache regenerates archives for subsequent
   assert.deepEqual((await rebuildAllTypes(context, io)).rebuilt.sort(), generators);
   assert.equal(statuses.get(viewer.name)?.status, "installed");
   assert.equal(statuses.get(first.name)?.builtAt, initialBuild);
+  assert.equal(statuses.get(first.name)?.reusedAt, undefined);
   assert.equal(statuses.get(first.name)?.cacheReason, "no-confirmation");
   const legacy = f.confirmations.snapshot();
   const tsconfigFingerprint = f.confirmations.generation(first.name)?.tsconfigFingerprint;
@@ -3198,6 +4867,14 @@ test("resetting or disabling the build cache regenerates archives for subsequent
     ]),
   );
   assert.equal(statuses.get(first.name)?.builtAt, initialBuild);
+  assert.equal(statuses.get(first.name)?.reusedAt, now);
+  assert.equal(resumed.confirmations.generation(first.name)?.builtAt, initialBuild);
+  const zipId = resumed.confirmations.generation(first.name)?.zipHash.slice(0, 12);
+  assert.ok(zipId);
+  assert.deepEqual(archiveEvents, [
+    `types.rebuild.all.archive app=first status=rebuilt zipId=${zipId} builtAtMs=${initialBuild}`,
+    `types.rebuild.all.archive app=first status=cached zipId=${zipId} builtAtMs=${initialBuild} reusedAtMs=${now}`,
+  ]);
   assert.equal(statuses.get(first.name)?.cacheReason, "cache-hit");
   assert.equal(statuses.get(viewer.name)?.builtAt, undefined);
   assert.equal(statuses.get(viewer.name)?.cacheReason, undefined);
@@ -6370,9 +8047,10 @@ module.exports = { plugins: [pluginModuleFederation({
   }
 });
 
-test("single rebuild generates in a child and checks the published ZIP using the config port", async (t) => {
+test("single rebuild generates in a child, checks the published ZIP and logs the tree rebuild decision", async (t) => {
   const port = 53945;
-  const { name, folder } = fixture(t).app("fixture-published-dts", port);
+  const app = fixture(t).app("fixture-published-dts", port);
+  const { name, folder } = app;
   const configFile = path.join(folder, "rsbuild.config.cjs");
   const zipPath = path.join(folder, "dist", "@mf-types.zip");
   const bytes = [0x50, 0x4b, 3, 4, 1];
@@ -6381,7 +8059,7 @@ test("single rebuild generates in a child and checks the published ZIP using the
     `
 const { pluginModuleFederation } = require("@module-federation/rsbuild-plugin");
 module.exports = { server: { port: ${port} }, plugins: [pluginModuleFederation({
-  name: process.env.MF_DASHBOARD_TEST_PUBLISHED_NAME, exposes: { "./index": "./index.ts" }, dts: { generateTypes: {} }
+  name: process.env.MF_DASHBOARD_TEST_PUBLISHED_NAME, exposes: { "./index": "./index.ts" }, dts: { generateTypes: { compilerInstance: 'tspc' } }
 })] };
 `,
   );
@@ -6420,6 +8098,47 @@ fs.writeFileSync(${JSON.stringify(zipPath)}, Buffer.from(${JSON.stringify(bytes)
     { zipPath, zipHash: createHash("sha256").update(Uint8Array.from(bytes)).digest("hex"), zipUrl },
   );
   assert.equal(fetch.mock.callCount(), 2);
+
+  const hostApiFlag = process.env[TSPC_API_ENV];
+  delete process.env[TSPC_API_ENV];
+  t.after(() => {
+    if (hostApiFlag === undefined) delete process.env[TSPC_API_ENV];
+    else process.env[TSPC_API_ENV] = hostApiFlag;
+  });
+  const messages: string[] = [];
+  const log = createLogger({
+    enabled: (level) => level === "debug",
+    write: (_, line) => messages.push(line),
+  });
+  const published = new Map();
+  await rebuildTypes(name, {
+    apps: [
+      {
+        ...app,
+        configFile,
+        manifestPath,
+        launchEnvironment: {
+          envMode: "development",
+          env: { MF_DASHBOARD_TEST_PUBLISHED_NAME: name, [TSPC_API_ENV]: "true" },
+        },
+      },
+    ],
+    book: createProbeBook(),
+    confirmations: createConfirmationStore(),
+    published,
+    experimentalTspcApi: true,
+    settings: { "mf-dashboard.scripts.start": "dev", rebuildCommand: "", envMode: "development" },
+    refetchCommand: () => "",
+    persist() {},
+    rebuilt() {},
+    log,
+  });
+  assert.ok(published.has(name));
+  assert.ok(
+    messages.includes(
+      `types.rebuild.tspc-api app=${name} settingEnabled=true decision=isolated-mode-required hostEnvPresent=false hostEnabled=false workerEnvPresent=true workerEnabled=true`,
+    ),
+  );
 });
 
 test("the built-in generator installs the archive from the active Rsbuild plugin", async (t) => {

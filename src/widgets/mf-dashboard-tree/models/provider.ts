@@ -783,6 +783,8 @@ export class MfDashboardProvider
             target: target?.app,
             buildConcurrency: settings.buildConcurrency,
             useBuildCache: settings.useBuildCache,
+            experimentalTsPatchCache: settings.experimentalTsPatchCache,
+            experimentalTspcApi: settings.experimentalTspcApi,
             confirmations: this.confirmations,
             envMode: settings.envMode,
             rebuildCommand: settings.rebuildCommand,
@@ -945,6 +947,7 @@ export class MfDashboardProvider
         book: this.session.book,
         confirmations: this.confirmations,
         published: this.publishedZipHashes,
+        experimentalTspcApi: settings.experimentalTspcApi,
         settings: {
           "mf-dashboard.scripts.start": settings.startScript,
           "mf-dashboard.apps": appSettings,

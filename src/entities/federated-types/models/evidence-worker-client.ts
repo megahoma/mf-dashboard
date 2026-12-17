@@ -2,7 +2,7 @@ import type { DiagnosticDetails } from "../../../shared/models/diagnostic-error-
 import type { SourceProblem } from "../../../shared/models/source-problem.ts";
 import type { LogContext, LogFields, LogLevel } from "../../../shared/models/logging.ts";
 import type { OwnedTypesDirectory } from "../lib/destination.ts";
-import type { ComparisonArchive } from "./install.ts";
+import type { ComparisonArchive, SdkDeclarationCheck } from "./install.ts";
 
 export type EvidenceTask =
   | {
@@ -37,6 +37,7 @@ export type EvidenceTask =
       bounded?: true;
       buildIndex?: true;
       profileVerification?: true;
+      sdkCheck?: SdkDeclarationCheck;
     }
   | { kind: "archive-comparison"; bytes: Uint8Array };
 

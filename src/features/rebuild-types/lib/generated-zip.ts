@@ -21,7 +21,10 @@ import {
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { verifyGeneratedArchiveAsync } from "../../../entities/federated-types/lib/evidence-worker-client.mts";
-import { ARCHIVE_VERIFY_PROFILE_EVENT } from "../../../entities/federated-types/models/install.ts";
+import {
+  ARCHIVE_VERIFY_PROFILE_EVENT,
+  type SdkDeclarationCheck,
+} from "../../../entities/federated-types/models/install.ts";
 import { sha256 } from "../../../shared/lib/fingerprint.ts";
 import { errorMessage } from "../../../shared/lib/errors.ts";
 import { resolveLogFields } from "../../../shared/lib/logging.ts";
@@ -210,6 +213,7 @@ export async function readTypesZip(
   verifyIn?: string,
   buildArchiveIndex?: true,
   archiveLog?: LogContext,
+  sdkCheck?: SdkDeclarationCheck,
 ): Promise<LocalGeneratedZip | null> {
   if (zipRevision(zipPath) == null) return null;
   const bytes = await readFile(zipPath);
@@ -222,6 +226,7 @@ export async function readTypesZip(
         archiveLog,
         undefined,
         archiveLog && true,
+        sdkCheck,
       )
     : undefined;
   return { zipPath, zipHash: sha256(bytes), ...(archiveIndex && { archiveIndex }) };
@@ -233,12 +238,62 @@ export async function generatedZip(
   appDir: string,
   buildArchiveIndex?: true,
   archiveLog?: LogContext,
+  sdkCheck?: SdkDeclarationCheck,
 ): Promise<LocalGeneratedZip> {
   if (before !== null && before === zipRevision(zipPath))
     throw new Error(`generation did not write the types ZIP: ${zipPath}`);
-  const zip = await readTypesZip(zipPath, appDir, buildArchiveIndex, archiveLog);
+  const zip = await readTypesZip(zipPath, appDir, buildArchiveIndex, archiveLog, sdkCheck);
   if (!zip) throw new Error(`generated types ZIP is missing or invalid: ${zipPath}`);
   return zip;
+}
+
+export function repairCompilerReplay(
+  error: unknown,
+  configDirectory: string,
+  tsConfigPath: string,
+  originalConfig: string,
+  staged: boolean,
+): unknown {
+  const message = errorMessage(error);
+  const args = /^args: (.+)$/m.exec(message)?.[1];
+  if (!message.includes("#TYPE-001") || !args) return error;
+  try {
+    const command = (JSON.parse(args) as { cmd?: string }).cmd;
+    const argument = command?.match(/ --project (.+)$/)?.[1];
+    if (!argument) throw new Error("Compiler project path unavailable");
+    const file = argument.startsWith('"') ? String(JSON.parse(argument)) : argument;
+    if (
+      !path.isAbsolute(file) ||
+      realpathSync.native(path.dirname(file)) !== realpathSync.native(configDirectory) ||
+      !/^tsconfig\.[a-f\d]{32}\.json$/.test(path.basename(file))
+    )
+      throw new Error("Unexpected compiler project path");
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("Unexpected compiler project file");
+    const config = JSON.parse(readFileSync(file, "utf8"));
+    if (config.extends !== tsConfigPath) throw new Error("Unexpected compiler project base");
+    config.extends = originalConfig;
+    // Replay diagnostics without putting new files in the removed staging tree.
+    if (staged) {
+      const outDir = `${file}.output`;
+      Object.assign(config.compilerOptions, {
+        outDir,
+        declarationDir: outDir,
+        tsBuildInfoFile: `${file}.tsbuildinfo`,
+      });
+    }
+    writeFileSync(file, JSON.stringify(config));
+    return error;
+  } catch {
+    return new Error(
+      message
+        .split(/\r?\n/)
+        .filter((line) => !line.startsWith("args: "))
+        .join("\n")
+        .replace(" Execute the below cmd to reproduce and fix the error.", ""),
+      { cause: error },
+    );
+  }
 }
 
 export function stageTypesOutput(
@@ -344,46 +399,8 @@ export function stageTypesOutput(
       directory,
       options,
       dispose,
-      repairReplay(error: unknown, configDirectory: string): unknown {
-        const message = errorMessage(error);
-        const args = /^args: (.+)$/m.exec(message)?.[1];
-        if (!message.includes("#TYPE-001") || !args) return error;
-        try {
-          const command = (JSON.parse(args) as { cmd?: string }).cmd;
-          const argument = command?.match(/ --project (.+)$/)?.[1];
-          if (!argument) throw new Error("Compiler project path unavailable");
-          const file = argument.startsWith('"') ? String(JSON.parse(argument)) : argument;
-          if (
-            !path.isAbsolute(file) ||
-            realpathSync.native(path.dirname(file)) !== realpathSync.native(configDirectory) ||
-            !/^tsconfig\.[a-f\d]{32}\.json$/.test(path.basename(file))
-          )
-            throw new Error("Unexpected compiler project path");
-          const stat = lstatSync(file);
-          if (!stat.isFile() || stat.nlink !== 1)
-            throw new Error("Unexpected compiler project file");
-          const config = JSON.parse(readFileSync(file, "utf8"));
-          if (config.extends !== tsConfigPath) throw new Error("Unexpected compiler project base");
-          config.extends = originalConfig;
-          // Replay diagnostics without putting new files in the removed staging tree.
-          const outDir = `${file}.output`;
-          Object.assign(config.compilerOptions, {
-            outDir,
-            declarationDir: outDir,
-            tsBuildInfoFile: `${file}.tsbuildinfo`,
-          });
-          writeFileSync(file, JSON.stringify(config));
-          return error;
-        } catch {
-          return new Error(
-            message
-              .split(/\r?\n/)
-              .filter((line) => !line.startsWith("args: "))
-              .join("\n")
-              .replace(" Execute the below cmd to reproduce and fix the error.", ""),
-            { cause: error },
-          );
-        }
+      repairReplay(error: unknown, configDirectory: string, emitPath = tsConfigPath): unknown {
+        return repairCompilerReplay(error, configDirectory, emitPath, originalConfig, true);
       },
       async preparePublication(
         measure: MeasureGenerationPhase,

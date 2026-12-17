@@ -62,6 +62,10 @@ const cacheExplanations = {
   "api-types-missing-or-invalid": "The API declaration is missing or invalid.",
   "retained-types-changed": "Generated types on disk changed or are missing.",
   "compiler-unverified": "Could not verify the compiler inputs.",
+  "custom-build-info": "A custom tsBuildInfoFile disables ZIP caching.",
+  "compiler-response-file": "The compiler uses a response file, so ZIP caching is disabled.",
+  "compiler-config-unverified": "Could not verify the compiler configuration for ZIP caching.",
+  "sdk-context-unverified": "Could not confirm that the SDK context is the application directory.",
   "transformer-unverified": "Could not verify the TypeScript transformer inputs.",
   "extraction-unverified": "Could not verify all inputs for type extraction.",
   "retained-compiler-config": "Keeping the temporary compiler config disables ZIP caching.",
@@ -70,10 +74,26 @@ const cacheExplanations = {
   "inputs-unavailable": "Could not read all build inputs.",
 } satisfies Record<NonNullable<RebuildAppStatus["cacheReason"]>, string>;
 
+function cacheExplanationFor(result: RebuildAppStatus) {
+  if (result.cacheReason === "compiler-unverified") {
+    switch (result.cacheDetail) {
+      case "unsupported-compiler":
+        return "ZIP caching is unavailable for this compiler configuration.";
+      case "tspc-zip-inputs":
+        return "Could not read the compiler inputs to verify the cached ZIP.";
+      case "tspc-zip-check-emit":
+        return "Could not verify the retained declarations against the compiler output.";
+    }
+  }
+  return result.cacheReason && cacheExplanations[result.cacheReason];
+}
+
 function buildDetails(result: RebuildAppStatus, t: Translate): string[] {
   const details = result.reason ? [result.reason] : [];
-  const cacheExplanation = result.cacheReason && cacheExplanations[result.cacheReason];
+  const cacheExplanation = cacheExplanationFor(result);
   if (cacheExplanation) details.push(t(cacheExplanation));
+  if (result.status === "cached" && result.reusedAt !== undefined)
+    details.push(t("ZIP reused from cache at {0}", archiveDateTime.format(result.reusedAt)));
   if (result.builtAt !== undefined)
     details.push(t("Archive built at {0}", archiveDateTime.format(result.builtAt)));
   const { timings } = result;
@@ -387,14 +407,15 @@ export class TypesBuildView implements vscode.TreeDataProvider<Row>, vscode.Disp
       );
       item.id = row.id ?? `types:${row.settingsKey ?? row.app}`;
       const description = result ? statusLabel(result.status, this.t) : this.t("Not built yet");
-      const builtAt = result?.builtAt;
+      // Older snapshots only know when the ZIP was built, not when it was reused.
+      const statusTime = result?.status === "cached" ? result.reusedAt : result?.builtAt;
       item.description = description;
       item.iconPath = new vscode.ThemeIcon(
         result ? icons[result.status] : (planned?.icon ?? icons["not-applicable"]),
       );
-      if (builtAt !== undefined) {
-        const format = Date.now() - builtAt > ONE_DAY_MS ? archiveShortDateTime : archiveTime;
-        item.description = `${description} · ${format.format(builtAt)}`;
+      if (statusTime !== undefined) {
+        const format = Date.now() - statusTime > ONE_DAY_MS ? archiveShortDateTime : archiveTime;
+        item.description = `${description} · ${format.format(statusTime)}`;
       }
       item.tooltip = result
         ? buildDetails(result, this.t).join("\n") || undefined

@@ -3,6 +3,9 @@ import { errorMessage } from "../../shared/lib/errors.ts";
 import { isRecord } from "../../shared/lib/record.ts";
 import { DiagnosticError } from "../../shared/models/diagnostic-error.ts";
 import { LocatedError } from "../../shared/models/source-problem.ts";
+import { TSPC_API_ENV } from "./models/compiler-inputs.ts";
+import { tspcZipEmitFailure } from "./lib/compiler-inputs.ts";
+import type { ZipEmitFailure } from "./models/tspc-zip-emit.ts";
 import { observeSdkWorker } from "./lib/compiler-problems.mts";
 import { observeDtsPhases } from "./lib/dts-phase-timings.ts";
 import { generateTypesOnDisk } from "./lib/generate-on-disk.ts";
@@ -60,6 +63,7 @@ function finishPublication(error?: string, keepRecovery?: boolean): Promise<void
 
 async function generate(input: GenerationRequest & { captureDirectory?: string }) {
   process.setSourceMapsEnabled(true);
+  const origin = performance.now();
   const timings = emptyGenerationPhaseTimings();
   const dtsObserver = input.profileGeneration
     ? observeDtsPhases(timings, input.profileReadOverlap)
@@ -75,15 +79,46 @@ async function generate(input: GenerationRequest & { captureDirectory?: string }
       () => {},
     );
   };
-  const measure: MeasureGenerationPhase = async (phase, work) => {
-    const startedAt = performance.now();
+  // Count wall time once when operations in the same phase nest or overlap.
+  const active = new Map<keyof typeof timings, { startMs: number; count: number }>();
+  const measure: MeasureGenerationPhase = async (phase, work, operation) => {
+    const startMs = Math.round(performance.now() - origin);
+    const interval = active.get(phase) ?? { startMs, count: 0 };
+    interval.count++;
+    active.set(phase, interval);
     const reportsProgress = progressPhases.includes(phase);
-    if (reportsProgress) progress(phase);
+    if (reportsProgress && interval.count === 1) progress(phase);
+    let succeeded = false;
+    let failure: ZipEmitFailure | undefined;
     try {
-      return await work();
+      const result = await work();
+      succeeded = true;
+      return result;
+    } catch (error) {
+      if (input.profileGeneration && operation === "tspc-zip-check-emit")
+        failure = tspcZipEmitFailure(error);
+      throw error;
     } finally {
-      timings[phase] = (timings[phase] ?? 0) + Math.round(performance.now() - startedAt);
-      if (reportsProgress) progress();
+      const endMs = Math.round(performance.now() - origin);
+      if (--interval.count === 0) {
+        active.delete(phase);
+        timings[phase] = (timings[phase] ?? 0) + (endMs - interval.startMs);
+        if (reportsProgress) progress();
+      }
+      if (input.profileGeneration && phase.startsWith("input")) {
+        process.send!(
+          {
+            kind: "mf-dashboard.input-timing",
+            phase,
+            operation: operation ?? phase,
+            startMs,
+            endMs,
+            succeeded,
+            failure,
+          } satisfies GenerationMessage,
+          () => {},
+        );
+      }
     }
   };
   let reply: GenerationReply;
@@ -107,6 +142,30 @@ async function generate(input: GenerationRequest & { captureDirectory?: string }
               () => {},
             );
           },
+          recordTsPatchCache: input.profileGeneration
+            ? (profile) => {
+                process.send!(
+                  { kind: "mf-dashboard.ts-patch-cache", profile } satisfies GenerationMessage,
+                  () => {},
+                );
+              }
+            : undefined,
+          recordTspcApi: input.profileGeneration
+            ? (decision, failure) => {
+                const flag = process.env[TSPC_API_ENV];
+                process.send!(
+                  {
+                    kind: "mf-dashboard.tspc-api",
+                    decision,
+                    failure,
+                    settingEnabled: input.experimentalTspcApi === true,
+                    workerEnvPresent: flag !== undefined,
+                    workerEnabled: flag === "true",
+                  } satisfies GenerationMessage,
+                  () => {},
+                );
+              }
+            : undefined,
           dtsProfile: dtsObserver,
         },
         registry,

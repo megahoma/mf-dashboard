@@ -7,6 +7,8 @@ import { Entry, fromBufferPromise } from "yauzl";
 import { filesFingerprint, sha256 } from "../../../shared/lib/fingerprint.ts";
 import { isRecord } from "../../../shared/lib/record.ts";
 import {
+  MAX_ARCHIVE_INDEX_ENTRIES,
+  MAX_ARCHIVE_INDEX_EXPANDED_BYTES,
   MAX_ENCODED_ARCHIVE_INDEX_LENGTH,
   type ComparisonArchive,
   type EncodedArchiveIndex,
@@ -15,10 +17,8 @@ import { checkedZipEntryName, unzipError } from "./archive.ts";
 import { verifyOwnedTypesDirectory, type OwnedTypesDirectory } from "./destination.ts";
 import { assertTreeInside, readTree } from "./types-tree.ts";
 
-const MAX_ENTRIES = 20_000;
 const MAX_ENTRY_NAME = 4_096;
 const MAX_EXTRA_FIELDS = 200_000;
-const MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024;
 const MAX_PORTABLE_PATH_COMPONENTS = 80_000;
 const MAX_PORTABLE_COMPONENT_LENGTH = 255;
 const DATA_DESCRIPTOR_FLAG = 0x08;
@@ -68,7 +68,7 @@ export function decodeVerifiedArchiveIndex(
       entries.size !== archive.fileCount ||
       entries.size === 0 ||
       !Array.isArray(directories) ||
-      entries.size + directories.length > MAX_ENTRIES
+      entries.size + directories.length > MAX_ARCHIVE_INDEX_ENTRIES
     )
       return;
     const spellings = new Map<string, PortableComponent>();
@@ -128,13 +128,13 @@ async function readArchive(
       validateEntrySizes: true,
     });
     try {
-      if (archive.entryCount > MAX_ENTRIES) throw new Error("too many ZIP entries");
+      if (archive.entryCount > MAX_ARCHIVE_INDEX_ENTRIES) throw new Error("too many ZIP entries");
       const files = new Map<string, Entry>();
       const directories: string[] = [];
       const seen = new Set<string>();
       let spellings = checkPortablePaths ? new Map<string, PortableComponent>() : undefined;
       const records: { start: number; end: number }[] = [];
-      let remainingExpanded = MAX_UNCOMPRESSED_BYTES;
+      let remainingExpanded = MAX_ARCHIVE_INDEX_EXPANDED_BYTES;
       let remainingCompressed = buffer.length;
       let remainingExtraFields = MAX_EXTRA_FIELDS;
       let remainingIndexBytes = (MAX_ENCODED_ARCHIVE_INDEX_LENGTH * 3) / 4;

@@ -2,7 +2,7 @@ import type { ConfirmationStore } from "../../../entities/federated-types/index.
 import type { LocalApp } from "../../../entities/microfrontend/index.ts";
 import type { LogContext } from "../../../shared/models/logging.ts";
 import type { SourceProblem } from "../../../shared/models/source-problem.ts";
-import type { CacheReason } from "./compiler-inputs.ts";
+import type { CacheInputFailure, CacheReason } from "./compiler-inputs.ts";
 import type { GenerationPhaseTimings } from "./generate.ts";
 
 export type RebuildAllContext = {
@@ -11,6 +11,8 @@ export type RebuildAllContext = {
   target?: string;
   buildConcurrency?: number;
   useBuildCache?: boolean;
+  experimentalTsPatchCache?: boolean;
+  experimentalTspcApi?: boolean;
   confirmations: ConfirmationStore;
   envMode: string;
   rebuildCommand: string;
@@ -62,7 +64,9 @@ export type RebuildAppStatus = {
   problems?: readonly SourceProblem[];
   installed?: readonly string[];
   builtAt?: number;
+  reusedAt?: number;
   cacheReason?: CacheReason;
+  cacheDetail?: CacheInputFailure;
   timings?: RebuildAppTimings;
 };
 

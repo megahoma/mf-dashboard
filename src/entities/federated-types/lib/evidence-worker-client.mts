@@ -11,7 +11,11 @@ import type {
   EvidenceTask,
   Pending,
 } from "../models/evidence-worker-client.ts";
-import type { ComparisonArchive, EncodedArchiveIndex } from "../models/install.ts";
+import type {
+  ComparisonArchive,
+  EncodedArchiveIndex,
+  SdkDeclarationCheck,
+} from "../models/install.ts";
 import type { InstalledEvidence } from "../models/observe.ts";
 import type { SourceIdentity } from "../models/sources.ts";
 import type { OwnedTypesDirectory } from "./destination.ts";
@@ -194,9 +198,10 @@ export function verifyGeneratedArchiveAsync(
   log?: LogContext,
   signal?: AbortSignal,
   profileVerification?: true,
+  sdkCheck?: SdkDeclarationCheck,
 ): Promise<EncodedArchiveIndex | undefined> {
   return runEvidenceTask(
-    { kind: "archive", bytes, appDir, buildIndex, profileVerification },
+    { kind: "archive", bytes, appDir, buildIndex, profileVerification, sdkCheck },
     log,
     signal,
   );

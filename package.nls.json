@@ -16,6 +16,8 @@
   "configuration.typesSettleMs": "Milliseconds after a source save before a zip is treated as stale.",
   "configuration.types.buildConcurrency": "Maximum concurrent @mf-types builds in this window. Set to 1 for sequential builds.",
   "configuration.types.useBuildCache": "Reuse unchanged @mf-types archives with the built-in generator. Turn off to rebuild types for every selected app that exposes them.",
+  "configuration.types.experimentalTsPatchCache": "Experimental. Reuse a verified ts-patch snapshot within a rebuild. Each eligible tspc generation gets a private cache, including in sequential mode.",
+  "configuration.types.experimentalTspcApi": "Experimental. Use the TypeScript Compiler API to check the file graph for eligible isolated tspc builds. The MF_DASHBOARD_EXPERIMENTAL_TSPC_API environment variable can also enable this check.",
   "configuration.types.autoCheck": "Automatically check type files, producer sources, and types ZIP archives. When disabled, ports and manifests still update; use Check @mf-types to check types manually.",
   "command.checkTypes": "Check @mf-types",
   "configuration.terminal.reveal": "Show the terminal when Start runs a script.",

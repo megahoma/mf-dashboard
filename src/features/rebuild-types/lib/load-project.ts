@@ -1,13 +1,21 @@
-import { lstatSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { SdkDeclarationCheck } from "../../../entities/federated-types/models/install.ts";
 import { errorMessage } from "../../../shared/lib/errors.ts";
 import { pathIsInside } from "../../../shared/lib/paths.ts";
+import { isRecord } from "../../../shared/lib/record.ts";
 import type { LogContext } from "../../../shared/models/logging.ts";
 import { LocatedError, type SourceProblem } from "../../../shared/models/source-problem.ts";
 import { captureCompilerProblems } from "./compiler-problems.mts";
+import {
+  hasSdkDeclarationOverride,
+  needsPrivateSdkBuildInfo,
+  sdkBuildInfoBypass,
+} from "./compiler-inputs.ts";
+import { invalidateSdkBuildInfo } from "./sdk-build-info.ts";
 import type { StaticConfigValue } from "../../../entities/microfrontend/index.ts";
 import { DEFAULT_ENV_MODE, DEFAULT_TYPES_FOLDER } from "../../../shared/config/project.ts";
 import {
@@ -28,7 +36,12 @@ import type {
   RsbuildConfigExport,
 } from "../models/generate.ts";
 import type { CompilerOutput, CompilerRemoteOptions } from "../models/compiler-inputs.ts";
-import { generatedZip, type stageTypesOutput, zipRevision } from "./generated-zip.ts";
+import {
+  generatedZip,
+  repairCompilerReplay,
+  type stageTypesOutput,
+  zipRevision,
+} from "./generated-zip.ts";
 
 export async function prepareGeneration(
   input: GenerationInput,
@@ -125,6 +138,32 @@ async function prepare(
     pluginOptions: loaded.mf,
   });
   assertCanGenerate(dtsManagerOptions);
+  // Resolve the toolchain before the last graph and write-path checks. Do not
+  // touch the SDK's cache until a direct emit is actually going to run.
+  const buildInfoBypass = sdkBuildInfoBypass(dtsManagerOptions?.remote, input.appDir);
+  // The SDK can reuse incremental state. Even with private build info, direct
+  // CLI overrides can skip emit, redirect it or change which source wins.
+  const remote = dtsManagerOptions.remote;
+  const sdkCheck: SdkDeclarationCheck | undefined =
+    remote &&
+    !remote.implementation &&
+    (buildInfoBypass || hasSdkDeclarationOverride(remote.compilerInstance))
+      ? {
+          entries: sdkDeclarationEntries(
+            remote.moduleFederationConfig ?? loaded.mf,
+            remote.context ?? input.appDir,
+          ),
+          compiledTypesFolder: remote.compiledTypesFolder ?? "compiled-types",
+        }
+      : undefined;
+  const privateSdkBuildInfo =
+    !buildInfoBypass &&
+    (await needsPrivateSdkBuildInfo(
+      mfRequire,
+      dtsManagerOptions?.remote,
+      input.appDir,
+      configuredDts?.cwd,
+    ));
   const zipPath = path.resolve(
     input.appDir,
     (generate && generate.outputDir) || outputDir,
@@ -137,6 +176,7 @@ async function prepare(
     port: loaded.port,
     zipPath,
     mfRequire,
+    buildInfoBypass,
     remote: dtsManagerOptions?.remote,
     compilerCwd: configuredDts?.cwd,
     generate(
@@ -145,7 +185,10 @@ async function prepare(
       inputs?: CompilerOutput,
       staged?: ReturnType<typeof stageTypesOutput>,
     ): Promise<PreparedGeneratedZip> {
+      const emitConfig = inputs?.emitConfig;
       const runSdk = (options: DtsManagerOptions) => {
+        if (emitConfig)
+          options = { ...options, remote: { ...options.remote, tsConfigPath: emitConfig.path } };
         const { dtsProfile } = compiler;
         const remote = options.remote;
         const afterGenerate = remote?.afterGenerate;
@@ -174,7 +217,9 @@ async function prepare(
           }
         });
       };
-      return captureCompilerProblems(compiler, async () => {
+      return captureCompilerProblems(compiler, sdkCheck, async () => {
+        if (sdkBuildInfoBypass(dtsManagerOptions?.remote, input.appDir) !== buildInfoBypass)
+          throw new Error("Compiler build info configuration changed during type generation");
         if (staged) {
           try {
             await runSdk({ ...dtsManagerOptions, remote: staged.options });
@@ -189,6 +234,7 @@ async function prepare(
                 "node_modules",
                 TEMP_DIR,
               ),
+              emitConfig?.path,
             );
           }
           return measure("zipMs", () =>
@@ -197,6 +243,7 @@ async function prepare(
             ),
           );
         }
+        const freshBuildInfo = inputs?.freshBuildInfo ?? privateSdkBuildInfo;
         if (apiPath) {
           const stat = lstatSync(apiPath, { throwIfNoEntry: false });
           if (stat?.isFile() && stat.nlink > 1)
@@ -206,7 +253,7 @@ async function prepare(
         }
         const before = zipRevision(zipPath);
         // Isolate this emit from the SDK's persistent incremental state.
-        const build = inputs?.freshBuildInfo
+        const build = freshBuildInfo
           ? mkdtempSync(path.join(registry ?? tmpdir(), "mf-build-info-"))
           : undefined;
         try {
@@ -219,13 +266,32 @@ async function prepare(
                 },
               }
             : dtsManagerOptions;
+          // sdkBuildInfoBypass verified the SDK context again before this emit.
+          if (privateSdkBuildInfo) invalidateSdkBuildInfo(path.resolve(input.appDir));
           await runSdk(options);
+        } catch (error) {
+          if (emitConfig)
+            throw repairCompilerReplay(
+              error,
+              emitConfig.compilerDirectory,
+              emitConfig.path,
+              emitConfig.original,
+              false,
+            );
+          throw error;
         } finally {
           if (build) rmSync(build, { recursive: true, force: true });
         }
         return measure("zipMs", () =>
           measure("zipPrepareMs", () =>
-            generatedZip(zipPath, before, input.appDir, input.buildArchiveIndex, archiveLog),
+            generatedZip(
+              zipPath,
+              before,
+              input.appDir,
+              input.buildArchiveIndex,
+              archiveLog,
+              sdkCheck,
+            ),
           ),
         );
       });
@@ -431,6 +497,44 @@ function dtsCoreGenerator(mfRequire: NodeJS.Require, remote?: CompilerRemoteOpti
   } catch {
     // Older SDKs can still provide the high-level entry point.
   }
+}
+
+// Match the SDK's resolution order. A file such as guide.mdx.ts wins over
+// guide.mdx/index.ts, and both are considered before excluding Markdown.
+function sdkExposeSource(context: string, request: string): string | undefined {
+  const extensions = [".ts", ".tsx", ".vue", ".svelte", ".js", ".jsx"];
+  if (extensions.includes(path.extname(request))) return path.resolve(context, request);
+  for (const base of [request, path.join(request, "index")]) {
+    for (const ext of extensions) {
+      // Resolve after appending the extension: "./panel/" must not pick panel.ts.
+      const file = path.resolve(context, base + ext);
+      if (existsSync(file)) return file;
+    }
+  }
+  return /\.mdx?$/.test(request) ? undefined : path.resolve(context, request);
+}
+
+function sdkDeclarationEntries(config: unknown, context: string): SdkDeclarationCheck["entries"] {
+  // The SDK accepts an object or an array of names and expose maps.
+  if (!isRecord(config)) return [];
+  const { exposes } = config;
+  const items: unknown[] = Array.isArray(exposes) ? exposes : [exposes];
+  const sources = new Map<string, unknown>();
+  for (const item of items) {
+    if (typeof item === "string") sources.set(item, item);
+    else if (isRecord(item)) {
+      for (const [key, value] of Object.entries(item)) sources.set(key, value);
+    }
+  }
+  const entries: SdkDeclarationCheck["entries"][number][] = [];
+  for (const [key, value] of sources) {
+    const request = isRecord(value) ? value.import : value;
+    const first = Array.isArray(request) ? request[0] : request;
+    const source = typeof first === "string" ? sdkExposeSource(context, first) : undefined;
+    if (typeof first === "string" && !source) continue;
+    entries.push({ name: `${key === "." ? "index" : key}.d.ts`, source });
+  }
+  return entries;
 }
 
 function typesFolderOf(mf: MfOptions): string {

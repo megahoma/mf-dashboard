@@ -11,6 +11,7 @@ export type RebuildContext = {
   book: ProbeBook;
   confirmations: ConfirmationStore;
   published: Map<string, PublishedZip>;
+  experimentalTspcApi?: boolean;
   settings: ScriptSettings & { rebuildCommand: string; envMode: string };
   refetchCommand(): string;
   typesDirectoryChanged?(consumer: string, alias?: string): void;

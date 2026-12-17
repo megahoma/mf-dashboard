@@ -14,7 +14,7 @@ import {
   matchesArchiveFiles,
 } from "./lib/comparison-archive.ts";
 import { resolveTypesPath, typesPathEscape, verifyOwnedTypesDirectory } from "./lib/destination.ts";
-import { readInstalledEvidence, readInstalledEvidenceForRetry } from "./lib/observe.ts";
+import { readInstalledEvidence, readCheckedInstalledEvidence } from "./lib/observe.ts";
 import { sourceContains, sourceIdentity } from "./lib/sources.ts";
 import type { EvidenceReply, EvidenceRequest } from "./models/evidence-worker-client.ts";
 
@@ -42,32 +42,31 @@ parentPort!.on("message", async (task: EvidenceRequest) => {
         break;
       case "installed": {
         const { archive, destination, fresh, local, measureReads } = task;
-        if (!archive || destination === null) {
-          reply.value = readInstalledEvidence(destination, log, fresh, undefined, measureReads);
-          break;
-        }
         let matches = false;
         let matchesReadOnly: boolean | undefined;
-        const evidence = readInstalledEvidence(
-          destination,
-          log,
-          fresh,
-          (files, fingerprint) => {
-            if (!local) {
-              matches = matchesArchiveFiles(destination, files, archive);
-            } else if (fingerprint !== local.confirmedFingerprint) {
-              const compared = compareArchiveFiles(destination, files, archive, true);
-              matches = compared?.exact === true;
-              matchesReadOnly = compared !== undefined;
-            }
-          },
-          measureReads,
-        );
-        reply.value = { ...evidence, matches, ...(local && { matchesReadOnly }) };
+        const inspect: Parameters<typeof readInstalledEvidence>[3] =
+          archive && destination !== null
+            ? (files, fingerprint) => {
+                if (!local) {
+                  matches = matchesArchiveFiles(destination, files, archive);
+                } else if (fingerprint !== local.confirmedFingerprint) {
+                  const compared = compareArchiveFiles(destination, files, archive, true);
+                  matches = compared?.exact === true;
+                  matchesReadOnly = compared !== undefined;
+                }
+              }
+            : undefined;
+        const evidence =
+          fresh && destination !== null
+            ? await readCheckedInstalledEvidence(destination, log, { inspect, measureReads })
+            : readInstalledEvidence(destination, log, fresh, inspect, measureReads);
+        reply.value = inspect
+          ? { ...evidence, matches, ...(local && { matchesReadOnly }) }
+          : evidence;
         break;
       }
       case "installed-retry":
-        reply.value = await readInstalledEvidenceForRetry(task.destination, log);
+        reply.value = await readCheckedInstalledEvidence(task.destination, log);
         break;
       case "archive": {
         const { bytes, appDir, staging } = task;
@@ -79,6 +78,8 @@ parentPort!.on("message", async (task: EvidenceRequest) => {
               ? (folder, files) => indexVerifiedArchive(bytes, folder, files)
               : undefined,
             task.profileVerification ? log : undefined,
+            task.buildIndex === true,
+            task.sdkCheck,
           );
           break;
         }
